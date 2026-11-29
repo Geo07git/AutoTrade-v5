@@ -10,10 +10,10 @@
 #   powershell -ExecutionPolicy Bypass -File scripts\restart-app.ps1 -NoBuild     # sari npm run build in modul PM2
 #   powershell -ExecutionPolicy Bypass -File scripts\restart-app.ps1 -NoWait      # nu astepta health
 #   powershell -ExecutionPolicy Bypass -File scripts\restart-app.ps1 -NoBackup    # fara copie .data\
-#   powershell -ExecutionPolicy Bypass -File scripts\restart-app.ps1 -UsePm2      # porneste prin PM2 + ecosystem.config.js
+#   powershell -ExecutionPolicy Bypass -File scripts\restart-app.ps1 -UsePm2      # porneste prin PM2 + ecosystem.config.cjs
 #
 # De ce PM2 + fallback pe port:
-#   - Cand aplicatia ruleaza sub PM2 (`ecosystem.config.js` -> `tradebot`, `autorestart: true`),
+#   - Cand aplicatia ruleaza sub PM2 (`ecosystem.config.cjs` -> `tradebot`, `autorestart: true`),
 #     `Stop-Process` pe PID-ul listener-ului declanseaza instant repornirea automata in PM2,
 #     lasand portul 3000 ocupat si riscand sa opreasca alte procese. In modul PM2, oprirea si
 #     repornirea trec prin `pm2 stop` / `pm2 restart`, cu curatarea oricaror procese orfane ramase.
@@ -673,7 +673,9 @@ if ($usePm2Mode) {
 }
 
 # ------------------------------------------------------------------ 2. build (PM2 dist/server.cjs)
-$ecosystemPath = Join-Path $root 'ecosystem.config.js'
+$ecosystemCjs = Join-Path $root 'ecosystem.config.cjs'
+$ecosystemJs = Join-Path $root 'ecosystem.config.js'
+$ecosystemPath = if (Test-Path $ecosystemCjs) { $ecosystemCjs } else { $ecosystemJs }
 $needsBuild = $false
 if ($usePm2Mode -and -not $NoBuild) {
     if ($pm2App -and $pm2App.RunsDistServer) {

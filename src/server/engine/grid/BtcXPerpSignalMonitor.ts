@@ -513,9 +513,25 @@ export function calibrateBtcHistoricalProbabilities(
   const forwardHorizon = 12; // 12 hours forward evaluation
   const maxIdx = klines1h.length - forwardHorizon - 1;
 
-  // Approximate price movement equivalent for 5% TP vs 2.5% SL at 5x grid exposure (~1.0% TP vs ~0.5% SL)
-  const tpMoveFrac = 0.01;
-  const slMoveFrac = 0.005;
+  // Scale 2:1 evaluation barrier gently from realized median 1H volatility so high-ATR assets
+  // (ETH/ZEC) are not penalized by a tight BTC-only 0.5% stop.
+  const trPcts: number[] = [];
+  for (let i = Math.max(1, klines1h.length - 48); i < klines1h.length; i++) {
+    const cur = klines1h[i];
+    const prev = klines1h[i - 1];
+    if (cur && prev && cur.close > 0) {
+      const tr = Math.max(
+        cur.high - cur.low,
+        Math.abs(cur.high - prev.close),
+        Math.abs(cur.low - prev.close)
+      );
+      trPcts.push(tr / cur.close);
+    }
+  }
+  trPcts.sort((a, b) => a - b);
+  const medianAtrFrac = trPcts.length > 0 ? trPcts[Math.floor(trPcts.length / 2)] : 0.007;
+  const tpMoveFrac = parseFloat(Math.max(0.01, Math.min(0.025, medianAtrFrac * 1.4)).toFixed(4));
+  const slMoveFrac = parseFloat((tpMoveFrac * 0.5).toFixed(4));
 
   let longSampleCount = 0;
   let longWinCount = 0;
@@ -626,8 +642,8 @@ export function calibrateBtcHistoricalProbabilities(
   const smoothLong = ((longWinCount + 2) / (longSampleCount + 4)) * 100;
   const smoothShort = ((shortWinCount + 2) / (shortSampleCount + 4)) * 100;
 
-  // Modest bounded live confirmation adjustment (+/- max 6 percentage points from real-time score)
-  const boundedAdj = Math.max(-6, Math.min(6, liveDirectionalBias * 1.2));
+  // Bounded live confirmation adjustment (+/- max 10 percentage points from real-time multi-indicator bias)
+  const boundedAdj = Math.max(-10, Math.min(10, liveDirectionalBias * 1.6));
   const longProb = parseFloat(Math.max(15, Math.min(85, smoothLong + boundedAdj)).toFixed(1));
   const shortProb = parseFloat(Math.max(15, Math.min(85, smoothShort - boundedAdj)).toFixed(1));
 
@@ -823,6 +839,42 @@ export function computeInitialSignalScore(params: {
   return parseFloat(Math.max(0, Math.min(100, score)).toFixed(1));
 }
 
+export function resolveRecommendedDirection(params: {
+  liveDirectionalBias: number;
+  calibration: BtcHistoricalCalibrationResult;
+  lastClosedDirection?: BtcGridDirection | null;
+}): BtcGridDirection {
+  const { liveDirectionalBias, calibration, lastClosedDirection } = params;
+
+  // 1. Live directional consensus always wins when current indicators clearly favor a side.
+  // Historical 10-day calibration informs probability & risk, but must never flip a live
+  // bullish setup into SHORT (or vice-versa).
+  if (Math.abs(liveDirectionalBias) >= 1.0) {
+    return liveDirectionalBias > 0 ? 'LONG' : 'SHORT';
+  }
+
+  // 2. When live indicators are mixed/flat (< 1.0), use empirical calibration edge if decisive.
+  if (
+    calibration.status === 'CALIBRATED' &&
+    calibration.longProbabilityPct !== null &&
+    calibration.shortProbabilityPct !== null
+  ) {
+    const diffProb = calibration.longProbabilityPct - calibration.shortProbabilityPct;
+    if (Math.abs(diffProb) >= 1.5) {
+      return diffProb > 0 ? 'LONG' : 'SHORT';
+    }
+  }
+
+  // 3. Soft tie-breakers: weak live bias, alternation from last closed bot, or LONG default.
+  if (Math.abs(liveDirectionalBias) >= 0.5) {
+    return liveDirectionalBias > 0 ? 'LONG' : 'SHORT';
+  }
+  if (lastClosedDirection) {
+    return lastClosedDirection === 'LONG' ? 'SHORT' : 'LONG';
+  }
+  return 'LONG';
+}
+
 export function evaluateRecommendedBotType(params: {
   direction: BtcGridDirection;
   liveDirectionalBias: number;
@@ -833,10 +885,20 @@ export function evaluateRecommendedBotType(params: {
 }): { botType: XPerpBotTypeRecommendation; reason: string } {
   const { direction, liveDirectionalBias, adx1h, choppiness1h, efficiencyRatio1h, rpiSnapshot } = params;
   const absBias = Math.abs(liveDirectionalBias);
+
+  // Strong directional trend overrides range classification; otherwise choppy/low-ADX/low-ER
+  // regimes prefer bidirectional Neutral Grid instead of forcing directional exposure.
+  const isStrongTrend =
+    (adx1h !== null && adx1h >= 24 && absBias >= 2.2) ||
+    absBias >= 3.5;
   const isRangeRegime =
-    (choppiness1h !== null && choppiness1h >= 56 && absBias < 2.2) ||
-    (adx1h !== null && adx1h < 20 && absBias < 1.5) ||
-    (efficiencyRatio1h !== null && efficiencyRatio1h < 0.22 && absBias < 1.8);
+    !isStrongTrend &&
+    ((choppiness1h !== null && choppiness1h >= 55 && absBias < 3.0) ||
+      (adx1h !== null && adx1h < 21 && absBias < 2.6) ||
+      (efficiencyRatio1h !== null && efficiencyRatio1h < 0.24 && absBias < 2.6));
+
+  const effectiveDirection: BtcGridDirection =
+    absBias >= 1.0 ? (liveDirectionalBias > 0 ? 'LONG' : 'SHORT') : direction;
 
   let botType: XPerpBotTypeRecommendation;
   let baseReason: string;
@@ -844,7 +906,7 @@ export function evaluateRecommendedBotType(params: {
   if (isRangeRegime) {
     botType = 'Neutral Grid';
     baseReason = `Regim lateral/oscilant (Chop ${choppiness1h?.toFixed(1) ?? 'N/A'}, ADX ${adx1h?.toFixed(1) ?? 'N/A'}, bias ${absBias.toFixed(1)}) — optim pentru Neutral Grid bidirecțional.`;
-  } else if (direction === 'LONG') {
+  } else if (effectiveDirection === 'LONG') {
     botType = 'Long Grid';
     baseReason = `Tendință/bias LONG (${liveDirectionalBias.toFixed(2)}, ADX ${adx1h?.toFixed(1) ?? 'N/A'}) — favorizează acumulare Long Grid cu TP pe reveniri.`;
   } else {
@@ -2503,31 +2565,11 @@ export class BtcXPerpSignalMonitor {
           ? 'SHORT'
           : null);
 
-      let direction: BtcGridDirection;
-      if (
-        calibration.status === 'CALIBRATED' &&
-        calibration.longProbabilityPct !== null &&
-        calibration.shortProbabilityPct !== null
-      ) {
-        const diffProb = calibration.longProbabilityPct - calibration.shortProbabilityPct;
-        if (Math.abs(diffProb) >= 1.5) {
-          direction = diffProb > 0 ? 'LONG' : 'SHORT';
-        } else if (Math.abs(liveDirectionalBias) >= 0.5) {
-          direction = liveDirectionalBias > 0 ? 'LONG' : 'SHORT';
-        } else if (lastDir) {
-          direction = lastDir === 'LONG' ? 'SHORT' : 'LONG';
-        } else {
-          direction = 'LONG';
-        }
-      } else {
-        if (Math.abs(liveDirectionalBias) >= 0.5) {
-          direction = liveDirectionalBias > 0 ? 'LONG' : 'SHORT';
-        } else if (lastDir) {
-          direction = lastDir === 'LONG' ? 'SHORT' : 'LONG';
-        } else {
-          direction = 'LONG';
-        }
-      }
+      const direction = resolveRecommendedDirection({
+        liveDirectionalBias,
+        calibration,
+        lastClosedDirection: lastDir,
+      });
 
       const chosenDirectionProbabilityPct =
         calibration.status === 'CALIBRATED'

@@ -26,8 +26,10 @@ import {
   calibrateBtcHistoricalProbabilities,
   computeDynamicBtcGridRange,
   computeDynamicGridRangeForAsset,
+  evaluateRecommendedBotType,
   isBtcXPerpInstrument,
   isXPerpInstrumentForAsset,
+  resolveRecommendedDirection,
 } from '../BtcXPerpSignalMonitor';
 import type { Kline } from '../../../../shared/types';
 
@@ -766,6 +768,140 @@ test('bot limit alerts: detects NEAR_MIN/OUT_LOW, suggests new range, and dedupl
     const s5 = await monitor.syncMonitoredBots();
     eq(s5.activeBots[0].limitStatus, 'OUT_LOW', 'UI limitStatus still updates when Telegram toggle is off');
     eq(messages.length, 3, 'respects onBotLimitReached=false without sending Telegram alert');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 7. Regression: live directional bias overrides stale 10-day SHORT lock
+// ---------------------------------------------------------------------------
+test('direction & botType: live bullish bias overrides 10-day bearish calibration and choppy regime picks Neutral Grid', async () => {
+  const bearishCalibration = {
+    status: 'CALIBRATED' as const,
+    longProbabilityPct: 38.0,
+    shortProbabilityPct: 64.0,
+    longSampleCount: 25,
+    longWinCount: 8,
+    longEmpiricalWinRatePct: 32.0,
+    shortSampleCount: 30,
+    shortWinCount: 20,
+    shortEmpiricalWinRatePct: 66.7,
+    totalEvaluatedBars: 180,
+    minRequiredSamples: 8,
+    note: 'Bearish 10-day history',
+  };
+
+  eq(
+    resolveRecommendedDirection({
+      liveDirectionalBias: 3.2,
+      calibration: bearishCalibration,
+      lastClosedDirection: 'SHORT',
+    }),
+    'LONG',
+    'clear positive liveDirectionalBias must pick LONG despite bearish 10-day history'
+  );
+
+  eq(
+    resolveRecommendedDirection({
+      liveDirectionalBias: -2.5,
+      calibration: { ...bearishCalibration, longProbabilityPct: 62, shortProbabilityPct: 39 },
+      lastClosedDirection: 'LONG',
+    }),
+    'SHORT',
+    'clear negative liveDirectionalBias must pick SHORT despite bullish 10-day history'
+  );
+
+  eq(
+    resolveRecommendedDirection({
+      liveDirectionalBias: 0.2,
+      calibration: bearishCalibration,
+      lastClosedDirection: 'LONG',
+    }),
+    'SHORT',
+    'when live bias is flat (<1.0), empirical historical edge breaks the tie'
+  );
+
+  const botConsistentLong = evaluateRecommendedBotType({
+    direction: 'SHORT',
+    liveDirectionalBias: 3.6,
+    adx1h: 27,
+    choppiness1h: 44,
+    efficiencyRatio1h: 0.42,
+  });
+  eq(botConsistentLong.botType, 'Long Grid', 'positive strong live bias must yield Long Grid');
+  ok(!botConsistentLong.reason.includes('bias SHORT (+'), 'reason must never label positive bias as SHORT');
+
+  const botChoppy = evaluateRecommendedBotType({
+    direction: 'SHORT',
+    liveDirectionalBias: 2.4,
+    adx1h: 19,
+    choppiness1h: 58,
+    efficiencyRatio1h: 0.19,
+  });
+  eq(botChoppy.botType, 'Neutral Grid', 'choppy low-ADX regime with moderate bias picks Neutral Grid');
+
+  // End-to-end: 190 bearish-tilted oscillating bars followed by 35 strong bullish breakout bars
+  const dir = makeTempDir();
+  try {
+    const klines1h: Kline[] = [];
+    const startTs = Date.UTC(2026, 10, 1, 0, 0, 0);
+    let px = 95000;
+    for (let i = 0; i < 225; i++) {
+      const open = px;
+      if (i < 190) {
+        // Multi-day drift down with periodic swings so both LONG and SHORT samples exist, SHORT winning more
+        px = px - 35 + Math.sin(i / 4) * 320;
+      } else {
+        // Fresh live bullish trend across the last ~35 hours
+        px = px + 260 + Math.sin(i * 0.7) * 80;
+      }
+      const high = Math.max(open, px) + 140;
+      const low = Math.min(open, px) - 140;
+      klines1h.push({
+        timestamp: startTs + i * 3600_000,
+        open: parseFloat(open.toFixed(1)),
+        high: parseFloat(high.toFixed(1)),
+        low: parseFloat(low.toFixed(1)),
+        close: parseFloat(px.toFixed(1)),
+        volume: 1500,
+      });
+    }
+    const klines15m = klines1h.slice(-120);
+    const klines4h = klines1h.filter((_, idx) => idx % 2 === 0).slice(-80);
+    const currentPx = klines1h[klines1h.length - 1].close;
+
+    const okxPort: BtcReadOnlyOkxPort = {
+      hasCredentials: () => false,
+      isCredentialsPermanentlyFailed: () => false,
+      resolveLiveInstrumentId: async () => 'BTC-USD_UM_XPERP-310530',
+      getKlines: async (_sym, interval) =>
+        interval === '15m' ? klines15m : interval === '4H' ? klines4h : klines1h,
+      getTickerPrice: async () => currentPx,
+      fetchMarketIntelligenceExtras: async () => ({
+        openInterestUSD: 400_000_000,
+        fundingRatePct: -0.02,
+        nextFundingRatePct: -0.018,
+        orderBookImbalance: 0.25,
+        orderBookDepthUSD: 3_000_000,
+        spreadBps: 1.0,
+      }),
+      getNativeContractGridBots: async () => [],
+      getNativeContractGridDetails: async () => null,
+    };
+    const tgPort: BtcTelegramPort = {
+      isConfigured: () => false,
+      isNotificationsEnabled: () => false,
+      sendMessage: async () => false,
+    };
+
+    const monitor = new BtcXPerpSignalMonitor(okxPort, { dataDir: dir, telegramPort: tgPort });
+    const rec = await monitor.runMarketAnalysis('MANUAL');
+    eq(rec.direction, 'LONG', 'live bullish breakout after bearish week must recommend LONG (not locked SHORT)');
+    ok(
+      rec.recommendedBotType === 'Long Grid' || rec.recommendedBotType === 'Neutral Grid',
+      `bullish breakout must not force Short Grid (got ${rec.recommendedBotType})`
+    );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
