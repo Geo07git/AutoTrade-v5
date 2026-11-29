@@ -23,6 +23,7 @@ import {
   DEFAULT_RPI_CONFIG,
   computeInitialSignalScore,
   evaluateLiveEligibility,
+  evaluateOpenPositionOnCreation,
   evaluateRecommendedBotType,
   evaluateRpiFactor,
   rankXPerpCandidates,
@@ -1065,8 +1066,19 @@ test('always-available proposals & Telegram: generates/transmits weak signals (<
     ok(weakRec.minPx < weakRec.maxPx && weakRec.gridNum === 10, 'manual parameters remain accessible');
     eq(tgMessages.length, 1, 'Telegram still sends weak proposal with warnings instead of blocking it');
     ok(
-      tgMessages[0].includes('Scor:') && tgMessages[0].includes('Avertismente risc'),
-      'Telegram message contains score breakdown and weak-signal warnings'
+      tgMessages[0].includes('Scor:') &&
+        tgMessages[0].includes('Avertismente risc') &&
+        tgMessages[0].includes('Open a position on creation: NU (OFF)'),
+      'Telegram message contains score breakdown, weak-signal warnings, and Open a position on creation OFF recommendation'
+    );
+    eq(
+      weakRec.openPositionOnCreation,
+      false,
+      'weak signal recommends Open a position on creation = OFF'
+    );
+    ok(
+      Boolean(weakRec.openPositionOnCreationReason),
+      'weak signal includes reason for Open a position on creation recommendation'
     );
 
     // Proof 2 explicit check with calibrated prob strictly < 54% if calibration succeeded, plus ranking behavior
@@ -1197,9 +1209,84 @@ test('always-available proposals & Telegram: generates/transmits weak signals (<
     const btcRankRow = fullRanking.find((r) => r.asset === 'BTC')!;
     eq(btcRankRow.liveEligible, false, 'weak BTC proposal stays visible in ranking marked INFO_ONLY');
     ok(btcRankRow.riskReasons.length > 0, 'weak BTC entry retains explicit risk warnings in ranking');
+    ok(
+      typeof btcRankRow.openPositionOnCreation === 'boolean' &&
+        Boolean(btcRankRow.openPositionOnCreationReason),
+      'ranking carries Open a position on creation recommendation'
+    );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// ---------------------------------------------------------------------------
+// 10. Open a position on creation recommendation rules
+// ---------------------------------------------------------------------------
+test('evaluateOpenPositionOnCreation: covers Neutral Grid (OFF), trending favorable zone (ON), and stretched/weak (OFF)', () => {
+  const neutral = evaluateOpenPositionOnCreation({
+    botType: 'Neutral Grid',
+    direction: 'LONG',
+    currentPrice: 90000,
+    minPx: 89500,
+    maxPx: 90500,
+    liveDirectionalBias: 3.0,
+    adx1h: 28,
+    riskStatus: 'VALID',
+    finalScore: 80,
+  });
+  eq(neutral.openPositionOnCreation, false, 'Neutral Grid always recommends OFF');
+
+  const longTrendOn = evaluateOpenPositionOnCreation({
+    botType: 'Long Grid',
+    direction: 'LONG',
+    currentPrice: 89900, // 40% band position <= 65%
+    minPx: 89500,
+    maxPx: 90500,
+    liveDirectionalBias: 2.5,
+    adx1h: 26,
+    riskStatus: 'VALID',
+    finalScore: 76,
+  });
+  eq(longTrendOn.openPositionOnCreation, true, 'Long Grid with active trend and favorable zone recommends ON');
+
+  const longStretchedOff = evaluateOpenPositionOnCreation({
+    botType: 'Long Grid',
+    direction: 'LONG',
+    currentPrice: 90350, // 85% band position > 65%
+    minPx: 89500,
+    maxPx: 90500,
+    liveDirectionalBias: 2.5,
+    adx1h: 26,
+    riskStatus: 'VALID',
+    finalScore: 76,
+  });
+  eq(longStretchedOff.openPositionOnCreation, false, 'Long Grid near upper edge recommends OFF');
+
+  const shortTrendOn = evaluateOpenPositionOnCreation({
+    botType: 'Short Grid',
+    direction: 'SHORT',
+    currentPrice: 90100, // 60% band position >= 35%
+    minPx: 89500,
+    maxPx: 90500,
+    liveDirectionalBias: -2.4,
+    adx1h: 27,
+    riskStatus: 'VALID',
+    finalScore: 74,
+  });
+  eq(shortTrendOn.openPositionOnCreation, true, 'Short Grid with active downtrend and favorable zone recommends ON');
+
+  const weakScoreOff = evaluateOpenPositionOnCreation({
+    botType: 'Short Grid',
+    direction: 'SHORT',
+    currentPrice: 90100,
+    minPx: 89500,
+    maxPx: 90500,
+    liveDirectionalBias: -2.4,
+    adx1h: 27,
+    riskStatus: 'HIGH_RISK',
+    finalScore: 45,
+  });
+  eq(weakScoreOff.openPositionOnCreation, false, 'weak/high-risk signal forces OFF');
 });
 
 // ---------------------------------------------------------------------------

@@ -9,6 +9,7 @@ import {
   RpiAssetRankingEntry,
   RpiConfig,
   RpiSnapshot,
+  XPerpActiveBotEntry,
   XPerpAssetKey,
   XPerpLiveExecutionRecord,
 } from '../shared/types';
@@ -102,6 +103,8 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
   const [statusByAsset, setStatusByAsset] = useState<Partial<Record<XPerpAssetKey, BtcSignalsFullStatus>>>({});
   const [summaries, setSummaries] = useState<Partial<Record<XPerpAssetKey, BtcSignalsStatusSummary>>>({});
   const [ranking, setRanking] = useState<RpiAssetRankingEntry[]>([]);
+  const [allActiveBots, setAllActiveBots] = useState<XPerpActiveBotEntry[]>([]);
+  const [botsFilter, setBotsFilter] = useState<'ALL' | 'SELECTED'>('ALL');
   const [rpiConfig, setRpiConfig] = useState<RpiConfig | null>(null);
   const [lastLiveDecision, setLastLiveDecision] = useState<XPerpLiveExecutionRecord | null>(null);
   const [executionMode, setExecutionMode] = useState<'PAPER' | 'LIVE'>('PAPER');
@@ -134,6 +137,9 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
     }
     if (Array.isArray(data?.ranking)) {
       setRanking(data.ranking);
+    }
+    if (Array.isArray(data?.allActiveBots)) {
+      setAllActiveBots(data.allActiveBots);
     }
     if (data?.rpiConfig) {
       setRpiConfig(data.rpiConfig);
@@ -404,6 +410,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
       `Instrument: ${displayInstrument} (${rec.instId})`,
       `Tip bot recomandat: ${rec.recommendedBotType || 'Neutral Grid'}`,
       `Direcție: ${rec.direction}`,
+      `Open a position on creation: ${rec.openPositionOnCreation ? 'DA (ON)' : 'NU (OFF)'}${rec.openPositionOnCreationReason ? ` — ${rec.openPositionOnCreationReason}` : ''}`,
       `Scor: ${rec.finalScore ?? '—'} (Inițial ${rec.initialScore ?? '—'}, RPI ${rec.rpiAdjustment !== undefined ? (rec.rpiAdjustment >= 0 ? `+${rec.rpiAdjustment}` : rec.rpiAdjustment) : '0'})`,
       `Preț minim: ${rec.minPx}`,
       `Preț maxim: ${rec.maxPx}`,
@@ -426,6 +433,18 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
   const cfg = status?.config;
   const effRpiCfg = rpiConfig || cfg?.rpi || null;
   const activeBots = status?.activeBots || [];
+  const unifiedActiveBots: XPerpActiveBotEntry[] =
+    allActiveBots.length > 0
+      ? allActiveBots
+      : activeBots.map((b) => ({
+          ...b,
+          asset: selectedAsset,
+          displayInstrument: displayInstrumentFor(selectedAsset),
+        }));
+  const visibleActiveBots =
+    botsFilter === 'ALL'
+      ? unifiedActiveBots
+      : unifiedActiveBots.filter((b) => b.asset === selectedAsset);
   const closedBots = status?.recentClosedBots || [];
   const signalHistory = status?.signalHistory || [];
   const currentPrice = status?.currentPrice || rec?.currentPrice || 0;
@@ -754,6 +773,14 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                         <div className="font-bold text-cyan-300">{row.recommendedBotType}</div>
                         <div className={`text-[10px] font-bold ${directionTextClass(row.recommendedDirection)}`}>
                           {row.recommendedDirection || '—'}
+                        </div>
+                        <div
+                          className={`text-[10px] font-mono ${
+                            row.openPositionOnCreation ? 'text-emerald-300' : 'text-zinc-400'
+                          }`}
+                          title={row.openPositionOnCreationReason || 'Recomandare Open a position on creation'}
+                        >
+                          Open pos: {row.openPositionOnCreation ? 'ON' : 'OFF'}
                         </div>
                       </td>
                       <td className="py-2 px-2 text-right font-mono text-zinc-300">
@@ -1316,6 +1343,27 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
               </div>
               <div className="text-[10px] text-zinc-400">Din Invested Margin (`tpRatio`/`slRatio`)</div>
             </div>
+
+            <div className="col-span-2 bg-black border border-zinc-800 rounded p-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] text-zinc-400">
+                  Open a position on creation (opțiune OKX)
+                </span>
+                <span
+                  className={`font-mono font-black text-xs px-2 py-0.5 rounded border ${
+                    rec?.openPositionOnCreation
+                      ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300'
+                      : 'bg-zinc-900 border-amber-500/40 text-amber-300'
+                  }`}
+                >
+                  {rec ? (rec.openPositionOnCreation ? 'DA (ON)' : 'NU (OFF)') : '—'}
+                </span>
+              </div>
+              <div className="text-[11px] text-zinc-300 mt-1 leading-snug">
+                {rec?.openPositionOnCreationReason ||
+                  'Recomandarea deterministă (ON/OFF) pentru deschiderea poziției inițiale la pornirea botului în OKX.'}
+              </div>
+            </div>
           </div>
 
           <div className="text-[11px] text-zinc-400 bg-black border border-zinc-800 rounded p-2.5 leading-relaxed">
@@ -1328,27 +1376,52 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
       </div>
 
       {/* =================================================================== */}
-      {/* 3. MONITORIZARE BOȚI ACTIVI OKX (LONG / SHORT / NEUTRAL - READ ONLY)*/}
+      {/* 3. MONITORIZARE SIMULTANĂ TOȚI BOȚII ACTIVI OKX (BTC / ETH / ZEC)   */}
       {/* =================================================================== */}
       <section className="bg-zinc-950 border border-zinc-800 rounded p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 pb-2.5">
           <div>
             <h3 className="font-bold text-sm text-white flex items-center gap-2">
               <Activity className="w-4 h-4 text-cyan-400" />
-              <span>Boți Activi OKX {displayInstrument} (LONG / SHORT / NEUTRAL — Read-Only)</span>
+              <span>
+                {botsFilter === 'ALL'
+                  ? 'Toți Boții Activi OKX (BTC / ETH / ZEC — Simultan, Read-Only)'
+                  : `Boți Activi OKX ${displayInstrument} (LONG / SHORT / NEUTRAL — Read-Only)`}
+              </span>
             </h3>
             <p className="text-[11px] text-zinc-400 mt-0.5">
-              Detectează automat orice bot {displayInstrument} creat manual în OKX (LONG, SHORT sau NEUTRAL) la fiecare 30s. Nicio comandă de modificare sau oprire nu este disponibilă aici.
+              Afișează simultan toți boții activi din OKX pe BTC, ETH și ZEC (LONG, SHORT sau NEUTRAL) sincronizați la fiecare 30s. Click pe moneda unui bot pentru a inspecta analiza ei.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex bg-black border border-zinc-800 rounded p-0.5 text-[11px]">
+              <button
+                type="button"
+                onClick={() => setBotsFilter('ALL')}
+                className={`px-2 py-1 rounded font-bold cursor-pointer ${
+                  botsFilter === 'ALL' ? 'bg-cyan-500 text-black' : 'text-zinc-300 hover:text-white'
+                }`}
+              >
+                Toți ({unifiedActiveBots.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setBotsFilter('SELECTED')}
+                className={`px-2 py-1 rounded font-bold cursor-pointer ${
+                  botsFilter === 'SELECTED' ? 'bg-amber-400 text-black' : 'text-zinc-300 hover:text-white'
+                }`}
+              >
+                Doar {selectedAsset} ({activeBots.length})
+              </button>
+            </div>
+
             <form onSubmit={(e) => void handleTrackManualAlgoId(e)} className="flex items-center gap-1.5">
               <input
                 type="text"
                 value={manualAlgoIdInput}
                 onChange={(e) => setManualAlgoIdInput(e.target.value)}
-                placeholder="Pin Bot ID OKX (read-only)"
-                aria-label="Pin Bot ID OKX read-only"
+                placeholder={`Pin Bot ID ${selectedAsset} (read-only)`}
+                aria-label={`Pin Bot ID OKX ${selectedAsset} read-only`}
                 className="bg-black border border-zinc-700 rounded px-2 py-1 text-[11px] font-mono text-white w-44 focus:outline-none focus:border-cyan-400"
               />
               <button
@@ -1360,14 +1433,19 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
               </button>
             </form>
             <span className="text-xs font-mono font-bold text-cyan-300 tabular-nums">
-              {activeBots.length} {activeBots.length === 1 ? 'bot activ' : 'boți activi'}
+              {unifiedActiveBots.length} {unifiedActiveBots.length === 1 ? 'bot activ' : 'boți activi'}
+              {unifiedActiveBots.length > 0 && (
+                <span className="text-[11px] text-zinc-400 ml-1">
+                  (BTC:{unifiedActiveBots.filter((b) => b.asset === 'BTC').length} · ETH:{unifiedActiveBots.filter((b) => b.asset === 'ETH').length} · ZEC:{unifiedActiveBots.filter((b) => b.asset === 'ZEC').length})
+                </span>
+              )}
             </span>
           </div>
         </div>
 
         {(cfg?.trackedAlgoIds?.length || 0) > 0 && (
           <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-zinc-400">
-            <span>Bot ID-uri urmărite direct:</span>
+            <span>Bot ID-uri urmărite direct ({selectedAsset}):</span>
             {(cfg?.trackedAlgoIds || []).map((tid) => (
               <span
                 key={tid}
@@ -1387,16 +1465,18 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
           </div>
         )}
 
-        {activeBots.some((b) => b.limitStatus && b.limitStatus !== 'INSIDE') && (
+        {visibleActiveBots.some((b) => b.limitStatus && b.limitStatus !== 'INSIDE') && (
           <div className="space-y-2">
-            {activeBots
+            {visibleActiveBots
               .filter((b) => b.limitStatus && b.limitStatus !== 'INSIDE')
               .map((b) => {
                 const isBreach = b.limitStatus === 'OUT_LOW' || b.limitStatus === 'OUT_HIGH';
                 const sr = b.suggestedNewRange;
+                const botBoundDecimals = b.asset === 'BTC' ? 0 : 1;
+                const botStepDecimals = b.asset === 'BTC' ? 0 : 2;
                 return (
                   <div
-                    key={`limit-advisory-${b.algoId}`}
+                    key={`limit-advisory-${b.asset}-${b.algoId}`}
                     className={`rounded border p-3 text-xs space-y-2 ${
                       isBreach
                         ? 'bg-rose-950/40 border-rose-500/50 text-rose-100'
@@ -1412,7 +1492,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                         />
                         <div className="space-y-0.5">
                           <div className="font-bold">
-                            {isBreach
+                            [{b.asset}] {isBreach
                               ? `Bot #${b.algoId} (${b.direction.toUpperCase()}) a ajuns la limită / în afara benzii`
                               : `Bot #${b.algoId} (${b.direction.toUpperCase()}) se apropie de limită`}
                           </div>
@@ -1427,13 +1507,13 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                           type="button"
                           onClick={() => {
                             const text = [
-                              `Instrument: ${displayInstrument} (${b.instId})`,
+                              `Instrument: ${b.displayInstrument} (${b.instId})`,
                               `Bot existent: #${b.algoId} (${b.direction.toUpperCase()})`,
                               `Recomandare schimbare limite (Manual în OKX):`,
                               `Direcție analizată: ${sr.direction}`,
                               `Preț minim nou: ${sr.minPx}`,
                               `Preț maxim nou: ${sr.maxPx}`,
-                              `Număr grile: 10 (pas ${formatUsd(sr.gridStepUSD, stepDecimals)})`,
+                              `Număr grile: 10 (pas ${formatUsd(sr.gridStepUSD, botStepDecimals)})`,
                               `Take Profit: 5% din invested margin`,
                               `Stop Loss: 2.5% din invested margin`,
                             ].join('\n');
@@ -1441,7 +1521,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                               navigator.clipboard.writeText(text);
                               onNotify({
                                 type: 'info',
-                                text: `Limitele noi sugerate pentru #${b.algoId} au fost copiate în clipboard.`,
+                                text: `Limitele noi sugerate pentru ${b.asset} #${b.algoId} au fost copiate în clipboard.`,
                               });
                             } catch {}
                           }}
@@ -1458,15 +1538,15 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                         <span>
                           Recomandare limite noi OKX:{' '}
                           <strong className="text-emerald-300">
-                            {formatUsd(sr.minPx, gridBoundDecimals)}
+                            {formatUsd(sr.minPx, botBoundDecimals)}
                           </strong>{' '}
                           –{' '}
                           <strong className="text-rose-300">
-                            {formatUsd(sr.maxPx, gridBoundDecimals)}
+                            {formatUsd(sr.maxPx, botBoundDecimals)}
                           </strong>
                         </span>
                         <span className="text-zinc-300">
-                          10 grile · Pas {formatUsd(sr.gridStepUSD, stepDecimals)}
+                          10 grile · Pas {formatUsd(sr.gridStepUSD, botStepDecimals)}
                         </span>
                         <span className={directionTextClass(sr.direction)}>
                           Direcție analizată: <strong>{sr.direction}</strong>
@@ -1479,13 +1559,15 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
           </div>
         )}
 
-        {activeBots.length === 0 ? (
+        {visibleActiveBots.length === 0 ? (
           <div className="bg-black border border-zinc-800 rounded p-5 text-center text-xs text-zinc-400 space-y-1">
             <p className="text-zinc-200 font-semibold">
-              Niciun bot activ detectat momentan pe {displayInstrument}.
+              {botsFilter === 'ALL'
+                ? 'Niciun bot activ detectat momentan pe BTC, ETH sau ZEC.'
+                : `Niciun bot activ detectat momentan pe ${displayInstrument}.`}
             </p>
             <p>
-              Analiza de piață continuă automat la fiecare {cfg?.analysisIntervalSec || 120}s pentru a menține pregătită următoarea recomandare. Poți fixa un Bot ID OKX în câmpul „Pin Bot ID OKX” pentru verificare directă read-only.
+              Analiza de piață continuă automat la fiecare {cfg?.analysisIntervalSec || 120}s pentru a menține pregătită următoarea recomandare. Poți fixa un Bot ID OKX în câmpul „Pin Bot ID” pentru verificare directă read-only.
             </p>
           </div>
         ) : (
@@ -1493,7 +1575,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
             <table className="w-full text-left border-collapse text-xs tabular-nums">
               <thead>
                 <tr className="border-b border-zinc-800 text-zinc-400 text-[11px]">
-                  <th className="py-2 px-2">Bot / Direcție / Status</th>
+                  <th className="py-2 px-2">Monedă / Bot / Status</th>
                   <th className="py-2 px-2 text-right">Preț / Lichidare</th>
                   <th className="py-2 px-2">Interval Grid &amp; Poziție</th>
                   <th className="py-2 px-2 text-right">Grile / Lev</th>
@@ -1504,94 +1586,118 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-zinc-900">
-                {activeBots.map((bot: BtcMonitoredBot) => (
-                  <tr key={bot.algoId} className="hover:bg-zinc-900/50">
-                    <td className="py-2.5 px-2 align-top">
-                      <div className={`font-black uppercase ${directionTextClass(bot.direction)}`}>
-                        {bot.direction} GRID · <span className="text-emerald-300">{bot.state}</span>
-                      </div>
-                      <div className="font-mono text-[10px] text-zinc-400">
-                        {bot.instId} · #{bot.algoId}
-                      </div>
-                      <div className="text-[10px] text-zinc-500">
-                        Creat: {formatRoTime(bot.cTime)}
-                      </div>
-                    </td>
-                    <td className="py-2.5 px-2 text-right align-top font-mono">
-                      <div className="font-bold text-white">{formatUsd(bot.currentPx, priceDecimals)}</div>
-                      {bot.liqPx ? (
-                        <div className="text-[10px] text-amber-300">
-                          Liq: {formatUsd(bot.liqPx, priceDecimals)}
+                {visibleActiveBots.map((bot) => {
+                  const botPriceDecimals = bot.asset === 'BTC' ? 1 : 2;
+                  const botBoundDecimals = bot.asset === 'BTC' ? 0 : 1;
+                  const isFocusedAsset = bot.asset === selectedAsset;
+                  return (
+                    <tr
+                      key={`${bot.asset}-${bot.algoId}`}
+                      className={`hover:bg-zinc-900/50 ${
+                        isFocusedAsset ? 'bg-amber-950/10 border-l-2 border-l-amber-400' : ''
+                      }`}
+                    >
+                      <td className="py-2.5 px-2 align-top">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <button
+                            type="button"
+                            onClick={() => handleSelectAsset(bot.asset)}
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-black cursor-pointer border ${
+                              isFocusedAsset
+                                ? 'bg-amber-400 text-black border-amber-300'
+                                : 'bg-zinc-900 text-cyan-300 border-zinc-700 hover:border-amber-400'
+                            }`}
+                            title={`Selectează analiza pentru ${bot.asset}`}
+                          >
+                            {bot.asset}
+                          </button>
+                          <span className={`font-black uppercase ${directionTextClass(bot.direction)}`}>
+                            {bot.direction} GRID · <span className="text-emerald-300">{bot.state}</span>
+                          </span>
                         </div>
-                      ) : null}
-                    </td>
-                    <td className="py-2.5 px-2 align-top min-w-[170px]">
-                      <div className="font-mono text-zinc-200">
-                        {formatUsd(bot.minPx, gridBoundDecimals)} – {formatUsd(bot.maxPx, gridBoundDecimals)}
-                      </div>
-                      <div className="w-full h-1.5 bg-zinc-900 rounded overflow-hidden mt-1">
-                        <div
-                          className="h-full bg-cyan-400"
-                          style={{ width: `${bot.bandPositionPct ?? 0}%` }}
-                        />
-                      </div>
-                      <div className="text-[10px] text-zinc-500 mt-0.5">
-                        Poziție în bandă: {bot.bandPositionPct !== null ? `${bot.bandPositionPct}%` : '—'}
-                      </div>
-                    </td>
-                    <td className="py-2.5 px-2 text-right align-top font-mono text-zinc-200">
-                      <div>{bot.gridNum} grile</div>
-                      <div className="text-[10px] text-zinc-400">{bot.lever}x</div>
-                    </td>
-                    <td className="py-2.5 px-2 text-right align-top font-mono font-bold text-amber-300">
-                      {bot.investedMarginUSD.toFixed(2)} {bot.investmentCcy || 'USDC'}
-                    </td>
-                    <td className="py-2.5 px-2 text-right align-top font-mono text-[11px]">
-                      <div className="text-emerald-400">
-                        TP: {bot.tpMarginPct !== undefined ? `${bot.tpMarginPct}%` : '—'}{' '}
-                        {bot.tpMarginUSD !== undefined ? `($${bot.tpMarginUSD.toFixed(2)})` : ''}
-                      </div>
-                      <div className="text-rose-400">
-                        SL: {bot.slMarginPct !== undefined ? `${bot.slMarginPct}%` : '—'}{' '}
-                        {bot.slMarginUSD !== undefined ? `(-$${bot.slMarginUSD.toFixed(2)})` : ''}
-                      </div>
-                    </td>
-                    <td className="py-2.5 px-2 text-right align-top font-mono">
-                      <div className={`font-black ${bot.totalPnlUSD >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                        {bot.totalPnlUSD >= 0 ? '+' : ''}{bot.totalPnlUSD.toFixed(4)} {bot.investmentCcy || 'USDC'} ({bot.totalPnlPct >= 0 ? '+' : ''}
-                        {bot.totalPnlPct.toFixed(2)}%)
-                      </div>
-                      <div className="text-[10px] text-zinc-300">
-                        Grid: {bot.gridProfitUSD >= 0 ? '+' : ''}{bot.gridProfitUSD.toFixed(4)} · Arb: {bot.arbitrageNum}
-                      </div>
-                      <div className="text-[10px] text-zinc-400">
-                        Unpaired: {bot.floatProfitUSD >= 0 ? '+' : ''}{bot.floatProfitUSD.toFixed(4)}
-                      </div>
-                    </td>
-                    <td className="py-2.5 px-2 align-top min-w-[140px]">
-                      <div className="text-[10px] flex justify-between text-emerald-400">
-                        <span>TP</span>
-                        <span>{bot.tpProgressPct ?? 0}%</span>
-                      </div>
-                      <div className="w-full h-1.5 bg-zinc-900 rounded overflow-hidden mb-1">
-                        <div
-                          className="h-full bg-emerald-500"
-                          style={{ width: `${Math.max(0, Math.min(100, bot.tpProgressPct || 0))}%` }}
-                        />
-                      </div>
-                      <div className="text-[10px] flex justify-between text-rose-400">
-                        <span>SL</span>
-                        <span>{bot.slProgressPct ?? 0}%</span>
-                      </div>
-                      <div className="w-full h-1.5 bg-zinc-900 rounded overflow-hidden">
-                        <div
-                          className="h-full bg-rose-500"
-                          style={{ width: `${Math.max(0, Math.min(100, bot.slProgressPct || 0))}%` }}
-                        />
-                      </div>
-                    </td>
-                  </tr>
-                ))}
+                        <div className="font-mono text-[10px] text-zinc-400 mt-0.5">
+                          {bot.instId} · #{bot.algoId}
+                        </div>
+                        <div className="text-[10px] text-zinc-500">
+                          Creat: {formatRoTime(bot.cTime)}
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-2 text-right align-top font-mono">
+                        <div className="font-bold text-white">{formatUsd(bot.currentPx, botPriceDecimals)}</div>
+                        {bot.liqPx ? (
+                          <div className="text-[10px] text-amber-300">
+                            Liq: {formatUsd(bot.liqPx, botPriceDecimals)}
+                          </div>
+                        ) : null}
+                      </td>
+                      <td className="py-2.5 px-2 align-top min-w-[170px]">
+                        <div className="font-mono text-zinc-200">
+                          {formatUsd(bot.minPx, botBoundDecimals)} – {formatUsd(bot.maxPx, botBoundDecimals)}
+                        </div>
+                        <div className="w-full h-1.5 bg-zinc-900 rounded overflow-hidden mt-1">
+                          <div
+                            className="h-full bg-cyan-400"
+                            style={{ width: `${bot.bandPositionPct ?? 0}%` }}
+                          />
+                        </div>
+                        <div className="text-[10px] text-zinc-500 mt-0.5">
+                          Poziție în bandă: {bot.bandPositionPct !== null ? `${bot.bandPositionPct}%` : '—'}
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-2 text-right align-top font-mono text-zinc-200">
+                        <div>{bot.gridNum} grile</div>
+                        <div className="text-[10px] text-zinc-400">{bot.lever}x</div>
+                      </td>
+                      <td className="py-2.5 px-2 text-right align-top font-mono font-bold text-amber-300">
+                        {bot.investedMarginUSD.toFixed(2)} {bot.investmentCcy || 'USDC'}
+                      </td>
+                      <td className="py-2.5 px-2 text-right align-top font-mono text-[11px]">
+                        <div className="text-emerald-400">
+                          TP: {bot.tpMarginPct !== undefined ? `${bot.tpMarginPct}%` : '—'}{' '}
+                          {bot.tpMarginUSD !== undefined ? `($${bot.tpMarginUSD.toFixed(2)})` : ''}
+                        </div>
+                        <div className="text-rose-400">
+                          SL: {bot.slMarginPct !== undefined ? `${bot.slMarginPct}%` : '—'}{' '}
+                          {bot.slMarginUSD !== undefined ? `(-$${bot.slMarginUSD.toFixed(2)})` : ''}
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-2 text-right align-top font-mono">
+                        <div className={`font-black ${bot.totalPnlUSD >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                          {bot.totalPnlUSD >= 0 ? '+' : ''}{bot.totalPnlUSD.toFixed(4)} {bot.investmentCcy || 'USDC'} ({bot.totalPnlPct >= 0 ? '+' : ''}
+                          {bot.totalPnlPct.toFixed(2)}%)
+                        </div>
+                        <div className="text-[10px] text-zinc-300">
+                          Grid: {bot.gridProfitUSD >= 0 ? '+' : ''}{bot.gridProfitUSD.toFixed(4)} · Arb: {bot.arbitrageNum}
+                        </div>
+                        <div className="text-[10px] text-zinc-400">
+                          Unpaired: {bot.floatProfitUSD >= 0 ? '+' : ''}{bot.floatProfitUSD.toFixed(4)}
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-2 align-top min-w-[140px]">
+                        <div className="text-[10px] flex justify-between text-emerald-400">
+                          <span>TP</span>
+                          <span>{bot.tpProgressPct ?? 0}%</span>
+                        </div>
+                        <div className="w-full h-1.5 bg-zinc-900 rounded overflow-hidden mb-1">
+                          <div
+                            className="h-full bg-emerald-500"
+                            style={{ width: `${Math.max(0, Math.min(100, bot.tpProgressPct || 0))}%` }}
+                          />
+                        </div>
+                        <div className="text-[10px] flex justify-between text-rose-400">
+                          <span>SL</span>
+                          <span>{bot.slProgressPct ?? 0}%</span>
+                        </div>
+                        <div className="w-full h-1.5 bg-zinc-900 rounded overflow-hidden">
+                          <div
+                            className="h-full bg-rose-500"
+                            style={{ width: `${Math.max(0, Math.min(100, bot.slProgressPct || 0))}%` }}
+                          />
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

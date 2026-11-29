@@ -1708,6 +1708,8 @@ export interface RpiAssetRankingEntry {
   finalScore: number;
   recommendedDirection: BtcGridDirection | null;
   recommendedBotType: XPerpBotTypeRecommendation;
+  openPositionOnCreation?: boolean;
+  openPositionOnCreationReason?: string;
   rpiDataState: RpiDataState;
   rpiSharePct: number | null;
   nonRpiDepthUSD: number | null;
@@ -1741,6 +1743,8 @@ export interface BtcSignalRecommendation {
   botType: 'OKX Native Futures Grid' | XPerpBotTypeRecommendation;
   recommendedBotType?: XPerpBotTypeRecommendation;
   recommendedBotTypeReason?: string;
+  openPositionOnCreation?: boolean;
+  openPositionOnCreationReason?: string;
   direction: BtcGridDirection;
   preferredAlternationFrom?: BtcGridDirection | null;
   currentPrice: number;
@@ -1823,6 +1827,11 @@ export interface BtcMonitoredBot {
   cTime: number;
   uTime: number;
   confirmedClosedAt?: number;
+}
+
+export interface XPerpActiveBotEntry extends BtcMonitoredBot {
+  asset: XPerpAssetKey;
+  displayInstrument: string;
 }
 
 export interface BtcTelegramPreferences {

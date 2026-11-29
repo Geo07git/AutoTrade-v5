@@ -1631,9 +1631,10 @@ async function startServer() {
     try {
       const asset = parseXPerpAsset(req.query.asset);
       const shouldSync = req.query.sync === '1' || req.query.sync === 'true';
-      const status = shouldSync
-        ? await tradeBot.syncBtcSignalsBots(asset)
-        : tradeBot.getBtcSignalsFullStatus(asset);
+      if (shouldSync) {
+        await tradeBot.syncAllBtcSignalsBots();
+      }
+      const status = tradeBot.getBtcSignalsFullStatus(asset);
       const appStatus = tradeBot.getStatus();
       res.json({
         success: true,

@@ -23,6 +23,7 @@ import {
   RpiAssetRankingEntry,
   RpiConfig,
   RpiSnapshot,
+  XPerpActiveBotEntry,
   XPerpAssetKey,
   XPerpLiveExecutionRecord,
 } from '../../shared/types';
@@ -2748,10 +2749,31 @@ export class TradeBot {
     };
   }
 
+  public getAllActiveXPerpBots(): XPerpActiveBotEntry[] {
+    const monitors: Array<{ asset: XPerpAssetKey; displayInstrument: string; monitor: BtcXPerpSignalMonitor }> = [
+      { asset: 'BTC', displayInstrument: 'BTC-USD UM X-PERP', monitor: this.btcSignalMonitor },
+      { asset: 'ETH', displayInstrument: 'ETH-USD UM X-PERP', monitor: this.ethSignalMonitor },
+      { asset: 'ZEC', displayInstrument: 'ZEC-USD UM X-PERP', monitor: this.zecSignalMonitor },
+    ];
+    const out: XPerpActiveBotEntry[] = [];
+    for (const entry of monitors) {
+      const bots = entry.monitor.getFullStatus().activeBots || [];
+      for (const bot of bots) {
+        out.push({
+          ...bot,
+          asset: entry.asset,
+          displayInstrument: entry.displayInstrument,
+        });
+      }
+    }
+    return out;
+  }
+
   public getXPerpRankingOverview(): {
     ranking: RpiAssetRankingEntry[];
     rpiConfig: RpiConfig;
     lastLiveDecision: XPerpLiveExecutionRecord | null;
+    allActiveBots: XPerpActiveBotEntry[];
   } {
     const summaries = this.getXPerpSummaries();
     const ranking = rankXPerpCandidates({
@@ -2784,6 +2806,7 @@ export class TradeBot {
       ranking,
       rpiConfig: sanitizeRpiConfig(this.btcSignalMonitor.getConfig().rpi),
       lastLiveDecision: this.lastXPerpLiveDecision || null,
+      allActiveBots: this.getAllActiveXPerpBots(),
     };
   }
 
@@ -2795,6 +2818,14 @@ export class TradeBot {
     const monitor = this.getSignalMonitor(asset);
     await monitor.syncMonitoredBots();
     return monitor.getFullStatus();
+  }
+
+  public async syncAllBtcSignalsBots(): Promise<void> {
+    await Promise.allSettled([
+      this.btcSignalMonitor.syncMonitoredBots(),
+      this.ethSignalMonitor.syncMonitoredBots(),
+      this.zecSignalMonitor.syncMonitoredBots(),
+    ]);
   }
 
   public updateBtcSignalsConfig(

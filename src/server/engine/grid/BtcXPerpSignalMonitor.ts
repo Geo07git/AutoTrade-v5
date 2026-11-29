@@ -865,6 +865,100 @@ export function evaluateRecommendedBotType(params: {
   return { botType, reason: baseReason };
 }
 
+export function evaluateOpenPositionOnCreation(params: {
+  botType: XPerpBotTypeRecommendation;
+  direction: BtcGridDirection;
+  currentPrice: number;
+  minPx: number;
+  maxPx: number;
+  liveDirectionalBias: number;
+  adx1h: number | null;
+  rpiSnapshot?: RpiSnapshot | null;
+  riskStatus: BtcSignalRiskStatus;
+  finalScore: number;
+}): { openPositionOnCreation: boolean; reason: string } {
+  const {
+    botType,
+    currentPrice,
+    minPx,
+    maxPx,
+    liveDirectionalBias,
+    adx1h,
+    rpiSnapshot,
+    riskStatus,
+    finalScore,
+  } = params;
+
+  if (botType === 'Neutral Grid') {
+    return {
+      openPositionOnCreation: false,
+      reason:
+        'Neutral Grid pornește fără poziție inițială deschisă (OFF), plasând ordine limită de cumpărare și vânzare de ambele părți ale prețului.',
+    };
+  }
+
+  if (riskStatus !== 'VALID' || finalScore < 48) {
+    return {
+      openPositionOnCreation: false,
+      reason:
+        'Semnal cu avertisment de risc sau scor sub 48 — recomandat OFF (NU) pentru intrare treptată doar prin ordinele limită.',
+    };
+  }
+
+  if (rpiSnapshot?.dataState === 'VALID' && rpiSnapshot.rapidRpiWithdrawal) {
+    return {
+      openPositionOnCreation: false,
+      reason:
+        'Retragere rapidă RPI detectată — recomandat OFF (NU) pentru a evita intrarea imediată la prețul pieței.',
+    };
+  }
+
+  const bandPos = maxPx > minPx && currentPrice > 0 ? (currentPrice - minPx) / (maxPx - minPx) : 0.5;
+
+  if (botType === 'Long Grid') {
+    if (bandPos > 0.65) {
+      return {
+        openPositionOnCreation: false,
+        reason:
+          'Prețul este în treimea superioară a benzii (>65%) — recomandat OFF (NU) pentru acumulare pe retragere.',
+      };
+    }
+    if ((adx1h ?? 0) >= 22 && liveDirectionalBias >= 1.8) {
+      return {
+        openPositionOnCreation: true,
+        reason:
+          'Trend bullish activ (ADX >= 22, bias pozitiv) și preț în zona favorabilă — recomandat ON (DA) pentru deschiderea poziției inițiale.',
+      };
+    }
+    return {
+      openPositionOnCreation: false,
+      reason:
+        'Momentum bullish moderat — recomandat OFF (NU) pentru acumulare pasivă prin grilele inferioare.',
+    };
+  }
+
+  // Short Grid
+  if (bandPos < 0.35) {
+    return {
+      openPositionOnCreation: false,
+      reason:
+        'Prețul este în treimea inferioară a benzii (<35%) — recomandat OFF (NU) pentru a evita short aproape de suport.',
+    };
+  }
+  if ((adx1h ?? 0) >= 22 && liveDirectionalBias <= -1.8) {
+    return {
+      openPositionOnCreation: true,
+      reason:
+        'Trend bearish activ (ADX >= 22, bias negativ) și preț în zona favorabilă — recomandat ON (DA) pentru deschiderea poziției inițiale.',
+    };
+  }
+  return {
+    openPositionOnCreation: false,
+    reason:
+      'Momentum bearish moderat — recomandat OFF (NU) pentru distribuție pasivă prin grilele superioare.',
+  };
+}
+
 export function evaluateRpiFactor(params: {
   snapshot: RpiSnapshot | null | undefined;
   favoredDirection: BtcGridDirection;
@@ -1092,6 +1186,8 @@ export function rankXPerpCandidates(params: {
         finalScore: 0,
         recommendedDirection: null,
         recommendedBotType: 'Neutral Grid',
+        openPositionOnCreation: false,
+        openPositionOnCreationReason: 'Așteaptă prima analiză.',
         rpiDataState: 'UNAVAILABLE',
         rpiSharePct: null,
         nonRpiDepthUSD: null,
@@ -1131,6 +1227,8 @@ export function rankXPerpCandidates(params: {
       finalScore: rec.finalScore ?? 0,
       recommendedDirection: rec.direction,
       recommendedBotType: rec.recommendedBotType || 'Neutral Grid',
+      openPositionOnCreation: Boolean(rec.openPositionOnCreation),
+      openPositionOnCreationReason: rec.openPositionOnCreationReason,
       rpiDataState: rpiSnap?.dataState || 'UNAVAILABLE',
       rpiSharePct: rpiSnap?.dataState === 'VALID' ? rpiSnap.rpiSharePct : null,
       nonRpiDepthUSD: rpiSnap?.dataState === 'VALID' ? rpiSnap.nonRpiDepthUSD : null,
@@ -2571,6 +2669,19 @@ export class BtcXPerpSignalMonitor {
         now: issuedAt,
       });
 
+      const openPosEval = evaluateOpenPositionOnCreation({
+        botType: botTypeEval.botType,
+        direction,
+        currentPrice,
+        minPx: effMinPx,
+        maxPx: effMaxPx,
+        liveDirectionalBias,
+        adx1h: di1h.adx,
+        rpiSnapshot,
+        riskStatus,
+        finalScore,
+      });
+
       const recommendation: BtcSignalRecommendation = {
         id: proposalId,
         asset: this.assetSpec.asset,
@@ -2579,6 +2690,8 @@ export class BtcXPerpSignalMonitor {
         botType: 'OKX Native Futures Grid',
         recommendedBotType: botTypeEval.botType,
         recommendedBotTypeReason: botTypeEval.reason,
+        openPositionOnCreation: openPosEval.openPositionOnCreation,
+        openPositionOnCreationReason: openPosEval.reason,
         direction,
         preferredAlternationFrom: lastDir,
         currentPrice: parseFloat(currentPrice.toFixed(this.assetSpec.priceDecimals)),
@@ -2805,6 +2918,7 @@ export class BtcXPerpSignalMonitor {
       `${header}\n\n` +
       `• Instrument: ${this.assetSpec.displayInstrument} (${rec.instId})\n` +
       `• Tip bot recomandat: ${rec.recommendedBotType || 'Neutral Grid'} · Direcție: ${rec.direction} (OKX Native Futures Grid — deschidere manuală)\n` +
+      `• Open a position on creation: ${rec.openPositionOnCreation ? 'DA (ON)' : 'NU (OFF)'}${rec.openPositionOnCreationReason ? ` — ${rec.openPositionOnCreationReason}` : ''}\n` +
       `• Scor: ${scoreLine}\n` +
       `• Preț ${this.assetSpec.asset} actual: $${rec.currentPrice.toFixed(this.assetSpec.priceDecimals)}\n` +
       `• Interval recomandat: $${rec.minPx} – $${rec.maxPx} (diferență $${rec.rangeSpanUSD})\n` +
