@@ -30,11 +30,13 @@
 param(
     [int]    $Port = 3000,
     [string] $Pm2AppName = 'tradebot',
+    [string] $Pm2Home = '',
     [switch] $Status,
     [switch] $NoWait,
     [switch] $NoBackup,
     [switch] $NoBuild,
     [switch] $UsePm2,
+    [switch] $DetachedWorker,
     [int]    $HealthTimeoutSec = 30,
     [int]    $GracefulTimeoutSec = 12,
     [int]    $Pm2TimeoutSec = 30,
@@ -248,6 +250,29 @@ function Resolve-Pm2Runner {
     }
 }
 
+function Resolve-Pm2HomeFromDaemon {
+    param([string]$ExplicitPm2Home)
+    if (-not [string]::IsNullOrWhiteSpace($ExplicitPm2Home)) {
+        return $ExplicitPm2Home.Trim()
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:PM2_HOME)) {
+        return $env:PM2_HOME.Trim()
+    }
+    try {
+        $daemons = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.CommandLine -and $_.CommandLine -match 'PM2.*God Daemon\s+\(([^)]+)\)' })
+        foreach ($d in $daemons) {
+            if ($d.CommandLine -match 'PM2.*God Daemon\s+\(([^)]+)\)') {
+                $candidate = $Matches[1].Trim()
+                if ($candidate -and (Test-Path -LiteralPath $candidate)) {
+                    return $candidate
+                }
+            }
+        }
+    } catch {}
+    return ''
+}
+
 function Invoke-Pm2 {
     param(
         [pscustomobject] $Pm2Runner,
@@ -262,6 +287,9 @@ function Invoke-Pm2 {
     $envVars = @{
         PM2_NO_COLOR = '1'
         NO_COLOR     = '1'
+    }
+    if (-not [string]::IsNullOrWhiteSpace($script:EffectivePm2Home)) {
+        $envVars['PM2_HOME'] = $script:EffectivePm2Home
     }
 
     if ($Pm2Runner.NodeExe -and $Pm2Runner.Pm2Bin) {
@@ -529,7 +557,78 @@ function Show-LinesTail {
     }
 }
 
+function Test-IsDescendantOfAnyPid {
+    param([int]$ChildPid, [int[]]$AncestorPids)
+    $targets = @($AncestorPids | Where-Object { $_ -gt 0 })
+    if ($targets.Count -eq 0) { return $false }
+
+    $visited = New-Object 'System.Collections.Generic.HashSet[int]'
+    $cur = $ChildPid
+    for ($hop = 0; $hop -lt 16; $hop++) {
+        if ($cur -le 0 -or -not $visited.Add($cur)) { break }
+        if ($targets -contains $cur) { return $true }
+        try {
+            $procInfo = Get-CimInstance Win32_Process -Filter "ProcessId=$cur" -ErrorAction SilentlyContinue
+            if (-not $procInfo) { break }
+            $cur = [int]$procInfo.ParentProcessId
+        } catch {
+            break
+        }
+    }
+    return $false
+}
+
+function Start-DetachedRestartWorker {
+    $psExe = (Get-Process -Id $PID -ErrorAction SilentlyContinue).Path
+    if ([string]::IsNullOrWhiteSpace($psExe)) { $psExe = 'powershell.exe' }
+
+    $argParts = New-Object System.Collections.Generic.List[string]
+    [void] $argParts.Add('-NoProfile')
+    [void] $argParts.Add('-ExecutionPolicy')
+    [void] $argParts.Add('Bypass')
+    [void] $argParts.Add('-WindowStyle')
+    [void] $argParts.Add('Hidden')
+    [void] $argParts.Add('-File')
+    [void] $argParts.Add((Quote-Arg $PSCommandPath))
+    [void] $argParts.Add('-Port')
+    [void] $argParts.Add([string]$Port)
+    [void] $argParts.Add('-Pm2AppName')
+    [void] $argParts.Add((Quote-Arg $Pm2AppName))
+    if (-not [string]::IsNullOrWhiteSpace($script:EffectivePm2Home)) {
+        [void] $argParts.Add('-Pm2Home')
+        [void] $argParts.Add((Quote-Arg $script:EffectivePm2Home))
+    }
+    [void] $argParts.Add('-HealthTimeoutSec')
+    [void] $argParts.Add([string]$HealthTimeoutSec)
+    [void] $argParts.Add('-GracefulTimeoutSec')
+    [void] $argParts.Add([string]$GracefulTimeoutSec)
+    [void] $argParts.Add('-Pm2TimeoutSec')
+    [void] $argParts.Add([string]$Pm2TimeoutSec)
+    [void] $argParts.Add('-BuildTimeoutSec')
+    [void] $argParts.Add([string]$BuildTimeoutSec)
+    [void] $argParts.Add('-BackupKeep')
+    [void] $argParts.Add([string]$BackupKeep)
+    if ($NoWait) { [void] $argParts.Add('-NoWait') }
+    if ($NoBackup) { [void] $argParts.Add('-NoBackup') }
+    if ($NoBuild) { [void] $argParts.Add('-NoBuild') }
+    if ($UsePm2) { [void] $argParts.Add('-UsePm2') }
+    [void] $argParts.Add('-DetachedWorker')
+
+    $cmdLine = (Quote-Arg $psExe) + ' ' + ($argParts -join ' ')
+    $created = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+        CommandLine      = $cmdLine
+        CurrentDirectory = $root
+    } -ErrorAction Stop
+
+    if ($null -eq $created -or $created.ReturnValue -ne 0) {
+        $rc = if ($created) { $created.ReturnValue } else { 'null' }
+        throw "Win32_Process.Create a intors codul $rc"
+    }
+    return [int]$created.ProcessId
+}
+
 # ------------------------------------------------------------------ 0. stare
+$script:EffectivePm2Home = Resolve-Pm2HomeFromDaemon -ExplicitPm2Home $Pm2Home
 $npmRunner = Resolve-NodeAndNpm
 $pm2Runner = Resolve-Pm2Runner -NodeExe $npmRunner.NodeExe
 $pm2App = Get-Pm2AppInfo -Pm2Runner $pm2Runner -AppName $Pm2AppName -RepoRoot $root
@@ -548,6 +647,9 @@ Write-RestartLog ("repo      : {0}" -f $root)
 Write-RestartLog ("port      : {0}" -f $Port)
 Write-RestartLog ("mod       : {0}" -f $(if ($usePm2Mode) { "PM2 ($Pm2AppName)" } else { 'fallback netstat/dev' }))
 Write-RestartLog ("pm2       : {0}" -f $(if (-not $pm2Runner) { 'indisponibil' } elseif ($pm2App) { "$($pm2App.Name) [$($pm2App.Status)] pid=$($pm2App.Pid) restarts=$($pm2App.Restarts)" } else { "disponibil, dar '$Pm2AppName' nu e inregistrat pentru acest repo" }))
+if ($script:EffectivePm2Home) {
+    Write-RestartLog ("pm2 home  : {0}" -f $script:EffectivePm2Home)
+}
 if ($pm2App -and $pm2App.Script) {
     Write-Host ("pm2 script: {0}" -f $pm2App.Script)
 }
@@ -567,6 +669,21 @@ if ($Status) {
     Write-Host ""
     Write-Host "(mod -Status: nu s-a oprit si nu s-a pornit nimic)" -ForegroundColor DarkGray
     exit 0
+}
+
+# Daca restart-app.ps1 a fost lansat din server (UI Restart / sync-repo), ruleaza in
+# arborele de procese al serverului. Sub Windows, `pm2 stop` foloseste taskkill /T
+# si ar omori chiar acest script inainte de build & restart. Il detasam prin WMI.
+$treeTargets = @($listeners)
+if ($pm2App -and $pm2App.Pid -gt 0) { $treeTargets += $pm2App.Pid }
+if (-not $DetachedWorker -and (Test-IsDescendantOfAnyPid -ChildPid $PID -AncestorPids $treeTargets)) {
+    try {
+        $workerPid = Start-DetachedRestartWorker
+        Write-RestartLog ("   detasat worker independent PID {0} (in afara arborelui server/PM2)" -f $workerPid) 'Green'
+        exit 0
+    } catch {
+        Write-RestartLog ("   ATENTIE: detasarea WMI a esuat ({0}) - continui in procesul curent" -f $_.Exception.Message) 'Yellow'
+    }
 }
 
 # ------------------------------------------------------------------ 0. backup .data
