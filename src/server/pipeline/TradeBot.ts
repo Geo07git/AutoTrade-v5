@@ -20,7 +20,11 @@ import {
   BtcSignalsConfig,
   BtcSignalsFullStatus,
   BtcSignalsStatusSummary,
+  RpiAssetRankingEntry,
+  RpiConfig,
+  RpiSnapshot,
   XPerpAssetKey,
+  XPerpLiveExecutionRecord,
 } from '../../shared/types';
 import { IExecutionAdapter } from '../exchange/IExecutionAdapter';
 import { OKXAdapter } from '../exchange/OKXAdapter';
@@ -28,7 +32,13 @@ import { PaperExecutionAdapter } from '../exchange/PaperExecutionAdapter';
 import { NeutralGridEngine } from '../engine/grid/NeutralGridEngine';
 import { OKXNativeGridEngine } from '../engine/grid/OKXNativeGridEngine';
 import { GridBotAnalyzer } from '../engine/grid/GridBotAnalyzer';
-import { BtcXPerpSignalMonitor } from '../engine/grid/BtcXPerpSignalMonitor';
+import {
+  BtcXPerpSignalMonitor,
+  evaluateLiveEligibility,
+  evaluateRpiFactor,
+  rankXPerpCandidates,
+  sanitizeRpiConfig,
+} from '../engine/grid/BtcXPerpSignalMonitor';
 import { NeutralGridAnalyzer } from '../engine/grid/NeutralGridAnalyzer';
 import { GridOptimizer } from '../engine/grid/GridOptimizer';
 import { GridJournal } from '../engine/grid/GridJournal';
@@ -163,7 +173,10 @@ export class TradeBot {
   private deepSeekAgent: DeepSeekAgent;
   private researchCoordinator: ResearchCoordinator;
   private btcSignalMonitor: BtcXPerpSignalMonitor;
+  private ethSignalMonitor: BtcXPerpSignalMonitor;
   private zecSignalMonitor: BtcXPerpSignalMonitor;
+  private lastXPerpRankingChangeKey: string = '';
+  private lastXPerpLiveDecision?: XPerpLiveExecutionRecord;
 
   private state: BotState = 'INITIALIZING';
   private lastSyncTime: number = Date.now();
@@ -354,8 +367,7 @@ export class TradeBot {
     );
     this.anafTaxEngine = new AnafTaxEngine(this.okxAdapter);
     this.researchCoordinator = new ResearchCoordinator(this.okxAdapter);
-    // Dedicated, strictly read-only BTC & ZEC UM X-PERP monitors & signal advisors.
-    // Receives a narrow read-only OKX facade; zero order/stop/amend paths exist here.
+    // Dedicated BTC / ETH / ZEC UM X-PERP monitors & signal advisors with scoped RPI integration.
     const xPerpReadOnlyPort = {
       hasCredentials: () => this.okxAdapter.hasCredentials(),
       isCredentialsPermanentlyFailed: () => this.okxAdapter.isCredentialsPermanentlyFailed(),
@@ -367,6 +379,15 @@ export class TradeBot {
       getTickerPrice: (symbol: string) => this.okxAdapter.getTickerPrice(symbol),
       fetchMarketIntelligenceExtras: (instId: string) =>
         this.okxAdapter.fetchMarketIntelligenceExtras(instId),
+      getRpiSnapshot: (
+        instId: string,
+        opts?: {
+          depthLevels?: number;
+          maxAgeMs?: number;
+          rapidWithdrawalDropPct?: number;
+          refreshIfStale?: boolean;
+        }
+      ) => this.okxAdapter.getRpiSnapshot(instId, opts),
       getNativeContractGridBots: (
         mode?: 'pending' | 'history',
         isDemo?: boolean,
@@ -376,13 +397,26 @@ export class TradeBot {
       getNativeContractGridDetails: (algoId: string, isDemo?: boolean) =>
         this.okxAdapter.getNativeContractGridDetails(algoId, isDemo),
     };
+    const xPerpAuditHook = (
+      type: 'CONFIG_UPDATED' | 'GRID_RISK_TRIGGERED' | 'RISK_REJECTED' | 'SCAN_COMPLETED',
+      message: string,
+      details?: any
+    ) => this.logAudit(type, message, details);
+
     this.btcSignalMonitor = new BtcXPerpSignalMonitor(xPerpReadOnlyPort, {
       asset: 'BTC',
       telegramPort: telegramService,
+      onAuditEvent: xPerpAuditHook,
+    });
+    this.ethSignalMonitor = new BtcXPerpSignalMonitor(xPerpReadOnlyPort, {
+      asset: 'ETH',
+      telegramPort: telegramService,
+      onAuditEvent: xPerpAuditHook,
     });
     this.zecSignalMonitor = new BtcXPerpSignalMonitor(xPerpReadOnlyPort, {
       asset: 'ZEC',
       telegramPort: telegramService,
+      onAuditEvent: xPerpAuditHook,
     });
 
     // DeepSeek autonomous agent — decision layer on top of the OKX native grid engine.
@@ -1331,7 +1365,9 @@ export class TradeBot {
         this.okxCredsStore.flushSync();
         const bal = await this.okxAdapter.getWalletBalance();
         if (bal > 0) this.cachedLiveWalletBalance = bal;
+        void this.syncScopedRpiSymbols().catch(() => {});
         void this.btcSignalMonitor.syncMonitoredBots().catch(() => {});
+        void this.ethSignalMonitor.syncMonitoredBots().catch(() => {});
         void this.zecSignalMonitor.syncMonitoredBots().catch(() => {});
       }
     } catch {}
@@ -1801,7 +1837,7 @@ export class TradeBot {
           algoId: lb.botId,
           instId: lb.symbol,
           algoOrdType: 'contract_grid',
-          direction: 'neutral',
+          direction: lb.config.botDirection || 'neutral',
           environment: 'LIVE',
           state: lb.status === 'RUNNING' ? 'running' : 'stopped',
           minPx: lb.config.lowerPrice,
@@ -1950,6 +1986,7 @@ export class TradeBot {
         gridAnalyzer: this.gridBotAnalyzer.getStatusSummary(),
         deepSeekAgent: this.deepSeekAgent.getStatusSummary(),
         btcSignals: this.btcSignalMonitor.getStatusSummary(),
+        ethSignals: this.ethSignalMonitor.getStatusSummary(),
         zecSignals: this.zecSignalMonitor.getStatusSummary(),
         gridBots: this.gridEngine.getVisibleBots(),
         recentArbitrages: this.journal.getArbitrages(100),
@@ -2038,6 +2075,7 @@ export class TradeBot {
       gridAnalyzer: this.gridBotAnalyzer.getStatusSummary(),
       deepSeekAgent: this.deepSeekAgent.getStatusSummary(),
       btcSignals: this.btcSignalMonitor.getStatusSummary(),
+      ethSignals: this.ethSignalMonitor.getStatusSummary(),
       zecSignals: this.zecSignalMonitor.getStatusSummary(),
       gridBots: this.gridEngine.getVisibleBots(),
       recentArbitrages: this.journal.getArbitrages(100),
@@ -2279,10 +2317,15 @@ export class TradeBot {
         });
         await this.setExecutionMode('LIVE');
       }
+      const rawDir = String(params?.botDirection || params?.direction || 'neutral').toLowerCase();
+      const botDirection: 'neutral' | 'long' | 'short' =
+        rawDir === 'long' ? 'long' : rawDir === 'short' ? 'short' : 'neutral';
+
       const gridRes = await this.createGridBot({
         symbol: vp.instId,
         platform: 'OKX_EEA',
         mode: 'MANUAL',
+        botDirection,
         lowerPrice: vp.minPx,
         upperPrice: vp.maxPx,
         gridCount: vp.gridNum,
@@ -2313,7 +2356,7 @@ export class TradeBot {
           algoId: gridRes.bot.botId,
           instId: vp.instId,
           algoOrdType: 'contract_grid' as const,
-          direction: 'neutral' as const,
+          direction: botDirection,
           environment: 'LIVE' as const,
           state: 'running' as const,
           minPx: vp.minPx,
@@ -2617,9 +2660,26 @@ export class TradeBot {
       this.deepSeekAgent.startLoop();
     }
 
-    // BTC & ZEC UM X-PERP Read-Only Signal & Grid Monitors (120s analysis, 30s bot sync, immediate startup analysis)
+    // Scoped RPI registration + BTC / ETH / ZEC UM X-PERP Monitors (120s analysis, 30s bot sync)
+    void this.syncScopedRpiSymbols().catch(() => {});
     this.btcSignalMonitor.start();
+    this.ethSignalMonitor.start();
     this.zecSignalMonitor.start();
+  }
+
+  private async syncScopedRpiSymbols(): Promise<void> {
+    const baseIds = ['BTC-USD_UM_XPERP', 'ETH-USD_UM_XPERP', 'ZEC-USD_UM_XPERP'];
+    const resolved = await Promise.all(
+      baseIds.map(async (sym) => {
+        try {
+          const liveId = await this.okxAdapter.resolveLiveInstrumentId(sym);
+          return liveId || sym;
+        } catch {
+          return sym;
+        }
+      })
+    );
+    this.okxAdapter.registerRpiSymbols(resolved);
   }
 
   // Compatibility helpers for server routes
@@ -2671,13 +2731,59 @@ export class TradeBot {
   }
 
   private getSignalMonitor(asset: XPerpAssetKey = 'BTC'): BtcXPerpSignalMonitor {
-    return asset === 'ZEC' ? this.zecSignalMonitor : this.btcSignalMonitor;
+    if (asset === 'ZEC') return this.zecSignalMonitor;
+    if (asset === 'ETH') return this.ethSignalMonitor;
+    return this.btcSignalMonitor;
   }
 
-  public getXPerpSummaries(): { BTC: BtcSignalsStatusSummary; ZEC: BtcSignalsStatusSummary } {
+  public getXPerpSummaries(): {
+    BTC: BtcSignalsStatusSummary;
+    ETH: BtcSignalsStatusSummary;
+    ZEC: BtcSignalsStatusSummary;
+  } {
     return {
       BTC: this.btcSignalMonitor.getStatusSummary(),
+      ETH: this.ethSignalMonitor.getStatusSummary(),
       ZEC: this.zecSignalMonitor.getStatusSummary(),
+    };
+  }
+
+  public getXPerpRankingOverview(): {
+    ranking: RpiAssetRankingEntry[];
+    rpiConfig: RpiConfig;
+    lastLiveDecision: XPerpLiveExecutionRecord | null;
+  } {
+    const summaries = this.getXPerpSummaries();
+    const ranking = rankXPerpCandidates({
+      recommendations: {
+        BTC: this.btcSignalMonitor.getFullStatus().activeRecommendation,
+        ETH: this.ethSignalMonitor.getFullStatus().activeRecommendation,
+        ZEC: this.zecSignalMonitor.getFullStatus().activeRecommendation,
+      },
+      activeBotsCountByAsset: {
+        BTC: summaries.BTC.activeBotsCount,
+        ETH: summaries.ETH.activeBotsCount,
+        ZEC: summaries.ZEC.activeBotsCount,
+      },
+    });
+    const rankingKey = ranking
+      .map((r) => `${r.asset}:${r.liveEligible}:${r.recommendedBotType}:${Math.round(r.finalScore)}`)
+      .join('|');
+    if (this.lastXPerpRankingChangeKey && this.lastXPerpRankingChangeKey !== rankingKey) {
+      const top = ranking[0];
+      if (top) {
+        this.logAudit(
+          'SCAN_COMPLETED',
+          `[BTC/ETH/ZEC Clasament] #1 ${top.asset} (Scor ${top.finalScore} | RPI ${top.rpiAdjustment >= 0 ? '+' : ''}${top.rpiAdjustment} | ${top.recommendedBotType} | ${top.eligibilityStatus})`,
+          { ranking }
+        );
+      }
+    }
+    this.lastXPerpRankingChangeKey = rankingKey;
+    return {
+      ranking,
+      rpiConfig: sanitizeRpiConfig(this.btcSignalMonitor.getConfig().rpi),
+      lastLiveDecision: this.lastXPerpLiveDecision || null,
     };
   }
 
@@ -2696,7 +2802,25 @@ export class TradeBot {
     asset: XPerpAssetKey = 'BTC'
   ): { success: boolean; config: BtcSignalsConfig; status: BtcSignalsFullStatus } {
     const monitor = this.getSignalMonitor(asset);
-    const config = monitor.updateConfig(updates || {});
+    const { rpi, ...restUpdates } = updates || {};
+    let config = monitor.updateConfig(restUpdates);
+
+    if (rpi && typeof rpi === 'object') {
+      const mergedRpi = sanitizeRpiConfig({
+        ...(this.btcSignalMonitor.getConfig().rpi || {}),
+        ...rpi,
+      });
+      this.btcSignalMonitor.updateConfig({ rpi: mergedRpi });
+      this.ethSignalMonitor.updateConfig({ rpi: mergedRpi });
+      this.zecSignalMonitor.updateConfig({ rpi: mergedRpi });
+      config = monitor.getConfig();
+      this.logAudit(
+        'CONFIG_UPDATED',
+        `[BTC/ETH/ZEC RPI] Configurație RPI actualizată (depth=${mergedRpi.depthLevels}, range=${mergedRpi.maxNegativeAdjustment}..+${mergedRpi.maxPositiveAdjustment}, autoLive=${mergedRpi.autoExecuteLive}).`,
+        { rpi: mergedRpi }
+      );
+    }
+
     return {
       success: true,
       config,
@@ -2715,6 +2839,268 @@ export class TradeBot {
       success: true,
       status: monitor.getFullStatus(),
     };
+  }
+
+  public async runBtcSignalsAnalysisAll(): Promise<{
+    success: boolean;
+    ranking: RpiAssetRankingEntry[];
+    rpiConfig: RpiConfig;
+    lastLiveDecision: XPerpLiveExecutionRecord | null;
+    autoExecuteResult?: {
+      success: boolean;
+      avoided?: boolean;
+      error?: string;
+      decision?: XPerpLiveExecutionRecord;
+    };
+  }> {
+    const monitors: Array<[XPerpAssetKey, BtcXPerpSignalMonitor]> = [
+      ['BTC', this.btcSignalMonitor],
+      ['ETH', this.ethSignalMonitor],
+      ['ZEC', this.zecSignalMonitor],
+    ];
+    await Promise.allSettled(
+      monitors.map(async ([, m]) => {
+        await m.syncMonitoredBots().catch(() => {});
+        await m.runMarketAnalysis('MANUAL');
+      })
+    );
+
+    const overview = this.getXPerpRankingOverview();
+    let autoExecuteResult:
+      | {
+          success: boolean;
+          avoided?: boolean;
+          error?: string;
+          decision?: XPerpLiveExecutionRecord;
+        }
+      | undefined;
+
+    if (
+      overview.rpiConfig.autoExecuteLive &&
+      this.configStore.get().executionMode === 'LIVE' &&
+      !this.isKillSwitchEngagedForMode('LIVE') &&
+      overview.ranking[0]?.liveEligible
+    ) {
+      autoExecuteResult = await this.executeSelectedXPerpLiveDecision({
+        asset: overview.ranking[0].asset,
+        confirmLive: true,
+      });
+    }
+
+    return {
+      success: true,
+      ...this.getXPerpRankingOverview(),
+      autoExecuteResult,
+    };
+  }
+
+  public async executeSelectedXPerpLiveDecision(options?: {
+    asset?: XPerpAssetKey;
+    marginUSDT?: number;
+    leverage?: number;
+    confirmLive?: boolean;
+  }): Promise<{
+    success: boolean;
+    avoided?: boolean;
+    bot?: any;
+    error?: string;
+    decision?: XPerpLiveExecutionRecord;
+  }> {
+    const cfg = this.configStore.get();
+    const overview = this.getXPerpRankingOverview();
+    const rpiCfg = overview.rpiConfig;
+
+    const targetAsset: XPerpAssetKey =
+      options?.asset && ['BTC', 'ETH', 'ZEC'].includes(options.asset)
+        ? options.asset
+        : overview.ranking[0]?.asset || 'BTC';
+    const monitor = this.getSignalMonitor(targetAsset);
+    const fullStatus = monitor.getFullStatus();
+    const rec = fullStatus.activeRecommendation;
+
+    const recordDecision = (
+      action: XPerpLiveExecutionRecord['action'],
+      reason: string,
+      extra?: {
+        algoId?: string;
+        rpiAdjustment?: number;
+        rpiDataState?: RpiSnapshot['dataState'];
+        finalScore?: number;
+      }
+    ): XPerpLiveExecutionRecord => {
+      const dec: XPerpLiveExecutionRecord = {
+        timestamp: Date.now(),
+        asset: targetAsset,
+        instId: rec?.instId || fullStatus.instId,
+        botType: rec?.recommendedBotType || 'Neutral Grid',
+        action,
+        algoId: extra?.algoId,
+        finalScore: extra?.finalScore ?? rec?.finalScore ?? 0,
+        rpiAdjustment: extra?.rpiAdjustment ?? rec?.rpiAdjustment ?? 0,
+        rpiDataState: extra?.rpiDataState ?? rec?.rpiSnapshot?.dataState ?? 'UNAVAILABLE',
+        reason,
+      };
+      this.lastXPerpLiveDecision = dec;
+      return dec;
+    };
+
+    if (cfg.executionMode !== 'LIVE') {
+      const reason =
+        'Execuția din BTC/ETH/ZEC este blocată în modul PAPER. Comută terminalul în LIVE pentru deschidere reală.';
+      const decision = recordDecision('AVOIDED', reason);
+      this.logAudit('RISK_REJECTED', `[BTC/ETH/ZEC LIVE] ${reason}`, { targetAsset });
+      return { success: false, avoided: true, error: reason, decision };
+    }
+
+    if (this.isKillSwitchEngagedForMode('LIVE')) {
+      const reason = 'Kill Switch LIVE este activat. Deschiderea unui nou bot LIVE este blocată.';
+      const decision = recordDecision('AVOIDED', reason);
+      this.logAudit('RISK_REJECTED', `[BTC/ETH/ZEC LIVE] ${reason}`, { targetAsset });
+      return { success: false, avoided: true, error: reason, decision };
+    }
+
+    if (options?.confirmLive !== true) {
+      const reason = 'Confirmare explicită LIVE (confirmLive=true) necesară înainte de execuție.';
+      const decision = recordDecision('AVOIDED', reason);
+      return { success: false, avoided: true, error: reason, decision };
+    }
+
+    if (!this.hasOKXCredentials() || this.okxAdapter.isCredentialsPermanentlyFailed()) {
+      const reason = 'Acreditările OKX EEA lipsesc sau autentificarea este eșuată.';
+      const decision = recordDecision('FAILED', reason);
+      this.logAudit('RISK_REJECTED', `[BTC/ETH/ZEC LIVE] ${reason}`, { targetAsset });
+      return { success: false, error: reason, decision };
+    }
+
+    if (!rec) {
+      const reason = `Nu există recomandare activă pentru ${targetAsset}. Rulează analiza mai întâi.`;
+      const decision = recordDecision('AVOIDED', reason);
+      return { success: false, avoided: true, error: reason, decision };
+    }
+
+    // Check duplicate running AUTO-LIMIT bot on same contract
+    const normalizedInst = this.okxAdapter.normalizeSymbol
+      ? this.okxAdapter.normalizeSymbol(rec.instId)
+      : rec.instId;
+    const duplicateRunning = this.gridEngine
+      .getRunningBots()
+      .find((b) => b.executionMode === 'LIVE' && b.symbol === normalizedInst);
+    if (duplicateRunning) {
+      const reason = `Există deja un bot AUTO-LIMIT activ LIVE (#${duplicateRunning.botId}) pe ${normalizedInst}.`;
+      const decision = recordDecision('AVOIDED', reason);
+      this.logAudit('RISK_REJECTED', `[BTC/ETH/ZEC LIVE] ${reason}`, { targetAsset, normalizedInst });
+      return { success: false, avoided: true, error: reason, decision };
+    }
+
+    // Fresh pre-trade RPI verification right before placing LIVE order ladder
+    let freshRpi: RpiSnapshot | null = null;
+    if (rpiCfg.enabled) {
+      freshRpi = await this.okxAdapter
+        .getRpiSnapshot(rec.instId, {
+          depthLevels: rpiCfg.depthLevels,
+          maxAgeMs: rpiCfg.maxAgeMs,
+          rapidWithdrawalDropPct: rpiCfg.rapidWithdrawalDropPct,
+          refreshIfStale: true,
+        })
+        .catch(() => rec.rpiSnapshot || null);
+    }
+    const chosenBotType = rec.recommendedBotType || 'Neutral Grid';
+    const freshRpiEval = evaluateRpiFactor({
+      snapshot: freshRpi,
+      favoredDirection: rec.direction,
+      botType: chosenBotType,
+      config: rpiCfg,
+      asset: targetAsset,
+    });
+    const freshFinalScore = parseFloat(
+      Math.max(0, Math.min(100, (rec.initialScore ?? 50) + freshRpiEval.adjustment)).toFixed(1)
+    );
+    const livePriceNow = (await this.okxAdapter.getTickerPrice(rec.instId).catch(() => null)) || rec.currentPrice;
+    const freshEligibility = evaluateLiveEligibility({
+      recommendation: {
+        riskStatus: rec.riskStatus,
+        riskReasons: rec.riskReasons,
+        probabilityStatus: rec.probabilityStatus,
+        chosenDirectionProbabilityPct: rec.chosenDirectionProbabilityPct,
+        minPx: rec.minPx,
+        maxPx: rec.maxPx,
+        currentPrice: livePriceNow,
+        validUntil: rec.validUntil,
+        invalidatedAt: rec.invalidatedAt,
+        finalScore: freshFinalScore,
+      },
+      minProbabilityEdgePct: monitor.getConfig().minProbabilityEdgePct,
+      rpiEval: freshRpiEval,
+    });
+
+    if (freshEligibility.status !== 'LIVE_ELIGIBLE') {
+      const reason = `Eligibilitate LIVE respinsă pre-trade: ${freshEligibility.reasons.join(' ')}`;
+      const decision = recordDecision('AVOIDED', reason, {
+        rpiAdjustment: freshRpiEval.adjustment,
+        rpiDataState: freshRpi?.dataState || 'UNAVAILABLE',
+        finalScore: freshFinalScore,
+      });
+      this.logAudit('RISK_REJECTED', `[BTC/ETH/ZEC LIVE] ${reason}`, {
+        targetAsset,
+        freshRpi,
+        reasons: freshEligibility.reasons,
+      });
+      return { success: false, avoided: true, error: reason, decision };
+    }
+
+    const marginUSDT = Math.max(5, Number(options?.marginUSDT ?? rpiCfg.liveMarginUSDT) || 25);
+    const leverage = Math.max(1, Math.min(20, Math.round(Number(options?.leverage ?? rpiCfg.liveLeverage) || 3)));
+    const botDirection: 'neutral' | 'long' | 'short' =
+      chosenBotType === 'Long Grid'
+        ? 'long'
+        : chosenBotType === 'Short Grid'
+        ? 'short'
+        : 'neutral';
+
+    const createRes = await this.createNativeGridBot({
+      instId: rec.instId,
+      minPx: rec.minPx,
+      maxPx: rec.maxPx,
+      gridNum: rec.gridNum,
+      runType: '1',
+      lever: leverage,
+      sz: marginUSDT,
+      stopLossPct: rec.slMarginPct,
+      takeProfitPct: rec.tpMarginPct,
+      stopOnRangeBreakout: true,
+      botDirection,
+      direction: botDirection,
+      executionVariant: 'AUTO_LIMIT',
+    });
+
+    if (!createRes.success || !createRes.bot) {
+      const reason = createRes.error || 'Crearea botului LIVE AUTO-LIMIT a fost refuzată.';
+      const decision = recordDecision('FAILED', reason, {
+        rpiAdjustment: freshRpiEval.adjustment,
+        rpiDataState: freshRpi?.dataState || 'UNAVAILABLE',
+        finalScore: freshFinalScore,
+      });
+      this.logAudit('GRID_RISK_TRIGGERED', `[BTC/ETH/ZEC LIVE] Eșec deschidere ${targetAsset}: ${reason}`, {
+        targetAsset,
+        codes: createRes.codes,
+      });
+      return { success: false, error: reason, decision };
+    }
+
+    const reason = `Bot LIVE ${chosenBotType} deschis pe ${rec.instId} ($${marginUSDT.toFixed(2)} @ ${leverage}x | Scor ${freshFinalScore}, RPI ${freshRpiEval.adjustment >= 0 ? '+' : ''}${freshRpiEval.adjustment}).`;
+    const decision = recordDecision('OPENED_LIVE', reason, {
+      algoId: createRes.bot.algoId,
+      rpiAdjustment: freshRpiEval.adjustment,
+      rpiDataState: freshRpi?.dataState || 'UNAVAILABLE',
+      finalScore: freshFinalScore,
+    });
+    this.logAudit('CANDIDATE_SELECTED', `[BTC/ETH/ZEC LIVE] ${reason}`, {
+      algoId: createRes.bot.algoId,
+      targetAsset,
+      botType: chosenBotType,
+      freshRpi,
+    });
+    return { success: true, bot: createRes.bot, decision };
   }
 
   public async sendBtcSignalToTelegramNow(asset: XPerpAssetKey = 'BTC'): Promise<{

@@ -142,6 +142,7 @@ export interface NeutralGridBotConfig {
   marginInvestedUSDT: number;
   leverage: number;
   marginMode: 'cross' | 'isolated';
+  botDirection?: 'neutral' | 'long' | 'short';
   martingale: MartingaleConfig;
   risk: GridRiskConfig;
   autoManageRange?: boolean;
@@ -552,7 +553,7 @@ export interface OKXNativeGridBot {
   algoId: string;
   instId: string;
   algoOrdType: 'contract_grid';
-  direction: 'neutral';
+  direction: 'neutral' | 'long' | 'short';
   environment: 'LIVE';
   state: 'running' | 'stopping' | 'stopped' | 'pending_signal';
   minPx: number;
@@ -924,6 +925,7 @@ export interface BotStatusResponse {
   gridAnalyzer?: GridAnalyzerStatusSummary;
   deepSeekAgent?: Omit<DeepSeekAgentStatus, 'decisions'>;
   btcSignals?: BtcSignalsStatusSummary;
+  ethSignals?: BtcSignalsStatusSummary;
   zecSignals?: BtcSignalsStatusSummary;
   gridBots?: GridBotInstance[];
   recentArbitrages?: GridArbitrageEvent[];
@@ -1627,14 +1629,118 @@ export interface BtcHistoricalCalibrationResult {
   note: string;
 }
 
-export type XPerpAssetKey = 'BTC' | 'ZEC';
+export type XPerpAssetKey = 'BTC' | 'ETH' | 'ZEC';
+
+export type RpiDataState = 'VALID' | 'STALE' | 'UNAVAILABLE' | 'ERROR';
+export type XPerpBotTypeRecommendation = 'Neutral Grid' | 'Long Grid' | 'Short Grid';
+export type XPerpLiveEligibilityStatus = 'LIVE_ELIGIBLE' | 'INFO_ONLY';
+
+export interface RpiConfig {
+  enabled: boolean;
+  depthLevels: number;
+  maxAgeMs: number;
+  maxPositiveAdjustment: number;
+  maxNegativeAdjustment: number;
+  minNonRpiDepthUSD: number;
+  highRpiSharePct: number;
+  extremeRpiSharePct: number;
+  divergenceThreshold: number;
+  rapidWithdrawalDropPct: number;
+  minPersistentSamples: number;
+  autoExecuteLive: boolean;
+  liveMarginUSDT: number;
+  liveLeverage: number;
+}
+
+export interface RpiSnapshot {
+  instId: string;
+  dataState: RpiDataState;
+  dataSource: 'WS_RPI' | 'REST_RPI' | 'NONE';
+  wsConnected: boolean;
+  errorMessage?: string;
+  fetchedAt: number;
+  ageMs: number;
+  depthLevelsRequested: number;
+  depthLevelsAnalyzed: number;
+  ctVal: number;
+  ctMult: number;
+  ctValCcy: string;
+  ctType: string;
+  bestNonRpiBid: number | null;
+  bestNonRpiAsk: number | null;
+  bestRpiBid: number | null;
+  bestRpiAsk: number | null;
+  nonRpiBidUSD: number;
+  nonRpiAskUSD: number;
+  nonRpiDepthUSD: number;
+  rpiBidUSD: number;
+  rpiAskUSD: number;
+  rpiDepthUSD: number;
+  totalDepthUSD: number;
+  rpiSharePct: number;
+  nonRpiImbalance: number;
+  rpiImbalance: number;
+  imbalanceDivergence: number;
+  nonRpiDepthChangePct: number | null;
+  rpiDepthChangePct: number | null;
+  rpiShareDeltaPp: number | null;
+  rapidRpiWithdrawal: boolean;
+  rapidRpiWithdrawalDetail?: string;
+  persistenceSamples: number;
+  trueZeroRpi: boolean;
+}
+
+export interface RpiAssetRankingEntry {
+  rank: number;
+  asset: XPerpAssetKey;
+  instId: string;
+  displayInstrument: string;
+  selected: boolean;
+  liveEligible: boolean;
+  eligibilityStatus: XPerpLiveEligibilityStatus;
+  eligibilityReasons: string[];
+  probabilityStatus?: BtcProbabilityStatus;
+  chosenDirectionProbabilityPct?: number | null;
+  riskStatus?: BtcSignalRiskStatus;
+  riskReasons?: string[];
+  initialScore: number;
+  rpiAdjustment: number;
+  finalScore: number;
+  recommendedDirection: BtcGridDirection | null;
+  recommendedBotType: XPerpBotTypeRecommendation;
+  rpiDataState: RpiDataState;
+  rpiSharePct: number | null;
+  nonRpiDepthUSD: number | null;
+  rpiDepthUSD: number | null;
+  rapidRpiWithdrawal: boolean;
+  rpiExplanation: string[];
+  currentPrice: number;
+  activeBotsCount?: number;
+  validUntil?: number;
+  invalidatedAt?: number;
+}
+
+export interface XPerpLiveExecutionRecord {
+  timestamp: number;
+  asset: XPerpAssetKey;
+  instId: string;
+  botType: XPerpBotTypeRecommendation;
+  action: 'OPENED_LIVE' | 'AVOIDED' | 'FAILED';
+  algoId?: string;
+  finalScore: number;
+  rpiAdjustment: number;
+  rpiDataState: RpiDataState;
+  reason: string;
+}
 
 export interface BtcSignalRecommendation {
   id: string;
   asset?: XPerpAssetKey;
   instId: string;
   displayInstrument: string;
-  botType: 'OKX Native Futures Grid';
+  botType: 'OKX Native Futures Grid' | XPerpBotTypeRecommendation;
+  recommendedBotType?: XPerpBotTypeRecommendation;
+  recommendedBotTypeReason?: string;
   direction: BtcGridDirection;
   preferredAlternationFrom?: BtcGridDirection | null;
   currentPrice: number;
@@ -1651,6 +1757,14 @@ export interface BtcSignalRecommendation {
   shortProbabilityPct: number | null;
   chosenDirectionProbabilityPct: number | null;
   probabilityEdgePct: number | null;
+  initialScore?: number;
+  rpiAdjustment?: number;
+  finalScore?: number;
+  rpiExplanation?: string[];
+  rpiFallbackUsed?: boolean;
+  rpiSnapshot?: RpiSnapshot | null;
+  liveEligibility?: XPerpLiveEligibilityStatus;
+  liveEligibilityReasons?: string[];
   riskStatus: BtcSignalRiskStatus;
   riskReasons: string[];
   arguments: string[];
@@ -1728,6 +1842,7 @@ export interface BtcSignalsConfig {
   signalValidityMinutes: number;
   trackedAlgoIds?: string[];
   telegramPreferences: BtcTelegramPreferences;
+  rpi?: RpiConfig;
 }
 
 export interface BtcSignalHistoryEntry {
@@ -1742,6 +1857,12 @@ export interface BtcSignalHistoryEntry {
   chosenProbabilityPct: number | null;
   longProbabilityPct: number | null;
   shortProbabilityPct: number | null;
+  initialScore?: number;
+  rpiAdjustment?: number;
+  finalScore?: number;
+  recommendedBotType?: XPerpBotTypeRecommendation;
+  liveEligibility?: XPerpLiveEligibilityStatus;
+  rpiDataState?: RpiDataState;
   riskStatus: BtcSignalRiskStatus;
   trigger: 'STARTUP' | 'SCHEDULE' | 'BOT_CLOSED' | 'MANUAL';
   telegramSent: boolean;
@@ -1756,6 +1877,12 @@ export interface BtcSignalsStatusSummary {
   instId: string;
   currentPrice: number;
   recommendedDirection: BtcGridDirection | null;
+  recommendedBotType?: XPerpBotTypeRecommendation;
+  initialScore?: number;
+  rpiAdjustment?: number;
+  finalScore?: number;
+  liveEligibility?: XPerpLiveEligibilityStatus;
+  rpiDataState?: RpiDataState;
   probabilityStatus: BtcProbabilityStatus;
   longProbabilityPct: number | null;
   shortProbabilityPct: number | null;
@@ -1779,6 +1906,7 @@ export interface BtcSignalsFullStatus {
   lastAnalysisError?: string;
   lastBotSyncError?: string;
   activeRecommendation: BtcSignalRecommendation | null;
+  rpiSnapshot?: RpiSnapshot | null;
   activeBots: BtcMonitoredBot[];
   recentClosedBots: BtcMonitoredBot[];
   signalHistory: BtcSignalHistoryEntry[];

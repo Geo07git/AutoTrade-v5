@@ -1,8 +1,244 @@
 import crypto from 'crypto';
 import WebSocket from 'ws';
-import { Kline, OKXRawPosition, OrderStatus, OrderSide, OKXFeeTierInfo } from '../../shared/types';
+import {
+  Kline,
+  OKXRawPosition,
+  OrderStatus,
+  OrderSide,
+  OKXFeeTierInfo,
+  RpiDataState,
+  RpiSnapshot,
+} from '../../shared/types';
 import { setLiveFeeRates, getLiveFeeRates, calculateVolumeFeeBreakdown } from '../../shared/fees';
 import { IExecutionAdapter, InstrumentLotFilter, ConnectionTestResult } from './IExecutionAdapter';
+
+export interface ContractNotionalSpec {
+  ctVal?: number;
+  ctMult?: number;
+  ctValCcy?: string;
+  ctType?: string;
+  instType?: string;
+}
+
+/**
+ * Computes USD notional for an OKX order-book level using actual OKX contract specs.
+ * - SPOT: px * qty
+ * - Inverse contracts (ctType === 'inverse' or ctValCcy === 'USD'): qty * ctVal * ctMult
+ * - Linear contracts (e.g. BTC/ETH/ZEC _UM_XPERP where ctValCcy is base coin): px * qty * ctVal * ctMult
+ */
+export function computeContractNotionalUSD(
+  px: number,
+  qty: number,
+  spec?: ContractNotionalSpec
+): number {
+  if (!Number.isFinite(px) || px <= 0 || !Number.isFinite(qty) || qty <= 0) return 0;
+  const instType = String(spec?.instType || '').toUpperCase();
+  if (instType === 'SPOT') {
+    return px * qty;
+  }
+  const ctVal = spec?.ctVal && spec.ctVal > 0 ? spec.ctVal : 1;
+  const ctMult = spec?.ctMult && spec.ctMult > 0 ? spec.ctMult : 1;
+  const ctType = String(spec?.ctType || '').toLowerCase();
+  const ctValCcy = String(spec?.ctValCcy || '').toUpperCase();
+
+  if (ctType === 'inverse' || ctValCcy === 'USD') {
+    return qty * ctVal * ctMult;
+  }
+  return px * qty * ctVal * ctMult;
+}
+
+export interface ParsedRpiBookLevel {
+  px: number;
+  totalQty: number;
+  nonRpiQty: number;
+  rpiQty: number;
+}
+
+export function parseRawRpiLevels(
+  rawLevels: unknown[],
+  maxLevels: number
+): ParsedRpiBookLevel[] {
+  const out: ParsedRpiBookLevel[] = [];
+  if (!Array.isArray(rawLevels) || maxLevels <= 0) return out;
+  for (let i = 0; i < rawLevels.length && out.length < maxLevels; i++) {
+    const row = rawLevels[i];
+    if (!Array.isArray(row) || row.length < 3) continue;
+    const px = parseFloat(String(row[0]));
+    const totalQty = Math.max(0, parseFloat(String(row[1])) || 0);
+    const rawNonRpi = Math.max(0, parseFloat(String(row[2])) || 0);
+    if (!Number.isFinite(px) || px <= 0 || totalQty <= 0) continue;
+    const nonRpiQty = Math.min(totalQty, rawNonRpi);
+    const rpiQty = Math.max(0, totalQty - nonRpiQty);
+    out.push({ px, totalQty, nonRpiQty, rpiQty });
+  }
+  return out;
+}
+
+export interface RpiHistoryEntry {
+  fetchedAt: number;
+  nonRpiDepthUSD: number;
+  rpiDepthUSD: number;
+  rpiSharePct: number;
+}
+
+export function buildRpiSnapshotFromLevels(params: {
+  instId: string;
+  rawBids: unknown[];
+  rawAsks: unknown[];
+  depthLevelsRequested?: number;
+  spec?: ContractNotionalSpec;
+  dataSource: 'WS_RPI' | 'REST_RPI';
+  wsConnected: boolean;
+  fetchedAt?: number;
+  now?: number;
+  maxAgeMs?: number;
+  bboOverride?: {
+    bestRpiBid?: number | null;
+    bestRpiAsk?: number | null;
+    bestNonRpiBid?: number | null;
+    bestNonRpiAsk?: number | null;
+  };
+  history?: RpiHistoryEntry[];
+  rapidWithdrawalDropPct?: number;
+}): RpiSnapshot {
+  const depthLevelsRequested = Math.max(1, Math.round(params.depthLevelsRequested || 40));
+  const bids = parseRawRpiLevels(params.rawBids, depthLevelsRequested);
+  const asks = parseRawRpiLevels(params.rawAsks, depthLevelsRequested);
+  const spec = params.spec || { ctVal: 1, ctMult: 1, ctValCcy: 'USDT', ctType: 'linear' };
+
+  let nonRpiBidUSD = 0;
+  let rpiBidUSD = 0;
+  let bestNonRpiBid: number | null = params.bboOverride?.bestNonRpiBid ?? null;
+  let bestRpiBid: number | null = params.bboOverride?.bestRpiBid ?? null;
+
+  for (const lvl of bids) {
+    nonRpiBidUSD += computeContractNotionalUSD(lvl.px, lvl.nonRpiQty, spec);
+    rpiBidUSD += computeContractNotionalUSD(lvl.px, lvl.rpiQty, spec);
+    if (bestNonRpiBid === null && lvl.nonRpiQty > 0) bestNonRpiBid = lvl.px;
+    if (bestRpiBid === null && lvl.rpiQty > 0) bestRpiBid = lvl.px;
+  }
+
+  let nonRpiAskUSD = 0;
+  let rpiAskUSD = 0;
+  let bestNonRpiAsk: number | null = params.bboOverride?.bestNonRpiAsk ?? null;
+  let bestRpiAsk: number | null = params.bboOverride?.bestRpiAsk ?? null;
+
+  for (const lvl of asks) {
+    nonRpiAskUSD += computeContractNotionalUSD(lvl.px, lvl.nonRpiQty, spec);
+    rpiAskUSD += computeContractNotionalUSD(lvl.px, lvl.rpiQty, spec);
+    if (bestNonRpiAsk === null && lvl.nonRpiQty > 0) bestNonRpiAsk = lvl.px;
+    if (bestRpiAsk === null && lvl.rpiQty > 0) bestRpiAsk = lvl.px;
+  }
+
+  const nonRpiDepthUSD = parseFloat((nonRpiBidUSD + nonRpiAskUSD).toFixed(2));
+  const rpiDepthUSD = parseFloat((rpiBidUSD + rpiAskUSD).toFixed(2));
+  const totalDepthUSD = parseFloat((nonRpiDepthUSD + rpiDepthUSD).toFixed(2));
+  const rpiSharePct =
+    totalDepthUSD > 0 ? parseFloat(((rpiDepthUSD / totalDepthUSD) * 100).toFixed(2)) : 0;
+  const nonRpiImbalance =
+    nonRpiDepthUSD > 0
+      ? parseFloat(((nonRpiBidUSD - nonRpiAskUSD) / nonRpiDepthUSD).toFixed(4))
+      : 0;
+  const rpiImbalance =
+    rpiDepthUSD > 0 ? parseFloat(((rpiBidUSD - rpiAskUSD) / rpiDepthUSD).toFixed(4)) : 0;
+  const imbalanceDivergence =
+    rpiDepthUSD > 0 && nonRpiDepthUSD > 0
+      ? parseFloat(Math.abs(nonRpiImbalance - rpiImbalance).toFixed(4))
+      : 0;
+
+  const fetchedAt = params.fetchedAt ?? Date.now();
+  const now = params.now ?? fetchedAt;
+  const ageMs = Math.max(0, now - fetchedAt);
+  const maxAgeMs = Math.max(1000, params.maxAgeMs ?? 10_000);
+
+  let dataState: RpiDataState = 'VALID';
+  if (bids.length === 0 && asks.length === 0) {
+    dataState = 'UNAVAILABLE';
+  } else if (ageMs > maxAgeMs) {
+    dataState = 'STALE';
+  }
+
+  // Rolling variation and rapid RPI withdrawal check
+  const history = Array.isArray(params.history) ? params.history : [];
+  const prev = history.length > 0 ? history[history.length - 1] : null;
+  const nonRpiDepthChangePct =
+    prev && prev.nonRpiDepthUSD > 0
+      ? parseFloat((((nonRpiDepthUSD - prev.nonRpiDepthUSD) / prev.nonRpiDepthUSD) * 100).toFixed(2))
+      : null;
+  const rpiDepthChangePct =
+    prev && prev.rpiDepthUSD > 0
+      ? parseFloat((((rpiDepthUSD - prev.rpiDepthUSD) / prev.rpiDepthUSD) * 100).toFixed(2))
+      : null;
+  const rpiShareDeltaPp =
+    prev ? parseFloat((rpiSharePct - prev.rpiSharePct).toFixed(2)) : null;
+
+  const dropThreshold = Math.max(15, params.rapidWithdrawalDropPct ?? 45);
+  let rapidRpiWithdrawal = false;
+  let rapidRpiWithdrawalDetail: string | undefined;
+  const recentWindow = history.slice(-3);
+  const peakRecentRpi = recentWindow.reduce((m, h) => Math.max(m, h.rpiDepthUSD), 0);
+  if (peakRecentRpi >= 1000) {
+    const dropFromPeakPct = ((peakRecentRpi - rpiDepthUSD) / peakRecentRpi) * 100;
+    if (dropFromPeakPct >= dropThreshold) {
+      rapidRpiWithdrawal = true;
+      rapidRpiWithdrawalDetail = `RPI a scăzut cu ${dropFromPeakPct.toFixed(1)}% (de la $${peakRecentRpi.toFixed(0)} la $${rpiDepthUSD.toFixed(0)})`;
+    }
+  }
+
+  return {
+    instId: params.instId,
+    dataState,
+    dataSource: params.dataSource,
+    wsConnected: params.wsConnected,
+    fetchedAt,
+    ageMs,
+    depthLevelsRequested,
+    depthLevelsAnalyzed: Math.max(bids.length, asks.length),
+    ctVal: spec.ctVal && spec.ctVal > 0 ? spec.ctVal : 1,
+    ctMult: spec.ctMult && spec.ctMult > 0 ? spec.ctMult : 1,
+    ctValCcy: spec.ctValCcy || 'USDT',
+    ctType: spec.ctType || 'linear',
+    bestNonRpiBid,
+    bestNonRpiAsk,
+    bestRpiBid,
+    bestRpiAsk,
+    nonRpiBidUSD: parseFloat(nonRpiBidUSD.toFixed(2)),
+    nonRpiAskUSD: parseFloat(nonRpiAskUSD.toFixed(2)),
+    nonRpiDepthUSD,
+    rpiBidUSD: parseFloat(rpiBidUSD.toFixed(2)),
+    rpiAskUSD: parseFloat(rpiAskUSD.toFixed(2)),
+    rpiDepthUSD,
+    totalDepthUSD,
+    rpiSharePct,
+    nonRpiImbalance,
+    rpiImbalance,
+    imbalanceDivergence,
+    nonRpiDepthChangePct,
+    rpiDepthChangePct,
+    rpiShareDeltaPp,
+    rapidRpiWithdrawal,
+    rapidRpiWithdrawalDetail,
+    persistenceSamples: history.length + (dataState === 'VALID' ? 1 : 0),
+    trueZeroRpi: dataState === 'VALID' && rpiDepthUSD === 0,
+  };
+}
+
+interface RpiBookBuffer {
+  bids: Map<string, [string, string, string, string]>;
+  asks: Map<string, [string, string, string, string]>;
+  updatedAt: number;
+  dataSource: 'WS_RPI' | 'REST_RPI';
+  bbo?: {
+    bestRpiBid: number | null;
+    bestRpiAsk: number | null;
+    bestNonRpiBid: number | null;
+    bestNonRpiAsk: number | null;
+    ts: number;
+  };
+  history: RpiHistoryEntry[];
+  lastError?: string;
+  lastErrorAt?: number;
+}
 
 export class OKXAdapter implements IExecutionAdapter {
   private apiKey: string;
@@ -1528,6 +1764,7 @@ export class OKXAdapter implements IExecutionAdapter {
                 const lotSz = parseFloat(info.lotSz || '1') || 1;
                 const tickSz = parseFloat(info.tickSz || '0.01') || 0.01;
                 const ctVal = parseFloat(info.ctVal || '1') || 1;
+                const ctMult = parseFloat(info.ctMult || '1') || 1;
                 this.instrumentFilters.set(info.instId, {
                   symbol: info.instId,
                   minOrderQty: minSz,
@@ -1536,7 +1773,10 @@ export class OKXAdapter implements IExecutionAdapter {
                   minNotionalValue: 5,
                   tickSize: tickSz,
                   ctVal,
+                  ctMult,
                   ctValCcy: info.ctValCcy || info.settleCcy || 'USDT',
+                  ctType: info.ctType || 'linear',
+                  instType: info.instType || instType,
                 });
               }
             }
@@ -1598,6 +1838,7 @@ export class OKXAdapter implements IExecutionAdapter {
         const lotSz = parseFloat(info.lotSz || '1');
         const tickSz = parseFloat(info.tickSz || '0.01');
         const ctVal = parseFloat(info.ctVal || '1');
+        const ctMult = parseFloat(info.ctMult || '1') || 1;
 
         const filter: InstrumentLotFilter = {
           symbol: instId,
@@ -1607,7 +1848,10 @@ export class OKXAdapter implements IExecutionAdapter {
           minNotionalValue: 5,
           tickSize: tickSz,
           ctVal,
+          ctMult,
           ctValCcy: info.ctValCcy || info.settleCcy || 'USDT',
+          ctType: info.ctType || (isFutures ? 'linear' : 'linear'),
+          instType: info.instType || (isFutures ? 'FUTURES' : 'SWAP'),
         };
 
         this.instrumentFilters.set(instId, filter);
@@ -2846,20 +3090,562 @@ export class OKXAdapter implements IExecutionAdapter {
     return null;
   }
 
+  // =========================================================================
+  // OKX RPI (RETAIL PRICE IMPROVEMENT) STREAM & REST — SCOPED TO BTC/ETH/ZEC
+  // Uses port 443 public WS (avoiding deprecated 8443 notice 64010) and
+  // GET /api/v5/market/books-rpi with existing token-bucket pacing.
+  // =========================================================================
+  private wsRpiPublic?: WebSocket;
+  private rpiPingInterval?: NodeJS.Timeout;
+  private rpiReconnectTimer?: NodeJS.Timeout;
+  private isRpiWsConnected: boolean = false;
+  private registeredRpiSymbols: Set<string> = new Set();
+  private subscribedRpiSymbols: Set<string> = new Set();
+  private rpiBookBuffers: Map<string, RpiBookBuffer> = new Map();
+  private rpiRestInFlight: Map<string, Promise<RpiSnapshot>> = new Map();
+  private isClosingAdapter: boolean = false;
+
+  private getRpiWsUrl(): string {
+    return this.region === 'GLOBAL'
+      ? 'wss://ws.okx.com/ws/v5/public'
+      : 'wss://wseea.okx.com/ws/v5/public';
+  }
+
+  private getOrCreateRpiBuffer(instId: string): RpiBookBuffer {
+    let buf = this.rpiBookBuffers.get(instId);
+    if (!buf) {
+      buf = {
+        bids: new Map(),
+        asks: new Map(),
+        updatedAt: 0,
+        dataSource: 'REST_RPI',
+        history: [],
+      };
+      this.rpiBookBuffers.set(instId, buf);
+    }
+    return buf;
+  }
+
+  public registerRpiSymbols(instIds: string[]): void {
+    const cleanIds = instIds
+      .map((s) => this.normalizeSymbol(s))
+      .filter(Boolean);
+    if (cleanIds.length === 0) return;
+
+    const newlyAdded: string[] = [];
+    for (const id of cleanIds) {
+      if (!this.registeredRpiSymbols.has(id)) {
+        this.registeredRpiSymbols.add(id);
+        this.getOrCreateRpiBuffer(id);
+        newlyAdded.push(id);
+      }
+    }
+
+    if (!this.wsRpiPublic) {
+      this.initRpiWebSocket();
+      return;
+    }
+
+    if (this.wsRpiPublic.readyState === WebSocket.OPEN && newlyAdded.length > 0) {
+      const args: Array<{ channel: string; instId: string }> = [];
+      for (const instId of newlyAdded) {
+        if (!this.subscribedRpiSymbols.has(instId)) {
+          this.subscribedRpiSymbols.add(instId);
+          args.push({ channel: 'books-rpi', instId });
+          args.push({ channel: 'bbo-rpi-tbt', instId });
+        }
+      }
+      if (args.length > 0) {
+        try {
+          this.wsRpiPublic.send(JSON.stringify({ op: 'subscribe', args }));
+        } catch {}
+      }
+    }
+  }
+
+  public initRpiWebSocket(): void {
+    if (this.wsRpiPublic || this.isClosingAdapter || this.registeredRpiSymbols.size === 0) return;
+
+    try {
+      const url = this.getRpiWsUrl();
+      this.wsRpiPublic = new WebSocket(url);
+
+      this.wsRpiPublic.on('open', () => {
+        this.isRpiWsConnected = true;
+        if (this.rpiPingInterval) clearInterval(this.rpiPingInterval);
+        this.rpiPingInterval = setInterval(() => {
+          if (this.wsRpiPublic && this.wsRpiPublic.readyState === WebSocket.OPEN) {
+            try {
+              this.wsRpiPublic.send('ping');
+            } catch {}
+          }
+        }, 20_000);
+
+        const args: Array<{ channel: string; instId: string }> = [];
+        this.subscribedRpiSymbols.clear();
+        for (const instId of this.registeredRpiSymbols) {
+          this.subscribedRpiSymbols.add(instId);
+          args.push({ channel: 'books-rpi', instId });
+          args.push({ channel: 'bbo-rpi-tbt', instId });
+        }
+        if (args.length > 0 && this.wsRpiPublic?.readyState === WebSocket.OPEN) {
+          try {
+            this.wsRpiPublic.send(JSON.stringify({ op: 'subscribe', args }));
+          } catch {}
+        }
+      });
+
+      this.wsRpiPublic.on('message', (raw: WebSocket.Data) => {
+        const text = raw.toString();
+        if (text === 'pong') return;
+        try {
+          const msg = JSON.parse(text);
+          const channel = msg?.arg?.channel;
+          const instId = String(msg?.arg?.instId || '');
+          if (!instId || !Array.isArray(msg?.data) || msg.data.length === 0) return;
+          if (!this.registeredRpiSymbols.has(instId)) return;
+
+          if (channel === 'books-rpi') {
+            this.applyBooksRpiWsMessage(instId, msg.action, msg.data[0]);
+          } else if (channel === 'bbo-rpi-tbt') {
+            this.applyBboRpiWsMessage(instId, msg.data[0]);
+          }
+        } catch {}
+      });
+
+      this.wsRpiPublic.on('error', (err: any) => {
+        const msg = err?.message || 'WS RPI error';
+        for (const instId of this.registeredRpiSymbols) {
+          const buf = this.getOrCreateRpiBuffer(instId);
+          buf.lastError = msg;
+          buf.lastErrorAt = Date.now();
+        }
+      });
+
+      this.wsRpiPublic.on('close', () => {
+        this.isRpiWsConnected = false;
+        if (this.rpiPingInterval) {
+          clearInterval(this.rpiPingInterval);
+          this.rpiPingInterval = undefined;
+        }
+        this.wsRpiPublic = undefined;
+        this.subscribedRpiSymbols.clear();
+        if (!this.isClosingAdapter && this.registeredRpiSymbols.size > 0) {
+          if (this.rpiReconnectTimer) clearTimeout(this.rpiReconnectTimer);
+          this.rpiReconnectTimer = setTimeout(() => {
+            this.rpiReconnectTimer = undefined;
+            this.initRpiWebSocket();
+          }, 3_000);
+          this.rpiReconnectTimer.unref?.();
+        }
+      });
+    } catch (err: any) {
+      this.isRpiWsConnected = false;
+      for (const instId of this.registeredRpiSymbols) {
+        const buf = this.getOrCreateRpiBuffer(instId);
+        buf.lastError = err?.message || 'WS RPI init error';
+        buf.lastErrorAt = Date.now();
+      }
+    }
+  }
+
+  private applyBooksRpiWsMessage(instId: string, action: string | undefined, book: any): void {
+    if (!book || typeof book !== 'object') return;
+    const buf = this.getOrCreateRpiBuffer(instId);
+    const isSnapshot = action === 'snapshot' || (buf.bids.size === 0 && buf.asks.size === 0);
+
+    if (isSnapshot) {
+      buf.bids.clear();
+      buf.asks.clear();
+    }
+
+    const applySide = (
+      map: Map<string, [string, string, string, string]>,
+      rows: unknown[] | undefined
+    ) => {
+      if (!Array.isArray(rows)) return;
+      for (const row of rows) {
+        if (!Array.isArray(row) || row.length < 3) continue;
+        const pxKey = String(row[0]);
+        const totalQty = parseFloat(String(row[1])) || 0;
+        if (totalQty <= 0) {
+          map.delete(pxKey);
+        } else {
+          map.set(pxKey, [
+            pxKey,
+            String(row[1]),
+            String(row[2]),
+            String(row[3] ?? '0'),
+          ]);
+        }
+      }
+    };
+
+    applySide(buf.bids, book.bids);
+    applySide(buf.asks, book.asks);
+
+    // Keep bounded sorted sizes to avoid unbounded growth
+    if (buf.bids.size > 200) {
+      const topBids = Array.from(buf.bids.values())
+        .sort((a, b) => parseFloat(b[0]) - parseFloat(a[0]))
+        .slice(0, 120);
+      buf.bids = new Map(topBids.map((r) => [r[0], r]));
+    }
+    if (buf.asks.size > 200) {
+      const topAsks = Array.from(buf.asks.values())
+        .sort((a, b) => parseFloat(a[0]) - parseFloat(b[0]))
+        .slice(0, 120);
+      buf.asks = new Map(topAsks.map((r) => [r[0], r]));
+    }
+
+    buf.updatedAt = Date.now();
+    buf.dataSource = 'WS_RPI';
+    buf.lastError = undefined;
+    this.recordRpiHistorySample(instId, buf, 40);
+  }
+
+  private applyBboRpiWsMessage(instId: string, item: any): void {
+    if (!item || typeof item !== 'object') return;
+    const buf = this.getOrCreateRpiBuffer(instId);
+    const bids = parseRawRpiLevels(item.bids || [], 5);
+    const asks = parseRawRpiLevels(item.asks || [], 5);
+
+    let bestRpiBid: number | null = null;
+    let bestNonRpiBid: number | null = null;
+    for (const l of bids) {
+      if (bestNonRpiBid === null && l.nonRpiQty > 0) bestNonRpiBid = l.px;
+      if (bestRpiBid === null && l.rpiQty > 0) bestRpiBid = l.px;
+    }
+
+    let bestRpiAsk: number | null = null;
+    let bestNonRpiAsk: number | null = null;
+    for (const l of asks) {
+      if (bestNonRpiAsk === null && l.nonRpiQty > 0) bestNonRpiAsk = l.px;
+      if (bestRpiAsk === null && l.rpiQty > 0) bestRpiAsk = l.px;
+    }
+
+    buf.bbo = {
+      bestRpiBid,
+      bestRpiAsk,
+      bestNonRpiBid,
+      bestNonRpiAsk,
+      ts: Date.now(),
+    };
+  }
+
+  private recordRpiHistorySample(
+    instId: string,
+    buf: RpiBookBuffer,
+    depthLevels: number
+  ): void {
+    // Sample history at most once every 3s to prevent high-frequency tick jitter from erasing withdrawal window
+    const lastHist = buf.history[buf.history.length - 1];
+    const now = Date.now();
+    if (lastHist && now - lastHist.fetchedAt < 3_000) {
+      return;
+    }
+
+    const filter = this.instrumentFilters.get(instId);
+    const sortedBids = Array.from(buf.bids.values())
+      .sort((a, b) => parseFloat(b[0]) - parseFloat(a[0]))
+      .slice(0, depthLevels);
+    const sortedAsks = Array.from(buf.asks.values())
+      .sort((a, b) => parseFloat(a[0]) - parseFloat(b[0]))
+      .slice(0, depthLevels);
+    if (sortedBids.length === 0 && sortedAsks.length === 0) return;
+
+    const snap = buildRpiSnapshotFromLevels({
+      instId,
+      rawBids: sortedBids,
+      rawAsks: sortedAsks,
+      depthLevelsRequested: depthLevels,
+      spec: filter,
+      dataSource: buf.dataSource,
+      wsConnected: this.isRpiWsConnected,
+      fetchedAt: buf.updatedAt || now,
+      now,
+    });
+
+    buf.history.push({
+      fetchedAt: now,
+      nonRpiDepthUSD: snap.nonRpiDepthUSD,
+      rpiDepthUSD: snap.rpiDepthUSD,
+      rpiSharePct: snap.rpiSharePct,
+    });
+    if (buf.history.length > 20) {
+      buf.history = buf.history.slice(-20);
+    }
+  }
+
+  /**
+   * Fetches GET /api/v5/market/books-rpi for a single contract using existing OKXAdapter pacing
+   * and verified contract specifications (ctVal, ctMult, ctValCcy, ctType).
+   */
+  public async fetchRpiOrderBook(
+    symbol: string,
+    depth: number = 40,
+    maxAgeMs: number = 10_000,
+    rapidWithdrawalDropPct: number = 45
+  ): Promise<RpiSnapshot> {
+    const instId = await this.resolveLiveInstrumentId(symbol);
+    this.registerRpiSymbols([instId]);
+
+    const existing = this.rpiRestInFlight.get(instId);
+    if (existing) return existing;
+
+    const reqPromise = (async (): Promise<RpiSnapshot> => {
+      const requestedDepth = Math.max(1, Math.min(400, Math.round(depth || 40)));
+      const filter = await this.getInstrumentFilter(instId);
+      const buf = this.getOrCreateRpiBuffer(instId);
+
+      try {
+        const res = await this.request(
+          'GET',
+          `/api/v5/market/books-rpi?instId=${encodeURIComponent(instId)}&sz=${requestedDepth}`,
+          undefined,
+          false
+        );
+        if (res?.code !== '0' || !Array.isArray(res?.data) || res.data.length === 0) {
+          const msg = `OKX books-rpi error code=${res?.code || '?'}: ${res?.msg || 'empty response'}`;
+          buf.lastError = msg;
+          buf.lastErrorAt = Date.now();
+          return this.buildErrorRpiSnapshot(instId, filter, requestedDepth, msg);
+        }
+
+        const book = res.data[0];
+        const rawBids = Array.isArray(book.bids) ? book.bids : [];
+        const rawAsks = Array.isArray(book.asks) ? book.asks : [];
+        const now = Date.now();
+
+        // Refresh WS/local book buffer if WS is offline or snapshot is fresher
+        if (!this.isRpiWsConnected || now - buf.updatedAt > 5_000) {
+          buf.bids.clear();
+          buf.asks.clear();
+          for (const row of rawBids) {
+            if (Array.isArray(row) && row.length >= 3) {
+              buf.bids.set(String(row[0]), [
+                String(row[0]),
+                String(row[1]),
+                String(row[2]),
+                String(row[3] ?? '0'),
+              ]);
+            }
+          }
+          for (const row of rawAsks) {
+            if (Array.isArray(row) && row.length >= 3) {
+              buf.asks.set(String(row[0]), [
+                String(row[0]),
+                String(row[1]),
+                String(row[2]),
+                String(row[3] ?? '0'),
+              ]);
+            }
+          }
+          buf.updatedAt = now;
+          buf.dataSource = 'REST_RPI';
+        }
+        buf.lastError = undefined;
+
+        const snap = buildRpiSnapshotFromLevels({
+          instId,
+          rawBids,
+          rawAsks,
+          depthLevelsRequested: requestedDepth,
+          spec: filter,
+          dataSource: 'REST_RPI',
+          wsConnected: this.isRpiWsConnected,
+          fetchedAt: now,
+          now,
+          maxAgeMs,
+          bboOverride: buf.bbo && now - buf.bbo.ts <= maxAgeMs ? buf.bbo : undefined,
+          history: buf.history,
+          rapidWithdrawalDropPct,
+        });
+
+        this.recordRpiHistorySample(instId, buf, requestedDepth);
+        return snap;
+      } catch (err: any) {
+        const msg = err?.message || 'Eroare de conexiune OKX books-rpi';
+        buf.lastError = msg;
+        buf.lastErrorAt = Date.now();
+        return this.buildErrorRpiSnapshot(instId, filter, requestedDepth, msg);
+      }
+    })();
+
+    this.rpiRestInFlight.set(instId, reqPromise);
+    try {
+      return await reqPromise;
+    } finally {
+      this.rpiRestInFlight.delete(instId);
+    }
+  }
+
+  public async getRpiSnapshot(
+    symbol: string,
+    opts?: {
+      depthLevels?: number;
+      maxAgeMs?: number;
+      rapidWithdrawalDropPct?: number;
+      refreshIfStale?: boolean;
+    }
+  ): Promise<RpiSnapshot> {
+    const instId = await this.resolveLiveInstrumentId(symbol);
+    this.registerRpiSymbols([instId]);
+
+    const depthLevels = Math.max(1, Math.min(400, Math.round(opts?.depthLevels || 40)));
+    const maxAgeMs = Math.max(1000, opts?.maxAgeMs ?? 10_000);
+    const rapidWithdrawalDropPct = Math.max(15, opts?.rapidWithdrawalDropPct ?? 45);
+    const refreshIfStale = opts?.refreshIfStale !== false;
+
+    const filter = await this.getInstrumentFilter(instId);
+    const buf = this.getOrCreateRpiBuffer(instId);
+    const now = Date.now();
+
+    if (buf.bids.size > 0 || buf.asks.size > 0) {
+      const ageMs = now - buf.updatedAt;
+      if (ageMs <= maxAgeMs || !refreshIfStale) {
+        const sortedBids = Array.from(buf.bids.values())
+          .sort((a, b) => parseFloat(b[0]) - parseFloat(a[0]))
+          .slice(0, depthLevels);
+        const sortedAsks = Array.from(buf.asks.values())
+          .sort((a, b) => parseFloat(a[0]) - parseFloat(b[0]))
+          .slice(0, depthLevels);
+        return buildRpiSnapshotFromLevels({
+          instId,
+          rawBids: sortedBids,
+          rawAsks: sortedAsks,
+          depthLevelsRequested: depthLevels,
+          spec: filter,
+          dataSource: buf.dataSource,
+          wsConnected: this.isRpiWsConnected,
+          fetchedAt: buf.updatedAt,
+          now,
+          maxAgeMs,
+          bboOverride: buf.bbo && now - buf.bbo.ts <= maxAgeMs ? buf.bbo : undefined,
+          history: buf.history,
+          rapidWithdrawalDropPct,
+        });
+      }
+    }
+
+    if (refreshIfStale) {
+      return await this.fetchRpiOrderBook(instId, depthLevels, maxAgeMs, rapidWithdrawalDropPct);
+    }
+
+    if (buf.lastError) {
+      return this.buildErrorRpiSnapshot(instId, filter, depthLevels, buf.lastError);
+    }
+
+    return {
+      instId,
+      dataState: 'UNAVAILABLE',
+      dataSource: 'NONE',
+      wsConnected: this.isRpiWsConnected,
+      fetchedAt: 0,
+      ageMs: 0,
+      depthLevelsRequested: depthLevels,
+      depthLevelsAnalyzed: 0,
+      ctVal: filter.ctVal || 1,
+      ctMult: filter.ctMult || 1,
+      ctValCcy: filter.ctValCcy || 'USDT',
+      ctType: filter.ctType || 'linear',
+      bestNonRpiBid: null,
+      bestNonRpiAsk: null,
+      bestRpiBid: null,
+      bestRpiAsk: null,
+      nonRpiBidUSD: 0,
+      nonRpiAskUSD: 0,
+      nonRpiDepthUSD: 0,
+      rpiBidUSD: 0,
+      rpiAskUSD: 0,
+      rpiDepthUSD: 0,
+      totalDepthUSD: 0,
+      rpiSharePct: 0,
+      nonRpiImbalance: 0,
+      rpiImbalance: 0,
+      imbalanceDivergence: 0,
+      nonRpiDepthChangePct: null,
+      rpiDepthChangePct: null,
+      rpiShareDeltaPp: null,
+      rapidRpiWithdrawal: false,
+      persistenceSamples: 0,
+      trueZeroRpi: false,
+    };
+  }
+
+  private buildErrorRpiSnapshot(
+    instId: string,
+    filter: InstrumentLotFilter,
+    depthLevelsRequested: number,
+    errorMessage: string
+  ): RpiSnapshot {
+    return {
+      instId,
+      dataState: 'ERROR',
+      dataSource: 'REST_RPI',
+      wsConnected: this.isRpiWsConnected,
+      errorMessage,
+      fetchedAt: Date.now(),
+      ageMs: 0,
+      depthLevelsRequested,
+      depthLevelsAnalyzed: 0,
+      ctVal: filter.ctVal || 1,
+      ctMult: filter.ctMult || 1,
+      ctValCcy: filter.ctValCcy || 'USDT',
+      ctType: filter.ctType || 'linear',
+      bestNonRpiBid: null,
+      bestNonRpiAsk: null,
+      bestRpiBid: null,
+      bestRpiAsk: null,
+      nonRpiBidUSD: 0,
+      nonRpiAskUSD: 0,
+      nonRpiDepthUSD: 0,
+      rpiBidUSD: 0,
+      rpiAskUSD: 0,
+      rpiDepthUSD: 0,
+      totalDepthUSD: 0,
+      rpiSharePct: 0,
+      nonRpiImbalance: 0,
+      rpiImbalance: 0,
+      imbalanceDivergence: 0,
+      nonRpiDepthChangePct: null,
+      rpiDepthChangePct: null,
+      rpiShareDeltaPp: null,
+      rapidRpiWithdrawal: false,
+      persistenceSamples: 0,
+      trueZeroRpi: false,
+    };
+  }
+
   public isConnected(): boolean {
     return this.isWsConnected;
   }
 
   public close() {
+    this.isClosingAdapter = true;
     if (this.pingInterval) {
       clearInterval(this.pingInterval);
       this.pingInterval = undefined;
+    }
+    if (this.rpiPingInterval) {
+      clearInterval(this.rpiPingInterval);
+      this.rpiPingInterval = undefined;
+    }
+    if (this.rpiReconnectTimer) {
+      clearTimeout(this.rpiReconnectTimer);
+      this.rpiReconnectTimer = undefined;
     }
     if (this.wsPublic) {
       try {
         this.wsPublic.close();
       } catch {}
       this.wsPublic = undefined;
+    }
+    if (this.wsRpiPublic) {
+      try {
+        this.wsRpiPublic.close();
+      } catch {}
+      this.wsRpiPublic = undefined;
     }
     if (this.wsPrivate) {
       try {
@@ -2868,5 +3654,6 @@ export class OKXAdapter implements IExecutionAdapter {
       this.wsPrivate = undefined;
     }
     this.isWsConnected = false;
+    this.isRpiWsConnected = false;
   }
 }

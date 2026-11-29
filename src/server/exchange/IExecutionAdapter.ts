@@ -8,7 +8,10 @@ export interface InstrumentLotFilter {
   minNotionalValue: number;
   tickSize: number;
   ctVal?: number;
+  ctMult?: number;
   ctValCcy?: string;
+  ctType?: string;
+  instType?: string;
 }
 
 export interface ConnectionTestResult {

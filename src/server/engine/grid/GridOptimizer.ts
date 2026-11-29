@@ -205,16 +205,26 @@ export class GridOptimizer {
       contracts = parseFloat(contracts.toFixed(qtyDecimals));
       const actualNotional = parseFloat((contracts * ctVal * px).toFixed(2));
 
-      // Neutral Grid assignment:
-      // Levels strictly below currentPrice -> Limit BUY
-      // Levels strictly above currentPrice -> Limit SELL
-      // Level closest to currentPrice (if within 0.15% of currentPrice) -> Neutral pivot (waiting for fill on neighbors)
+      // Grid directional assignment:
+      // - 'neutral' (default): Buy strictly below refPrice, Sell strictly above refPrice, Neutral pivot if within 0.15%.
+      // - 'long': Buy orders active below refPrice; upper levels stand IDLE as sell targets when buys fill.
+      // - 'short': Sell orders active above refPrice; lower levels stand IDLE as buy targets when sells fill.
+      const dirMode = config.botDirection || 'neutral';
       let side: 'Buy' | 'Sell' | 'Neutral' = px < refPrice ? 'Buy' : 'Sell';
+      let initialStatus: 'IDLE' | 'OPEN_ORDER' = 'OPEN_ORDER';
+
       if (i === closestIdx && Math.abs(px - refPrice) / refPrice < 0.0015 && count > 4) {
         side = 'Neutral';
+        initialStatus = 'IDLE';
+      } else if (dirMode === 'long' && px >= refPrice) {
+        side = 'Sell';
+        initialStatus = 'IDLE';
+      } else if (dirMode === 'short' && px <= refPrice) {
+        side = 'Buy';
+        initialStatus = 'IDLE';
       }
 
-      if (side !== 'Neutral') {
+      if (side !== 'Neutral' && initialStatus === 'OPEN_ORDER') {
         actualTotalNotional += actualNotional;
       }
 
@@ -225,7 +235,7 @@ export class GridOptimizer {
         qtyContracts: contracts,
         notionalUSDT: actualNotional,
         martingaleWeight: weight,
-        status: side === 'Neutral' ? 'IDLE' : 'OPEN_ORDER',
+        status: initialStatus,
         fillCount: 0,
         realizedGridProfitUSDT: 0,
       });

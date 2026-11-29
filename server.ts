@@ -1618,11 +1618,14 @@ async function startServer() {
   });
 
   // =========================================================================
-  // BTC & ZEC UM X-PERP SIGNAL & READ-ONLY GRID MONITOR ENDPOINTS
-  // Strictly read-only vs OKX bots: zero create/amend/stop/order paths.
+  // BTC / ETH / ZEC UM X-PERP SIGNAL, RPI LIQUIDITY & GATED LIVE EXECUTION
   // =========================================================================
-  const parseXPerpAsset = (raw: unknown): 'BTC' | 'ZEC' =>
-    String(raw ?? '').trim().toUpperCase() === 'ZEC' ? 'ZEC' : 'BTC';
+  const parseXPerpAsset = (raw: unknown): 'BTC' | 'ETH' | 'ZEC' => {
+    const up = String(raw ?? '').trim().toUpperCase();
+    if (up === 'ZEC') return 'ZEC';
+    if (up === 'ETH') return 'ETH';
+    return 'BTC';
+  };
 
   app.get('/api/bot/btc-signals/status', async (req, res) => {
     try {
@@ -1631,11 +1634,15 @@ async function startServer() {
       const status = shouldSync
         ? await tradeBot.syncBtcSignalsBots(asset)
         : tradeBot.getBtcSignalsFullStatus(asset);
+      const appStatus = tradeBot.getStatus();
       res.json({
         success: true,
         asset,
         status,
         summaries: tradeBot.getXPerpSummaries(),
+        ...tradeBot.getXPerpRankingOverview(),
+        executionMode: appStatus.executionMode,
+        killSwitchEngaged: Boolean(appStatus.config?.killSwitchEngaged),
       });
     } catch (err: any) {
       res.status(500).json({
@@ -1647,12 +1654,28 @@ async function startServer() {
 
   app.post('/api/bot/btc-signals/analyze', requireControlAuth, async (req, res) => {
     try {
-      const asset = parseXPerpAsset(req.body?.asset ?? req.query.asset);
+      const rawAsset = String(req.body?.asset ?? req.query.asset ?? '').trim().toUpperCase();
+      const appStatus = tradeBot.getStatus();
+      if (rawAsset === 'ALL') {
+        const allRes = await tradeBot.runBtcSignalsAnalysisAll();
+        return res.json({
+          ...allRes,
+          asset: allRes.ranking[0]?.asset || 'BTC',
+          status: tradeBot.getBtcSignalsFullStatus(allRes.ranking[0]?.asset || 'BTC'),
+          summaries: tradeBot.getXPerpSummaries(),
+          executionMode: appStatus.executionMode,
+          killSwitchEngaged: Boolean(appStatus.config?.killSwitchEngaged),
+        });
+      }
+      const asset = parseXPerpAsset(rawAsset);
       const result = await tradeBot.runBtcSignalsAnalysisNow(asset);
       res.json({
         ...result,
         asset,
         summaries: tradeBot.getXPerpSummaries(),
+        ...tradeBot.getXPerpRankingOverview(),
+        executionMode: appStatus.executionMode,
+        killSwitchEngaged: Boolean(appStatus.config?.killSwitchEngaged),
       });
     } catch (err: any) {
       res.status(500).json({
@@ -1745,17 +1768,177 @@ async function startServer() {
         if (typeof tp.onBotLimitReached === 'boolean') cleanTp.onBotLimitReached = tp.onBotLimitReached;
         patch.telegramPreferences = cleanTp;
       }
+      if (body.rpi && typeof body.rpi === 'object') {
+        const r = body.rpi;
+        const cleanRpi: any = {};
+        if (typeof r.enabled === 'boolean') cleanRpi.enabled = r.enabled;
+        if (r.depthLevels !== undefined) {
+          const v = Number(r.depthLevels);
+          if (!Number.isFinite(v) || v < 5 || v > 200) {
+            return res.status(400).json({ success: false, error: 'Adâncimea RPI trebuie să fie între 5 și 200 niveluri.' });
+          }
+          cleanRpi.depthLevels = Math.round(v);
+        }
+        if (r.maxAgeMs !== undefined) {
+          const v = Number(r.maxAgeMs);
+          if (!Number.isFinite(v) || v < 2000 || v > 60000) {
+            return res.status(400).json({ success: false, error: 'TTL RPI trebuie să fie între 2000 și 60000 ms.' });
+          }
+          cleanRpi.maxAgeMs = Math.round(v);
+        }
+        if (r.maxPositiveAdjustment !== undefined) {
+          const v = Number(r.maxPositiveAdjustment);
+          if (!Number.isFinite(v) || v < 0 || v > 15) {
+            return res.status(400).json({ success: false, error: 'Ajustarea pozitivă maximă RPI trebuie să fie între 0 și +15.' });
+          }
+          cleanRpi.maxPositiveAdjustment = v;
+        }
+        if (r.maxNegativeAdjustment !== undefined) {
+          const v = Number(r.maxNegativeAdjustment);
+          if (!Number.isFinite(v) || v > 0 || v < -25) {
+            return res.status(400).json({ success: false, error: 'Ajustarea negativă maximă RPI trebuie să fie între -25 și 0.' });
+          }
+          cleanRpi.maxNegativeAdjustment = v;
+        }
+        if (r.minNonRpiDepthUSD !== undefined) {
+          const v = Number(r.minNonRpiDepthUSD);
+          if (!Number.isFinite(v) || v < 1000 || v > 5_000_000) {
+            return res.status(400).json({ success: false, error: 'Pragul de adâncime organică non-RPI este invalid.' });
+          }
+          cleanRpi.minNonRpiDepthUSD = Math.round(v);
+        }
+        if (r.highRpiSharePct !== undefined) {
+          const v = Number(r.highRpiSharePct);
+          if (!Number.isFinite(v) || v < 20 || v > 95) {
+            return res.status(400).json({ success: false, error: 'Pragul highRpiSharePct trebuie să fie între 20% și 95%.' });
+          }
+          cleanRpi.highRpiSharePct = v;
+        }
+        if (r.extremeRpiSharePct !== undefined) {
+          const v = Number(r.extremeRpiSharePct);
+          if (!Number.isFinite(v) || v < 40 || v > 99) {
+            return res.status(400).json({ success: false, error: 'Pragul extremeRpiSharePct trebuie să fie între 40% și 99%.' });
+          }
+          cleanRpi.extremeRpiSharePct = v;
+        }
+        if (r.divergenceThreshold !== undefined) {
+          const v = Number(r.divergenceThreshold);
+          if (!Number.isFinite(v) || v < 0.1 || v > 1.5) {
+            return res.status(400).json({ success: false, error: 'Pragul de divergență imbalance trebuie să fie între 0.1 și 1.5.' });
+          }
+          cleanRpi.divergenceThreshold = v;
+        }
+        if (r.rapidWithdrawalDropPct !== undefined) {
+          const v = Number(r.rapidWithdrawalDropPct);
+          if (!Number.isFinite(v) || v < 15 || v > 95) {
+            return res.status(400).json({ success: false, error: 'Pragul de retragere rapidă RPI trebuie să fie între 15% și 95%.' });
+          }
+          cleanRpi.rapidWithdrawalDropPct = v;
+        }
+        if (r.minPersistentSamples !== undefined) {
+          const v = Number(r.minPersistentSamples);
+          if (!Number.isFinite(v) || v < 1 || v > 10) {
+            return res.status(400).json({ success: false, error: 'minPersistentSamples trebuie să fie între 1 și 10.' });
+          }
+          cleanRpi.minPersistentSamples = Math.round(v);
+        }
+        if (typeof r.autoExecuteLive === 'boolean') cleanRpi.autoExecuteLive = r.autoExecuteLive;
+        if (r.liveMarginUSDT !== undefined) {
+          const v = Number(r.liveMarginUSDT);
+          if (!Number.isFinite(v) || v < 5 || v > 10_000) {
+            return res.status(400).json({ success: false, error: 'Marja LIVE trebuie să fie între $5 și $10,000.' });
+          }
+          cleanRpi.liveMarginUSDT = v;
+        }
+        if (r.liveLeverage !== undefined) {
+          const v = Number(r.liveLeverage);
+          if (!Number.isFinite(v) || v < 1 || v > 20) {
+            return res.status(400).json({ success: false, error: 'Levierul LIVE trebuie să fie între 1x și 20x.' });
+          }
+          cleanRpi.liveLeverage = Math.round(v);
+        }
+        patch.rpi = cleanRpi;
+      }
 
       const result = tradeBot.updateBtcSignalsConfig(patch, asset);
+      const appStatus = tradeBot.getStatus();
       res.json({
         ...result,
         asset,
         summaries: tradeBot.getXPerpSummaries(),
+        ...tradeBot.getXPerpRankingOverview(),
+        executionMode: appStatus.executionMode,
+        killSwitchEngaged: Boolean(appStatus.config?.killSwitchEngaged),
       });
     } catch (err: any) {
       res.status(500).json({
         success: false,
         error: err?.message || 'Eroare la salvarea configurației X-PERP Signals',
+      });
+    }
+  });
+
+  app.post('/api/bot/btc-signals/execute-live', requireControlAuth, async (req, res) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      let asset: 'BTC' | 'ETH' | 'ZEC' | undefined;
+      if (body.asset !== undefined) {
+        const rawUp = String(body.asset).trim().toUpperCase();
+        if (rawUp !== 'BTC' && rawUp !== 'ETH' && rawUp !== 'ZEC') {
+          return res.status(400).json({
+            success: false,
+            error: 'Asset invalid pentru execuție LIVE (permis exclusiv BTC, ETH sau ZEC).',
+          });
+        }
+        asset = rawUp;
+      }
+      let marginUSDT: number | undefined;
+      if (body.marginUSDT !== undefined) {
+        const m = Number(body.marginUSDT);
+        if (!Number.isFinite(m) || m < 5 || m > 10_000) {
+          return res.status(400).json({
+            success: false,
+            error: 'Marja LIVE trebuie să fie între $5 și $10,000 USDT.',
+          });
+        }
+        marginUSDT = m;
+      }
+      let leverage: number | undefined;
+      if (body.leverage !== undefined) {
+        const l = Number(body.leverage);
+        if (!Number.isFinite(l) || l < 1 || l > 20) {
+          return res.status(400).json({
+            success: false,
+            error: 'Levierul LIVE trebuie să fie între 1x și 20x.',
+          });
+        }
+        leverage = Math.round(l);
+      }
+
+      const result = await tradeBot.executeSelectedXPerpLiveDecision({
+        asset,
+        marginUSDT,
+        leverage,
+        confirmLive: body.confirmLive === true,
+      });
+
+      const appStatus = tradeBot.getStatus();
+      const payload = {
+        ...result,
+        summaries: tradeBot.getXPerpSummaries(),
+        ...tradeBot.getXPerpRankingOverview(),
+        executionMode: appStatus.executionMode,
+        killSwitchEngaged: Boolean(appStatus.config?.killSwitchEngaged),
+        parentStatus: appStatus,
+      };
+      if (!result.success) {
+        return res.status(400).json(payload);
+      }
+      res.json(payload);
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Eroare la execuția LIVE din modulul BTC/ETH/ZEC',
       });
     }
   });

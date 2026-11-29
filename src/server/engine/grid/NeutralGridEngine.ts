@@ -380,6 +380,12 @@ export class NeutralGridEngine {
         marginInvestedUSDT,
         leverage,
         marginMode: rawConfig.marginMode === 'isolated' ? 'isolated' : 'cross',
+        botDirection:
+          rawConfig.botDirection === 'long'
+            ? 'long'
+            : rawConfig.botDirection === 'short'
+            ? 'short'
+            : 'neutral',
         martingale: {
           enabled: Boolean(rawConfig.martingale?.enabled),
           sizeMultiplier: Number(rawConfig.martingale?.sizeMultiplier) || 1.0,

@@ -1603,15 +1603,18 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
           >
             <Activity className="w-3.5 h-3.5 shrink-0" />
             <span>
-              BTC / ZEC Signals
+              BTC / ETH / ZEC Signals
               {(() => {
                 const btcDir = status?.btcSignals?.recommendedDirection;
+                const ethDir = status?.ethSignals?.recommendedDirection;
                 const zecDir = status?.zecSignals?.recommendedDirection;
                 const totalActive =
                   (status?.btcSignals?.activeBotsCount || 0) +
+                  (status?.ethSignals?.activeBotsCount || 0) +
                   (status?.zecSignals?.activeBotsCount || 0);
                 const parts: string[] = [];
                 if (btcDir) parts.push(`BTC:${btcDir}`);
+                if (ethDir) parts.push(`ETH:${ethDir}`);
                 if (zecDir) parts.push(`ZEC:${zecDir}`);
                 if (totalActive > 0) parts.push(`${totalActive} activ`);
                 return parts.length > 0 ? ` (${parts.join(' · ')})` : '';
@@ -3960,7 +3963,7 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
         )}
 
         {/* ================================================================= */}
-        {/* TAB PRINCIPAL DEFAULT: BTC / ZEC X-PERP SIGNALS & GRID MONITOR    */}
+        {/* TAB PRINCIPAL DEFAULT: BTC / ETH / ZEC X-PERP & RPI MONITOR       */}
         {/* ================================================================= */}
         {activeTab === 'BTC_SIGNALS' && (
           <BtcXPerpSignalsPanel
@@ -3968,6 +3971,7 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
             onNotify={(banner) => setLocalBanner(banner)}
             onRefreshParent={onRefresh}
             btcSummary={status?.btcSignals}
+            ethSummary={status?.ethSignals}
             zecSummary={status?.zecSignals}
           />
         )}
@@ -4506,9 +4510,11 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
         >
           <Activity className="w-4 h-4 mb-0.5" />
           <span>
-            BTC/ZEC
-            {((status?.btcSignals?.activeBotsCount || 0) + (status?.zecSignals?.activeBotsCount || 0)) > 0
-              ? ` (${(status?.btcSignals?.activeBotsCount || 0) + (status?.zecSignals?.activeBotsCount || 0)})`
+            BTC/ETH/ZEC
+            {((status?.btcSignals?.activeBotsCount || 0) +
+              (status?.ethSignals?.activeBotsCount || 0) +
+              (status?.zecSignals?.activeBotsCount || 0)) > 0
+              ? ` (${(status?.btcSignals?.activeBotsCount || 0) + (status?.ethSignals?.activeBotsCount || 0) + (status?.zecSignals?.activeBotsCount || 0)})`
               : ''}
           </span>
         </button>

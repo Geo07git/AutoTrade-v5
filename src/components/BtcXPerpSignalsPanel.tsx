@@ -6,21 +6,28 @@ import {
   BtcMonitoredBot,
   BtcSignalHistoryEntry,
   BtcIndicatorContribution,
+  RpiAssetRankingEntry,
+  RpiConfig,
+  RpiSnapshot,
   XPerpAssetKey,
+  XPerpLiveExecutionRecord,
 } from '../shared/types';
 import {
   Activity,
   AlertTriangle,
   ArrowDownRight,
   ArrowUpRight,
+  Award,
   Bell,
   CheckCircle2,
   Clock,
   Copy,
   Eye,
   History,
+  Layers,
   Play,
   RefreshCw,
+  Rocket,
   Send,
   ShieldCheck,
   Sliders,
@@ -34,6 +41,7 @@ interface BtcXPerpSignalsPanelProps {
   onNotify: (banner: { type: 'success' | 'error' | 'info'; text: string }) => void;
   onRefreshParent?: () => void;
   btcSummary?: BtcSignalsStatusSummary | null;
+  ethSummary?: BtcSignalsStatusSummary | null;
   zecSummary?: BtcSignalsStatusSummary | null;
 }
 
@@ -72,18 +80,40 @@ const directionTextClass = (dir?: string | null): string => {
   return 'text-cyan-300';
 };
 
+const displayInstrumentFor = (asset: XPerpAssetKey): string =>
+  asset === 'ETH' ? 'ETH-USD UM X-PERP' : asset === 'ZEC' ? 'ZEC-USD UM X-PERP' : 'BTC-USD UM X-PERP';
+
+const rpiStateBadgeClass = (state?: RpiSnapshot['dataState']): string => {
+  if (state === 'VALID') return 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300';
+  if (state === 'STALE') return 'bg-amber-500/20 border-amber-500/50 text-amber-300';
+  if (state === 'ERROR') return 'bg-rose-500/20 border-rose-500/50 text-rose-300';
+  return 'bg-zinc-800 border-zinc-600 text-zinc-300';
+};
+
 export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
   controlToken,
   onNotify,
   onRefreshParent,
   btcSummary,
+  ethSummary,
   zecSummary,
 }) => {
   const [selectedAsset, setSelectedAsset] = useState<XPerpAssetKey>('BTC');
   const [statusByAsset, setStatusByAsset] = useState<Partial<Record<XPerpAssetKey, BtcSignalsFullStatus>>>({});
   const [summaries, setSummaries] = useState<Partial<Record<XPerpAssetKey, BtcSignalsStatusSummary>>>({});
+  const [ranking, setRanking] = useState<RpiAssetRankingEntry[]>([]);
+  const [rpiConfig, setRpiConfig] = useState<RpiConfig | null>(null);
+  const [lastLiveDecision, setLastLiveDecision] = useState<XPerpLiveExecutionRecord | null>(null);
+  const [executionMode, setExecutionMode] = useState<'PAPER' | 'LIVE'>('PAPER');
+  const [killSwitchEngaged, setKillSwitchEngaged] = useState<boolean>(false);
+
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [isAnalyzingNow, setIsAnalyzingNow] = useState<boolean>(false);
+  const [isAnalyzingAll, setIsAnalyzingAll] = useState<boolean>(false);
+  const [isExecutingLive, setIsExecutingLive] = useState<boolean>(false);
+  const [liveConfirmTarget, setLiveConfirmTarget] = useState<XPerpAssetKey | null>(null);
+  const [liveMarginInput, setLiveMarginInput] = useState<string>('25');
+  const [liveLeverageInput, setLiveLeverageInput] = useState<string>('3');
   const [isSyncingBots, setIsSyncingBots] = useState<boolean>(false);
   const [isSavingConfig, setIsSavingConfig] = useState<boolean>(false);
   const [isSendingTelegram, setIsSendingTelegram] = useState<boolean>(false);
@@ -92,13 +122,34 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
   const [manualAlgoIdInput, setManualAlgoIdInput] = useState<string>('');
 
   const status = statusByAsset[selectedAsset] || null;
-  const priceDecimals = selectedAsset === 'ZEC' ? 2 : 1;
-  const gridBoundDecimals = selectedAsset === 'ZEC' ? 1 : 0;
-  const stepDecimals = selectedAsset === 'ZEC' ? 2 : 0;
-  const atrDecimals = selectedAsset === 'ZEC' ? 2 : 0;
-  const displayInstrument =
-    status?.displayInstrument ||
-    (selectedAsset === 'ZEC' ? 'ZEC-USD UM X-PERP' : 'BTC-USD UM X-PERP');
+  const priceDecimals = selectedAsset === 'BTC' ? 1 : 2;
+  const gridBoundDecimals = selectedAsset === 'BTC' ? 0 : 1;
+  const stepDecimals = selectedAsset === 'BTC' ? 0 : 2;
+  const atrDecimals = selectedAsset === 'BTC' ? 0 : 2;
+  const displayInstrument = status?.displayInstrument || displayInstrumentFor(selectedAsset);
+
+  const applyServerOverview = useCallback((data: any) => {
+    if (data?.summaries) {
+      setSummaries((prev) => ({ ...prev, ...data.summaries }));
+    }
+    if (Array.isArray(data?.ranking)) {
+      setRanking(data.ranking);
+    }
+    if (data?.rpiConfig) {
+      setRpiConfig(data.rpiConfig);
+      setLiveMarginInput((prev) => (prev === '' ? String(data.rpiConfig.liveMarginUSDT ?? 25) : prev));
+      setLiveLeverageInput((prev) => (prev === '' ? String(data.rpiConfig.liveLeverage ?? 3) : prev));
+    }
+    if (data?.lastLiveDecision !== undefined) {
+      setLastLiveDecision(data.lastLiveDecision);
+    }
+    if (data?.executionMode === 'LIVE' || data?.executionMode === 'PAPER') {
+      setExecutionMode(data.executionMode);
+    }
+    if (typeof data?.killSwitchEngaged === 'boolean') {
+      setKillSwitchEngaged(data.killSwitchEngaged);
+    }
+  }, []);
 
   const fetchStatus = useCallback(
     async (syncBots = false, targetAsset: XPerpAssetKey = selectedAsset) => {
@@ -109,12 +160,11 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
         const res = await fetch(`/api/bot/btc-signals/status?${params.toString()}`);
         const data = await res.json();
         if (data?.success && data.status) {
-          const resolvedAsset: XPerpAssetKey = data.asset === 'ZEC' ? 'ZEC' : targetAsset;
+          const resolvedAsset: XPerpAssetKey =
+            data.asset === 'ZEC' ? 'ZEC' : data.asset === 'ETH' ? 'ETH' : targetAsset;
           setStatusByAsset((prev) => ({ ...prev, [resolvedAsset]: data.status }));
         }
-        if (data?.summaries) {
-          setSummaries((prev) => ({ ...prev, ...data.summaries }));
-        }
+        applyServerOverview(data);
       } catch {
         // keep previous state silently on background poll
       } finally {
@@ -122,7 +172,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
         setIsSyncingBots(false);
       }
     },
-    [selectedAsset]
+    [selectedAsset, applyServerOverview]
   );
 
   useEffect(() => {
@@ -133,11 +183,19 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
     return () => clearInterval(interval);
   }, [fetchStatus, selectedAsset]);
 
+  useEffect(() => {
+    if (rpiConfig) {
+      setLiveMarginInput(String(rpiConfig.liveMarginUSDT));
+      setLiveLeverageInput(String(rpiConfig.liveLeverage));
+    }
+  }, [rpiConfig?.liveMarginUSDT, rpiConfig?.liveLeverage]);
+
   const handleSelectAsset = (asset: XPerpAssetKey) => {
     if (asset === selectedAsset) return;
     setSelectedAsset(asset);
     setManualAlgoIdInput('');
     setCopiedParams(false);
+    setLiveConfirmTarget(null);
     if (!statusByAsset[asset]) {
       setIsLoading(true);
     }
@@ -145,7 +203,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
 
   const handleAnalyzeNow = async () => {
     const targetAsset = selectedAsset;
-    const label = targetAsset === 'ZEC' ? 'ZEC-USD UM X-PERP' : 'BTC-USD UM X-PERP';
+    const label = displayInstrumentFor(targetAsset);
     setIsAnalyzingNow(true);
     try {
       const res = await fetch('/api/bot/btc-signals/analyze', {
@@ -157,16 +215,14 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
         body: JSON.stringify({ asset: targetAsset }),
       });
       const data = await res.json();
-      if (data?.summaries) {
-        setSummaries((prev) => ({ ...prev, ...data.summaries }));
-      }
+      applyServerOverview(data);
       if (data?.success && data.status) {
         setStatusByAsset((prev) => ({ ...prev, [targetAsset]: data.status }));
         const rec = data.status.activeRecommendation;
         onNotify({
           type: 'success',
           text: rec
-            ? `Analiză ${label} finalizată: ${rec.direction} ($${rec.minPx} – $${rec.maxPx}).`
+            ? `Analiză ${label} finalizată: ${rec.direction} · ${rec.recommendedBotType || 'Grid'} (Scor ${rec.finalScore ?? '—'}).`
             : `Analiză ${label} actualizată.`,
         });
         onRefreshParent?.();
@@ -186,11 +242,83 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
     }
   };
 
+  const handleAnalyzeAll = async () => {
+    setIsAnalyzingAll(true);
+    try {
+      const res = await fetch('/api/bot/btc-signals/analyze', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-bot-token': controlToken,
+        },
+        body: JSON.stringify({ asset: 'ALL' }),
+      });
+      const data = await res.json();
+      applyServerOverview(data);
+      await fetchStatus(false, selectedAsset);
+      if (data?.success) {
+        const top = Array.isArray(data.ranking) ? data.ranking[0] : null;
+        onNotify({
+          type: 'success',
+          text: top
+            ? `Clasament BTC/ETH/ZEC actualizat: #1 ${top.asset} (Scor ${top.finalScore}, RPI ${top.rpiAdjustment >= 0 ? '+' : ''}${top.rpiAdjustment}, ${top.recommendedBotType}).`
+            : 'Analiza BTC/ETH/ZEC a fost finalizată.',
+        });
+        onRefreshParent?.();
+      } else {
+        onNotify({ type: 'error', text: data?.error || 'Eroare la analiza BTC/ETH/ZEC.' });
+      }
+    } catch (err: any) {
+      onNotify({ type: 'error', text: err?.message || 'Eroare de rețea la analiza BTC/ETH/ZEC.' });
+    } finally {
+      setIsAnalyzingAll(false);
+    }
+  };
+
+  const handleExecuteLiveDecision = async (targetAsset: XPerpAssetKey) => {
+    setIsExecutingLive(true);
+    try {
+      const res = await fetch('/api/bot/btc-signals/execute-live', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-bot-token': controlToken,
+        },
+        body: JSON.stringify({
+          asset: targetAsset,
+          marginUSDT: Number(liveMarginInput) || rpiConfig?.liveMarginUSDT || 25,
+          leverage: Number(liveLeverageInput) || rpiConfig?.liveLeverage || 3,
+          confirmLive: true,
+        }),
+      });
+      const data = await res.json();
+      applyServerOverview(data);
+      setLiveConfirmTarget(null);
+      if (data?.success) {
+        onNotify({
+          type: 'success',
+          text: data?.decision?.reason || `Bot LIVE ${targetAsset} deschis cu succes.`,
+        });
+        onRefreshParent?.();
+      } else {
+        onNotify({
+          type: data?.avoided ? 'info' : 'error',
+          text: data?.error || 'Execuția LIVE nu a fost permisă.',
+        });
+      }
+    } catch (err: any) {
+      onNotify({ type: 'error', text: err?.message || 'Eroare de rețea la execuția LIVE.' });
+    } finally {
+      setIsExecutingLive(false);
+    }
+  };
+
   const handleUpdateConfig = async (patch: {
     enabled?: boolean;
     analysisIntervalSec?: number;
     trackedAlgoIds?: string[];
     telegramPreferences?: Partial<BtcTelegramPreferences>;
+    rpi?: Partial<RpiConfig>;
   }) => {
     const targetAsset = selectedAsset;
     setIsSavingConfig(true);
@@ -204,12 +332,10 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
         body: JSON.stringify({ ...patch, asset: targetAsset }),
       });
       const data = await res.json();
-      if (data?.summaries) {
-        setSummaries((prev) => ({ ...prev, ...data.summaries }));
-      }
+      applyServerOverview(data);
       if (data?.success && data.status) {
         setStatusByAsset((prev) => ({ ...prev, [targetAsset]: data.status }));
-        onNotify({ type: 'success', text: `Preferințele ${targetAsset} X-PERP Signals au fost salvate.` });
+        onNotify({ type: 'success', text: `Preferințele ${targetAsset} / RPI au fost salvate.` });
         onRefreshParent?.();
       } else {
         onNotify({ type: 'error', text: data?.error || 'Eroare la salvarea configurației.' });
@@ -243,7 +369,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
 
   const handleSendTelegramNow = async () => {
     const targetAsset = selectedAsset;
-    const label = targetAsset === 'ZEC' ? 'ZEC-USD UM X-PERP' : 'BTC-USD UM X-PERP';
+    const label = displayInstrumentFor(targetAsset);
     setIsSendingTelegram(true);
     try {
       const res = await fetch('/api/bot/btc-signals/test-telegram', {
@@ -255,9 +381,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
         body: JSON.stringify({ asset: targetAsset }),
       });
       const data = await res.json();
-      if (data?.summaries) {
-        setSummaries((prev) => ({ ...prev, ...data.summaries }));
-      }
+      applyServerOverview(data);
       if (data?.status) {
         setStatusByAsset((prev) => ({ ...prev, [targetAsset]: data.status }));
       }
@@ -278,8 +402,9 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
     if (!rec) return;
     const text = [
       `Instrument: ${displayInstrument} (${rec.instId})`,
-      `Tip bot: OKX Native Futures Grid (Manual)`,
+      `Tip bot recomandat: ${rec.recommendedBotType || 'Neutral Grid'}`,
       `Direcție: ${rec.direction}`,
+      `Scor: ${rec.finalScore ?? '—'} (Inițial ${rec.initialScore ?? '—'}, RPI ${rec.rpiAdjustment !== undefined ? (rec.rpiAdjustment >= 0 ? `+${rec.rpiAdjustment}` : rec.rpiAdjustment) : '0'})`,
       `Preț minim: ${rec.minPx}`,
       `Preț maxim: ${rec.maxPx}`,
       `Număr grile: ${rec.gridNum} (pas ${formatUsd(rec.gridStepUSD, stepDecimals)})`,
@@ -295,34 +420,38 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
   };
 
   const rec = status?.activeRecommendation || null;
+  const rpiSnap = status?.rpiSnapshot || rec?.rpiSnapshot || null;
   const ind = rec?.indicators || null;
   const cal = rec?.calibration || null;
   const cfg = status?.config;
+  const effRpiCfg = rpiConfig || cfg?.rpi || null;
   const activeBots = status?.activeBots || [];
   const closedBots = status?.recentClosedBots || [];
   const signalHistory = status?.signalHistory || [];
   const currentPrice = status?.currentPrice || rec?.currentPrice || 0;
+  const topCandidate = ranking[0] || null;
 
   const effectiveSummary = (asset: XPerpAssetKey): BtcSignalsStatusSummary | null =>
-    summaries[asset] || (asset === 'BTC' ? btcSummary : zecSummary) || null;
+    summaries[asset] ||
+    (asset === 'BTC' ? btcSummary : asset === 'ETH' ? ethSummary : zecSummary) ||
+    null;
 
   return (
     <div className="space-y-4 p-1">
       {/* =================================================================== */}
-      {/* 1. SELECTOR 2 POZIȚII (BTC | ZEC) + HEADER & CONTROALE MANUALE      */}
+      {/* 1. SELECTOR 3 POZIȚII (BTC | ETH | ZEC) + HEADER & CONTROALE        */}
       {/* =================================================================== */}
       <section className="bg-zinc-950 border border-zinc-800 rounded p-4 space-y-3">
-        {/* 2-position segmented switcher */}
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-800 pb-3">
           <div
             role="group"
             aria-label="Selector contract X-PERP"
-            className="inline-flex bg-black border border-zinc-800 rounded p-1 gap-1"
+            className="inline-flex flex-wrap bg-black border border-zinc-800 rounded p-1 gap-1"
           >
-            {(['BTC', 'ZEC'] as XPerpAssetKey[]).map((assetKey) => {
+            {(['BTC', 'ETH', 'ZEC'] as XPerpAssetKey[]).map((assetKey) => {
               const isActive = selectedAsset === assetKey;
               const sum = effectiveSummary(assetKey);
-              const decimals = assetKey === 'ZEC' ? 2 : 1;
+              const decimals = assetKey === 'BTC' ? 1 : 2;
               const dir = sum?.recommendedDirection;
               const botsCount = sum?.activeBotsCount || 0;
               return (
@@ -342,6 +471,15 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                       {formatUsd(sum.currentPrice, decimals)}
                     </span>
                   )}
+                  {sum?.finalScore !== undefined && (
+                    <span
+                      className={`font-mono text-[11px] px-1 rounded ${
+                        isActive ? 'bg-black/15 text-black font-black' : 'bg-zinc-900 text-cyan-300'
+                      }`}
+                    >
+                      {sum.finalScore.toFixed(0)}p
+                    </span>
+                  )}
                   {dir && (
                     <span
                       className={`font-black ${
@@ -356,11 +494,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                     </span>
                   )}
                   {botsCount > 0 && (
-                    <span
-                      className={`font-mono ${
-                        isActive ? 'text-black/90' : 'text-cyan-300'
-                      }`}
-                    >
+                    <span className={`font-mono ${isActive ? 'text-black/90' : 'text-cyan-300'}`}>
                       · {botsCount} {botsCount === 1 ? 'bot' : 'boți'}
                     </span>
                   )}
@@ -369,8 +503,19 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
             })}
           </div>
 
-          <div className="text-[11px] text-zinc-400">
-            Fiecare contract rulează separat analiza OKX (120s), monitorizarea boților (30s) și alertele Telegram.
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={isAnalyzingAll}
+              onClick={() => void handleAnalyzeAll()}
+              className="px-3 py-1.5 rounded bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-black font-bold text-xs flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isAnalyzingAll ? 'animate-spin' : ''}`} />
+              <span>{isAnalyzingAll ? 'Se analizează BTC/ETH/ZEC...' : 'Analizează Toate (BTC/ETH/ZEC)'}</span>
+            </button>
+            <span className="text-[11px] text-zinc-400">
+              RPI local (zero DeepSeek) · Execuție AUTO-LIMIT
+            </span>
           </div>
         </div>
 
@@ -379,16 +524,16 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
             <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-400">
               <span className="font-semibold text-cyan-300">{displayInstrument}</span>
               <span aria-hidden="true">·</span>
-              <span>OKX Native Futures Grid (Deschidere exclusiv manuală)</span>
+              <span>AUTO-LIMIT &amp; OKX Monitor ({rec?.recommendedBotType || 'Neutral Grid'})</span>
               <span aria-hidden="true">·</span>
               <span className="inline-flex items-center gap-1 text-emerald-400 font-semibold">
                 <ShieldCheck className="w-3.5 h-3.5" />
-                <span>Monitorizare 100% Read-Only</span>
+                <span>RPI Determinist Local (Zero AI)</span>
               </span>
             </div>
 
             <h2 className="font-bold text-base text-white tracking-tight flex flex-wrap items-center gap-3">
-              <span>{selectedAsset} X-PERP Signal &amp; Grid Monitor</span>
+              <span>{selectedAsset} X-PERP Signal, RPI &amp; Grid Monitor</span>
               <span className="font-mono text-lg font-black text-amber-300 tabular-nums">
                 {currentPrice > 0 ? formatUsd(currentPrice, priceDecimals) : 'Se încarcă prețul...'}
               </span>
@@ -418,7 +563,6 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
             </div>
           </div>
 
-          {/* Controale manuale */}
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
               type="button"
@@ -489,6 +633,439 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
           <div className="bg-amber-950/40 border border-amber-500/40 rounded p-2.5 text-xs text-amber-300 flex items-center gap-2">
             <AlertTriangle className="w-4 h-4 shrink-0" />
             <span>Atenție sincronizare boți OKX: {status.lastBotSyncError}</span>
+          </div>
+        )}
+      </section>
+
+      {/* =================================================================== */}
+      {/* 1B. CLASAMENT BTC / ETH / ZEC & DECIZIE REALĂ LIVE (AUTO-LIMIT)     */}
+      {/* =================================================================== */}
+      <section className="bg-zinc-950 border border-zinc-800 rounded p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-800 pb-2.5">
+          <div>
+            <h3 className="font-bold text-sm text-white flex items-center gap-2">
+              <Award className="w-4 h-4 text-amber-400" />
+              <span>Clasament &amp; Decizie LIVE (BTC / ETH / ZEC)</span>
+            </h3>
+            <p className="text-[11px] text-zinc-400 mt-0.5">
+              Scor Inițial + Ajustare RPI (mărime configurabilă, implicit -10..+5 pct) = Scor Final · RPI nu poate transforma un candidat neeligibil în LIVE.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span
+              className={`px-2 py-1 rounded border font-bold ${
+                executionMode === 'LIVE'
+                  ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300'
+                  : 'bg-zinc-900 border-zinc-700 text-amber-300'
+              }`}
+            >
+              Mod Terminal: {executionMode}
+            </span>
+            {killSwitchEngaged && (
+              <span className="px-2 py-1 rounded border bg-rose-500/20 border-rose-500/50 text-rose-300 font-bold">
+                KILL SWITCH ACTIV
+              </span>
+            )}
+            <label className="flex items-center gap-1 bg-black border border-zinc-700 rounded px-2 py-1">
+              <span className="text-[11px] text-zinc-400">Marjă $</span>
+              <input
+                type="number"
+                min={5}
+                max={10000}
+                value={liveMarginInput}
+                onChange={(e) => setLiveMarginInput(e.target.value)}
+                className="w-14 bg-transparent font-mono text-white text-right focus:outline-none"
+              />
+            </label>
+            <label className="flex items-center gap-1 bg-black border border-zinc-700 rounded px-2 py-1">
+              <span className="text-[11px] text-zinc-400">Lev</span>
+              <input
+                type="number"
+                min={1}
+                max={20}
+                value={liveLeverageInput}
+                onChange={(e) => setLiveLeverageInput(e.target.value)}
+                className="w-10 bg-transparent font-mono text-white text-right focus:outline-none"
+              />
+              <span className="text-[11px] text-zinc-400">x</span>
+            </label>
+          </div>
+        </div>
+
+        {ranking.length > 0 ? (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs tabular-nums">
+              <thead>
+                <tr className="border-b border-zinc-800 text-zinc-400 text-[11px]">
+                  <th className="py-2 px-2">Rang</th>
+                  <th className="py-2 px-2">Instrument</th>
+                  <th className="py-2 px-2">Tip Bot &amp; Direcție</th>
+                  <th className="py-2 px-2 text-right">Scor Inițial</th>
+                  <th className="py-2 px-2 text-right">Ajustare RPI</th>
+                  <th className="py-2 px-2 text-right">Scor Final</th>
+                  <th className="py-2 px-2 text-right">Probabilitate</th>
+                  <th className="py-2 px-2">RPI Status</th>
+                  <th className="py-2 px-2">Avertismente / Status</th>
+                  <th className="py-2 px-2 text-right">Acțiune</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-zinc-900">
+                {ranking.map((row) => {
+                  const rowDecimals = row.asset === 'BTC' ? 1 : 2;
+                  const canLiveClick =
+                    row.liveEligible && executionMode === 'LIVE' && !killSwitchEngaged && !isExecutingLive;
+                  const combinedWarnings = Array.from(
+                    new Set([...(row.riskReasons || []), ...(row.eligibilityReasons || [])].filter(Boolean))
+                  );
+                  const probPct = row.chosenDirectionProbabilityPct;
+                  const hasProb = probPct !== null && probPct !== undefined && Number.isFinite(probPct);
+                  const probBelowMin = !hasProb || probPct < 54;
+                  const isWeakSignal =
+                    !row.liveEligible || row.finalScore < 48 || probBelowMin || row.riskStatus !== 'VALID';
+                  return (
+                    <tr
+                      key={row.asset}
+                      className={`hover:bg-zinc-900/50 ${row.selected ? 'bg-amber-950/15' : ''}`}
+                    >
+                      <td className="py-2 px-2 font-mono font-black text-amber-300">
+                        #{row.rank} {row.selected ? '★' : ''}
+                      </td>
+                      <td className="py-2 px-2">
+                        <button
+                          type="button"
+                          onClick={() => handleSelectAsset(row.asset)}
+                          className="font-bold text-white hover:text-amber-300 cursor-pointer text-left"
+                        >
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span>{row.asset}-USD X-PERP</span>
+                            {(row.activeBotsCount ?? 0) > 0 && (
+                              <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-500/40 text-[9px] font-bold text-emerald-300">
+                                {row.activeBotsCount} Bot activ
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[10px] font-mono text-zinc-400">
+                            {row.instId} · {row.currentPrice > 0 ? formatUsd(row.currentPrice, rowDecimals) : '—'}
+                          </div>
+                        </button>
+                      </td>
+                      <td className="py-2 px-2">
+                        <div className="font-bold text-cyan-300">{row.recommendedBotType}</div>
+                        <div className={`text-[10px] font-bold ${directionTextClass(row.recommendedDirection)}`}>
+                          {row.recommendedDirection || '—'}
+                        </div>
+                      </td>
+                      <td className="py-2 px-2 text-right font-mono text-zinc-300">
+                        {row.initialScore.toFixed(1)}
+                      </td>
+                      <td
+                        className={`py-2 px-2 text-right font-mono font-bold ${
+                          row.rpiAdjustment > 0
+                            ? 'text-emerald-400'
+                            : row.rpiAdjustment < 0
+                            ? 'text-rose-400'
+                            : 'text-zinc-400'
+                        }`}
+                      >
+                        {row.rpiAdjustment > 0 ? `+${row.rpiAdjustment.toFixed(2)}` : row.rpiAdjustment.toFixed(2)}
+                      </td>
+                      <td className="py-2 px-2 text-right font-mono font-black text-white text-sm">
+                        {row.finalScore.toFixed(1)}
+                      </td>
+                      <td className="py-2 px-2 text-right font-mono">
+                        <div
+                          className={`font-bold ${
+                            !hasProb
+                              ? 'text-zinc-400'
+                              : probPct < 54
+                              ? 'text-amber-300'
+                              : 'text-emerald-400'
+                          }`}
+                        >
+                          {hasProb ? `${probPct.toFixed(1)}%` : 'Insuf.'}
+                        </div>
+                        <div className="text-[10px] text-zinc-500">
+                          {row.probabilityStatus === 'INSUFFICIENT_DATA'
+                            ? 'Date insuf.'
+                            : probBelowMin
+                            ? 'Sub 54%'
+                            : 'Calibrată'}
+                        </div>
+                      </td>
+                      <td className="py-2 px-2">
+                        <span
+                          className={`inline-block px-1.5 py-0.5 rounded border text-[10px] font-bold ${rpiStateBadgeClass(
+                            row.rpiDataState
+                          )}`}
+                        >
+                          {row.rpiDataState}
+                        </span>
+                        <div className="text-[10px] font-mono text-zinc-400 mt-0.5">
+                          {row.rpiSharePct !== null ? `RPI ${row.rpiSharePct.toFixed(1)}%` : 'Fallback 0'}
+                          {row.rapidRpiWithdrawal ? ' · Retragere!' : ''}
+                        </div>
+                      </td>
+                      <td className="py-2 px-2 max-w-[290px]">
+                        <div className="flex items-center gap-1 flex-wrap">
+                          <span
+                            className={`inline-block px-1.5 py-0.5 rounded text-[10px] font-bold border ${
+                              row.liveEligible
+                                ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300'
+                                : 'bg-zinc-900 border-amber-500/40 text-amber-300'
+                            }`}
+                          >
+                            {row.liveEligible ? 'VALID / ELIGIBIL' : isWeakSignal ? 'SEMNAL SLAB · INFORMATIV' : 'INFORMATIV'}
+                          </span>
+                        </div>
+                        {combinedWarnings.length > 0 && (
+                          <div className="text-[10px] text-amber-200/80 mt-0.5 leading-snug space-y-0.5">
+                            {combinedWarnings.slice(0, 2).map((reason, idx) => (
+                              <div key={idx} title={combinedWarnings.join(' · ')}>
+                                • {reason}
+                              </div>
+                            ))}
+                            {combinedWarnings.length > 2 && (
+                              <div className="text-zinc-500" title={combinedWarnings.join(' · ')}>
+                                +{combinedWarnings.length - 2} avertisment(e)
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </td>
+                      <td className="py-2 px-2 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => handleSelectAsset(row.asset)}
+                            className="px-2 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 font-semibold text-[11px] cursor-pointer"
+                            title="Afișează parametrii propunerii pentru configurare manuală OKX"
+                          >
+                            Parametri
+                          </button>
+                          {liveConfirmTarget === row.asset ? (
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                disabled={!canLiveClick}
+                                onClick={() => void handleExecuteLiveDecision(row.asset)}
+                                className="px-2 py-1 rounded bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-black font-black text-[11px] cursor-pointer"
+                              >
+                                {isExecutingLive ? 'Se deschide...' : 'Confirm LIVE'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setLiveConfirmTarget(null)}
+                                className="px-2 py-1 rounded bg-zinc-800 text-zinc-300 text-[11px] cursor-pointer"
+                              >
+                                Anulează
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={!canLiveClick}
+                              onClick={() => setLiveConfirmTarget(row.asset)}
+                              title={
+                                executionMode !== 'LIVE'
+                                  ? 'Comută terminalul în modul LIVE pentru execuție reală'
+                                  : !row.liveEligible
+                                  ? combinedWarnings.join(' ') || row.eligibilityReasons.join(' ')
+                                  : `Deschide ${row.recommendedBotType} LIVE prin AUTO-LIMIT`
+                              }
+                              className="px-2.5 py-1 rounded bg-cyan-500 hover:bg-cyan-400 disabled:opacity-35 text-black font-bold text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <Rocket className="w-3 h-3" />
+                              <span>Deschide LIVE</span>
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <div className="text-xs text-zinc-400 p-3 bg-black border border-zinc-800 rounded">
+            Se calculează clasamentul BTC / ETH / ZEC... Apasă „Analizează Toate (BTC/ETH/ZEC)” pentru o evaluare completă imediată.
+          </div>
+        )}
+
+        {topCandidate && (
+          <div className="text-[11px] bg-black border border-zinc-800 rounded p-2.5 flex flex-wrap items-center justify-between gap-2 text-zinc-300">
+            <div>
+              <strong className="text-amber-300">Selectat #1:</strong> {topCandidate.displayInstrument} ·{' '}
+              <strong className="text-cyan-300">{topCandidate.recommendedBotType}</strong> · Scor Final{' '}
+              <strong className="text-white">{topCandidate.finalScore.toFixed(1)}</strong>{' '}
+              ({topCandidate.initialScore.toFixed(1)} {topCandidate.rpiAdjustment >= 0 ? '+' : ''}
+              {topCandidate.rpiAdjustment.toFixed(2)} RPI)
+            </div>
+            {lastLiveDecision && (
+              <div className="font-mono text-[11px] text-zinc-300">
+                Ultima decizie LIVE:{' '}
+                <strong
+                  className={
+                    lastLiveDecision.action === 'OPENED_LIVE'
+                      ? 'text-emerald-400'
+                      : lastLiveDecision.action === 'FAILED'
+                      ? 'text-rose-400'
+                      : 'text-amber-300'
+                  }
+                >
+                  {lastLiveDecision.action}
+                </strong>{' '}
+                — {lastLiveDecision.reason}
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+
+      {/* =================================================================== */}
+      {/* 1C. MONITOR LICHIDITATE RPI (OKX books-rpi & bbo-rpi-tbt)           */}
+      {/* =================================================================== */}
+      <section className="bg-zinc-950 border border-zinc-800 rounded p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 pb-2.5">
+          <div className="flex items-center gap-2">
+            <Layers className="w-4 h-4 text-cyan-400" />
+            <h3 className="font-bold text-sm text-white">
+              Monitor Lichiditate RPI ({selectedAsset} — OKX books-rpi &amp; bbo-rpi-tbt)
+            </h3>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono">
+            <span className={`px-2 py-0.5 rounded border font-bold ${rpiStateBadgeClass(rpiSnap?.dataState)}`}>
+              {rpiSnap?.dataState || 'UNAVAILABLE'}
+            </span>
+            <span className="px-2 py-0.5 rounded bg-black border border-zinc-800 text-zinc-300">
+              Sursă: {rpiSnap?.dataSource || 'NONE'} {rpiSnap?.wsConnected ? '(WS OK)' : '(REST/Poll)'}
+            </span>
+            {rpiSnap && (
+              <span className="text-zinc-400">
+                Adâncime: {rpiSnap.depthLevelsAnalyzed}/{rpiSnap.depthLevelsRequested} niv · Vârstă:{' '}
+                {(rpiSnap.ageMs / 1000).toFixed(1)}s · {rpiSnap.ctType} (ctVal={rpiSnap.ctVal} {rpiSnap.ctValCcy})
+              </span>
+            )}
+          </div>
+        </div>
+
+        {!rpiSnap || rpiSnap.dataState !== 'VALID' ? (
+          <div className="bg-black border border-zinc-800 rounded p-3 text-xs text-amber-300 flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <div>
+              <div className="font-bold">
+                Stare RPI: {rpiSnap?.dataState || 'UNAVAILABLE'} — Fallback determinist activ (ajustare 0 pct, fără penalizare falsă).
+              </div>
+              {rpiSnap?.errorMessage && <div className="text-[11px] text-rose-300 mt-0.5">{rpiSnap.errorMessage}</div>}
+            </div>
+          </div>
+        ) : (
+          <>
+            {rpiSnap.rapidRpiWithdrawal && (
+              <div className="bg-rose-950/40 border border-rose-500/50 rounded p-2.5 text-xs text-rose-200 flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+                <span>
+                  <strong>Retragere rapidă RPI detectată:</strong>{' '}
+                  {rpiSnap.rapidRpiWithdrawalDetail || 'Scădere abruptă a lichidității ascunse RPI.'}
+                </span>
+              </div>
+            )}
+
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 text-xs tabular-nums">
+              <div className="bg-black border border-zinc-800 rounded p-2.5">
+                <div className="text-[10px] text-zinc-400">Organic (Non-RPI)</div>
+                <div className="font-mono font-black text-emerald-300 mt-0.5">
+                  {formatCompactUsd(rpiSnap.nonRpiDepthUSD)}
+                </div>
+                <div className="text-[10px] text-zinc-400 font-mono">
+                  B {formatCompactUsd(rpiSnap.nonRpiBidUSD)} / A {formatCompactUsd(rpiSnap.nonRpiAskUSD)}
+                </div>
+              </div>
+
+              <div className="bg-black border border-zinc-800 rounded p-2.5">
+                <div className="text-[10px] text-zinc-400">Ascunsă (RPI)</div>
+                <div className="font-mono font-black text-cyan-300 mt-0.5">
+                  {rpiSnap.trueZeroRpi ? '$0 (True Zero)' : formatCompactUsd(rpiSnap.rpiDepthUSD)}
+                </div>
+                <div className="text-[10px] text-zinc-400 font-mono">
+                  B {formatCompactUsd(rpiSnap.rpiBidUSD)} / A {formatCompactUsd(rpiSnap.rpiAskUSD)}
+                </div>
+              </div>
+
+              <div className="bg-black border border-zinc-800 rounded p-2.5">
+                <div className="text-[10px] text-zinc-400">Pondere RPI</div>
+                <div className="font-mono font-black text-amber-300 mt-0.5">
+                  {rpiSnap.rpiSharePct.toFixed(1)}%
+                </div>
+                <div className="text-[10px] text-zinc-400 font-mono">
+                  Delta:{' '}
+                  {rpiSnap.rpiShareDeltaPp !== null
+                    ? `${rpiSnap.rpiShareDeltaPp >= 0 ? '+' : ''}${rpiSnap.rpiShareDeltaPp.toFixed(1)}pp`
+                    : '—'}
+                </div>
+              </div>
+
+              <div className="bg-black border border-zinc-800 rounded p-2.5">
+                <div className="text-[10px] text-zinc-400">Imbalance Non-RPI</div>
+                <div className="font-mono font-bold text-white mt-0.5">
+                  {(rpiSnap.nonRpiImbalance * 100).toFixed(1)}%
+                </div>
+                <div className="text-[10px] text-zinc-400 font-mono">
+                  Δ Depth:{' '}
+                  {rpiSnap.nonRpiDepthChangePct !== null
+                    ? `${rpiSnap.nonRpiDepthChangePct >= 0 ? '+' : ''}${rpiSnap.nonRpiDepthChangePct.toFixed(1)}%`
+                    : '—'}
+                </div>
+              </div>
+
+              <div className="bg-black border border-zinc-800 rounded p-2.5">
+                <div className="text-[10px] text-zinc-400">Imbalance RPI</div>
+                <div className="font-mono font-bold text-cyan-300 mt-0.5">
+                  {(rpiSnap.rpiImbalance * 100).toFixed(1)}%
+                </div>
+                <div className="text-[10px] text-zinc-400 font-mono">
+                  Divergență: {(rpiSnap.imbalanceDivergence * 100).toFixed(0)}pp
+                </div>
+              </div>
+
+              <div className="bg-black border border-zinc-800 rounded p-2.5">
+                <div className="text-[10px] text-zinc-400">Ajustare Scor RPI</div>
+                <div
+                  className={`font-mono font-black text-base mt-0.5 ${
+                    (rec?.rpiAdjustment ?? 0) > 0
+                      ? 'text-emerald-400'
+                      : (rec?.rpiAdjustment ?? 0) < 0
+                      ? 'text-rose-400'
+                      : 'text-zinc-300'
+                  }`}
+                >
+                  {rec?.rpiAdjustment !== undefined
+                    ? `${rec.rpiAdjustment > 0 ? '+' : ''}${rec.rpiAdjustment.toFixed(2)} pct`
+                    : '—'}
+                </div>
+                <div className="text-[10px] text-zinc-400 font-mono">
+                  Persistență: {rpiSnap.persistenceSamples} eșant.
+                </div>
+              </div>
+            </div>
+          </>
+        )}
+
+        {rec && (rec.rpiExplanation?.length || rec.recommendedBotTypeReason) && (
+          <div className="bg-black border border-zinc-800 rounded p-3 text-xs space-y-1">
+            {rec.recommendedBotTypeReason && (
+              <div className="text-cyan-300 font-semibold">
+                Tip Bot ({rec.recommendedBotType}): {rec.recommendedBotTypeReason}
+              </div>
+            )}
+            {rec.rpiExplanation && rec.rpiExplanation.length > 0 && (
+              <ul className="list-disc list-inside text-[11px] text-zinc-300 space-y-0.5">
+                {rec.rpiExplanation.map((line, i) => (
+                  <li key={i}>{line}</li>
+                ))}
+              </ul>
+            )}
           </div>
         )}
       </section>
@@ -682,9 +1259,9 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
             </div>
 
             <div className="bg-black border border-zinc-800 rounded p-2.5">
-              <div className="text-[10px] text-zinc-400">Direcție Aleasă</div>
-              <div className={`font-black text-base mt-0.5 ${directionTextClass(rec?.direction)}`}>
-                {rec?.direction || '—'}
+              <div className="text-[10px] text-zinc-400">Bot &amp; Direcție Recomandată</div>
+              <div className={`font-black text-sm mt-0.5 ${directionTextClass(rec?.direction)}`}>
+                {rec?.recommendedBotType || 'Neutral Grid'} · {rec?.direction || '—'}
               </div>
               <div className="text-[10px] text-zinc-500">Creare manuală în OKX</div>
             </div>
@@ -1209,6 +1786,67 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
               );
             })}
           </div>
+
+          {effRpiCfg && (
+            <div className="pt-3 border-t border-zinc-800 space-y-2 text-xs">
+              <div className="font-bold text-cyan-300">Configurare Factor RPI &amp; Execuție LIVE</div>
+              <label className="flex items-center justify-between gap-2 bg-black border border-zinc-800 rounded px-3 py-1.5 cursor-pointer">
+                <span className="text-zinc-200">Factor RPI activ în BTC/ETH/ZEC</span>
+                <input
+                  type="checkbox"
+                  checked={effRpiCfg.enabled}
+                  disabled={isSavingConfig}
+                  onChange={(e) => void handleUpdateConfig({ rpi: { enabled: e.target.checked } })}
+                  className="accent-cyan-400 w-4 h-4 cursor-pointer"
+                />
+              </label>
+              <label className="flex items-center justify-between gap-2 bg-black border border-zinc-800 rounded px-3 py-1.5 cursor-pointer">
+                <span className="text-zinc-200">Auto-deschidere LIVE #1 eligibil (după „Analizează Toate”)</span>
+                <input
+                  type="checkbox"
+                  checked={effRpiCfg.autoExecuteLive}
+                  disabled={isSavingConfig}
+                  onChange={(e) => void handleUpdateConfig({ rpi: { autoExecuteLive: e.target.checked } })}
+                  className="accent-amber-400 w-4 h-4 cursor-pointer"
+                />
+              </label>
+              <div className="grid grid-cols-2 gap-2 text-[11px] font-mono">
+                <label className="bg-black border border-zinc-800 rounded p-2 flex items-center justify-between">
+                  <span className="text-zinc-400">Niveluri:</span>
+                  <select
+                    value={effRpiCfg.depthLevels}
+                    disabled={isSavingConfig}
+                    onChange={(e) =>
+                      void handleUpdateConfig({ rpi: { depthLevels: parseInt(e.target.value, 10) } })
+                    }
+                    className="bg-zinc-900 text-white rounded px-1.5 py-0.5"
+                  >
+                    <option value={20}>20</option>
+                    <option value={40}>40 (Rec)</option>
+                    <option value={80}>80</option>
+                  </select>
+                </label>
+                <label className="bg-black border border-zinc-800 rounded p-2 flex items-center justify-between">
+                  <span className="text-zinc-400">Plajă RPI:</span>
+                  <select
+                    value={`${effRpiCfg.maxNegativeAdjustment}/${effRpiCfg.maxPositiveAdjustment}`}
+                    disabled={isSavingConfig}
+                    onChange={(e) => {
+                      const [neg, pos] = e.target.value.split('/').map(Number);
+                      void handleUpdateConfig({
+                        rpi: { maxNegativeAdjustment: neg, maxPositiveAdjustment: pos },
+                      });
+                    }}
+                    className="bg-zinc-900 text-white rounded px-1.5 py-0.5"
+                  >
+                    <option value="-10/5">-10 / +5</option>
+                    <option value="-15/8">-15 / +8</option>
+                    <option value="-5/3">-5 / +3</option>
+                  </select>
+                </label>
+              </div>
+            </div>
+          )}
         </section>
 
         {/* Istoric Semnale și Boți */}

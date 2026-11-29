@@ -15,8 +15,14 @@ import {
   BtcSignalsStatusSummary,
   BtcSupportResistanceLevel,
   Kline,
+  RpiAssetRankingEntry,
+  RpiConfig,
+  RpiDataState,
+  RpiSnapshot,
   XPerpAssetKey,
   XPerpBotLimitStatus,
+  XPerpBotTypeRecommendation,
+  XPerpLiveEligibilityStatus,
 } from '../../../shared/types';
 import { telegramService } from '../../telegram/TelegramService';
 import { writeJsonAtomic } from '../../utils/atomicFile';
@@ -43,6 +49,15 @@ export interface BtcReadOnlyOkxPort {
     orderBookDepthUSD: number;
     spreadBps: number;
   }>;
+  getRpiSnapshot?: (
+    instId: string,
+    opts?: {
+      depthLevels?: number;
+      maxAgeMs?: number;
+      rapidWithdrawalDropPct?: number;
+      refreshIfStale?: boolean;
+    }
+  ) => Promise<RpiSnapshot>;
   getNativeContractGridBots(
     mode?: 'pending' | 'history',
     isDemo?: boolean,
@@ -56,6 +71,45 @@ export interface BtcTelegramPort {
   isConfigured(): boolean;
   isNotificationsEnabled(): boolean;
   sendMessage(text: string, targetChatId?: string, force?: boolean): Promise<boolean>;
+}
+
+export const DEFAULT_RPI_CONFIG: RpiConfig = {
+  enabled: true,
+  depthLevels: 40,
+  maxAgeMs: 10_000,
+  maxPositiveAdjustment: 5,
+  maxNegativeAdjustment: -10,
+  minNonRpiDepthUSD: 50_000,
+  highRpiSharePct: 60,
+  extremeRpiSharePct: 78,
+  divergenceThreshold: 0.35,
+  rapidWithdrawalDropPct: 45,
+  minPersistentSamples: 2,
+  autoExecuteLive: false,
+  liveMarginUSDT: 25,
+  liveLeverage: 3,
+};
+
+export function sanitizeRpiConfig(raw?: Partial<RpiConfig>): RpiConfig {
+  const r = raw || {};
+  const maxPos = Number(r.maxPositiveAdjustment);
+  const maxNeg = Number(r.maxNegativeAdjustment);
+  return {
+    enabled: typeof r.enabled === 'boolean' ? r.enabled : DEFAULT_RPI_CONFIG.enabled,
+    depthLevels: Math.max(5, Math.min(200, Math.round(Number(r.depthLevels) || DEFAULT_RPI_CONFIG.depthLevels))),
+    maxAgeMs: Math.max(2_000, Math.min(60_000, Math.round(Number(r.maxAgeMs) || DEFAULT_RPI_CONFIG.maxAgeMs))),
+    maxPositiveAdjustment: Math.max(0, Math.min(15, Number.isFinite(maxPos) ? maxPos : DEFAULT_RPI_CONFIG.maxPositiveAdjustment)),
+    maxNegativeAdjustment: Math.min(0, Math.max(-25, Number.isFinite(maxNeg) ? maxNeg : DEFAULT_RPI_CONFIG.maxNegativeAdjustment)),
+    minNonRpiDepthUSD: Math.max(1_000, Math.min(5_000_000, Math.round(Number(r.minNonRpiDepthUSD) || DEFAULT_RPI_CONFIG.minNonRpiDepthUSD))),
+    highRpiSharePct: Math.max(20, Math.min(95, Number(r.highRpiSharePct) || DEFAULT_RPI_CONFIG.highRpiSharePct)),
+    extremeRpiSharePct: Math.max(40, Math.min(99, Number(r.extremeRpiSharePct) || DEFAULT_RPI_CONFIG.extremeRpiSharePct)),
+    divergenceThreshold: Math.max(0.1, Math.min(1.5, Number(r.divergenceThreshold) || DEFAULT_RPI_CONFIG.divergenceThreshold)),
+    rapidWithdrawalDropPct: Math.max(15, Math.min(95, Number(r.rapidWithdrawalDropPct) || DEFAULT_RPI_CONFIG.rapidWithdrawalDropPct)),
+    minPersistentSamples: Math.max(1, Math.min(10, Math.round(Number(r.minPersistentSamples) || DEFAULT_RPI_CONFIG.minPersistentSamples))),
+    autoExecuteLive: typeof r.autoExecuteLive === 'boolean' ? r.autoExecuteLive : DEFAULT_RPI_CONFIG.autoExecuteLive,
+    liveMarginUSDT: Math.max(5, Math.min(10_000, Number(r.liveMarginUSDT) || DEFAULT_RPI_CONFIG.liveMarginUSDT)),
+    liveLeverage: Math.max(1, Math.min(20, Math.round(Number(r.liveLeverage) || DEFAULT_RPI_CONFIG.liveLeverage))),
+  };
 }
 
 export const DEFAULT_BTC_SIGNALS_CONFIG: BtcSignalsConfig = {
@@ -73,6 +127,7 @@ export const DEFAULT_BTC_SIGNALS_CONFIG: BtcSignalsConfig = {
     onSignalInvalidated: true,
     onBotLimitReached: true,
   },
+  rpi: { ...DEFAULT_RPI_CONFIG },
 };
 
 export function sanitizeTrackedAlgoIds(raw: unknown): string[] {
@@ -105,6 +160,7 @@ interface XPerpAssetSpec {
   highVolAtrPct: number;
   priceDecimals: number;
   gridDecimals: number;
+  nonRpiDepthScale: number;
 }
 
 const XPERP_ASSET_SPECS: Record<XPerpAssetKey, XPerpAssetSpec> = {
@@ -117,6 +173,18 @@ const XPERP_ASSET_SPECS: Record<XPerpAssetKey, XPerpAssetSpec> = {
     highVolAtrPct: 1.8,
     priceDecimals: 1,
     gridDecimals: 0,
+    nonRpiDepthScale: 1.0,
+  },
+  ETH: {
+    asset: 'ETH',
+    defaultInstId: 'ETH-USD_UM_XPERP',
+    displayInstrument: 'ETH-USD UM X-PERP',
+    stateFileName: 'eth_xperp_signals.json',
+    fixedRangeSpanUSD: null,
+    highVolAtrPct: 2.2,
+    priceDecimals: 2,
+    gridDecimals: 1,
+    nonRpiDepthScale: 0.6,
   },
   ZEC: {
     asset: 'ZEC',
@@ -127,6 +195,7 @@ const XPERP_ASSET_SPECS: Record<XPerpAssetKey, XPerpAssetSpec> = {
     highVolAtrPct: 3.0,
     priceDecimals: 2,
     gridDecimals: 1,
+    nonRpiDepthScale: 0.3,
   },
 };
 
@@ -137,6 +206,7 @@ interface PersistedBtcSignalsState {
   lastAnalysisAt: number;
   lastBotSyncAt: number;
   activeRecommendation: BtcSignalRecommendation | null;
+  lastRpiSnapshot?: RpiSnapshot | null;
   activeBots: BtcMonitoredBot[];
   recentClosedBots: BtcMonitoredBot[];
   signalHistory: BtcSignalHistoryEntry[];
@@ -701,19 +771,416 @@ export function computeDynamicGridRangeForAsset(params: {
   return { minPx, maxPx, rangeSpanUSD, gridStepUSD };
 }
 
+export function computeInitialSignalScore(params: {
+  liveDirectionalBias: number;
+  chosenDirectionProbabilityPct: number | null;
+  probabilityEdgePct: number | null;
+  adx1h: number | null;
+  choppiness1h: number | null;
+  efficiencyRatio1h: number | null;
+  atr1hPct: number;
+  highVolAtrPct: number;
+  spreadBps: number;
+  riskStatus: BtcSignalRiskStatus;
+}): number {
+  let score = 50;
+
+  // 1. Directional conviction from existing multi-indicator contributions
+  score += Math.min(18, Math.abs(params.liveDirectionalBias) * 3.5);
+
+  // 2. Calibrated win probability & edge (honest penalty if INSUFFICIENT_DATA)
+  if (params.chosenDirectionProbabilityPct !== null) {
+    score += Math.max(-12, Math.min(16, (params.chosenDirectionProbabilityPct - 50) * 1.1));
+    if (params.probabilityEdgePct !== null) {
+      score += Math.max(-6, Math.min(8, params.probabilityEdgePct * 0.45));
+    }
+  } else {
+    score -= 10;
+  }
+
+  // 3. Regime quality (either clean range for Neutral Grid or structured move for directional)
+  if (params.choppiness1h !== null && params.choppiness1h >= 56 && params.adx1h !== null && params.adx1h < 22) {
+    score += 6;
+  } else if (params.adx1h !== null && params.adx1h >= 22 && Math.abs(params.liveDirectionalBias) >= 1.5) {
+    score += 6;
+  }
+
+  if (params.efficiencyRatio1h !== null && params.efficiencyRatio1h >= 0.25 && params.efficiencyRatio1h <= 0.65) {
+    score += 3;
+  }
+
+  // 4. Volatility & spread discipline
+  if (params.atr1hPct > params.highVolAtrPct) {
+    score -= Math.min(10, (params.atr1hPct - params.highVolAtrPct) * 4);
+  }
+  if (params.spreadBps > 5) {
+    score -= Math.min(10, (params.spreadBps - 5) * 1.2);
+  }
+
+  if (params.riskStatus === 'HIGH_RISK') score -= 4;
+  if (params.riskStatus === 'INVALIDATED') score -= 20;
+
+  return parseFloat(Math.max(0, Math.min(100, score)).toFixed(1));
+}
+
+export function evaluateRecommendedBotType(params: {
+  direction: BtcGridDirection;
+  liveDirectionalBias: number;
+  adx1h: number | null;
+  choppiness1h: number | null;
+  efficiencyRatio1h: number | null;
+  rpiSnapshot?: RpiSnapshot | null;
+}): { botType: XPerpBotTypeRecommendation; reason: string } {
+  const { direction, liveDirectionalBias, adx1h, choppiness1h, efficiencyRatio1h, rpiSnapshot } = params;
+  const absBias = Math.abs(liveDirectionalBias);
+  const isRangeRegime =
+    (choppiness1h !== null && choppiness1h >= 56 && absBias < 2.2) ||
+    (adx1h !== null && adx1h < 20 && absBias < 1.5) ||
+    (efficiencyRatio1h !== null && efficiencyRatio1h < 0.22 && absBias < 1.8);
+
+  let botType: XPerpBotTypeRecommendation;
+  let baseReason: string;
+
+  if (isRangeRegime) {
+    botType = 'Neutral Grid';
+    baseReason = `Regim lateral/oscilant (Chop ${choppiness1h?.toFixed(1) ?? 'N/A'}, ADX ${adx1h?.toFixed(1) ?? 'N/A'}, bias ${absBias.toFixed(1)}) — optim pentru Neutral Grid bidirecțional.`;
+  } else if (direction === 'LONG') {
+    botType = 'Long Grid';
+    baseReason = `Tendință/bias LONG (${liveDirectionalBias.toFixed(2)}, ADX ${adx1h?.toFixed(1) ?? 'N/A'}) — favorizează acumulare Long Grid cu TP pe reveniri.`;
+  } else {
+    botType = 'Short Grid';
+    baseReason = `Tendință/bias SHORT (${liveDirectionalBias.toFixed(2)}, ADX ${adx1h?.toFixed(1) ?? 'N/A'}) — favorizează distribuție Short Grid cu TP pe scăderi.`;
+  }
+
+  if (rpiSnapshot && rpiSnapshot.dataState === 'VALID') {
+    if (rpiSnapshot.rapidRpiWithdrawal) {
+      baseReason += ` Atenție RPI: ${rpiSnapshot.rapidRpiWithdrawalDetail || 'retragere rapidă detectată'}.`;
+    } else if (rpiSnapshot.imbalanceDivergence >= 0.35) {
+      baseReason += ` Divergență non-RPI/RPI (${(rpiSnapshot.imbalanceDivergence * 100).toFixed(0)}pp) semnalată ca precauție.`;
+    } else if (rpiSnapshot.nonRpiDepthUSD > 0) {
+      baseReason += ` Lichiditate organică confirmată ($${Math.round(rpiSnapshot.nonRpiDepthUSD).toLocaleString('en-US')}, RPI ${rpiSnapshot.rpiSharePct.toFixed(1)}%).`;
+    }
+  }
+
+  return { botType, reason: baseReason };
+}
+
+export function evaluateRpiFactor(params: {
+  snapshot: RpiSnapshot | null | undefined;
+  favoredDirection: BtcGridDirection;
+  botType: XPerpBotTypeRecommendation;
+  config?: RpiConfig;
+  asset?: XPerpAssetKey;
+}): {
+  adjustment: number;
+  fallbackUsed: boolean;
+  explanation: string[];
+  severeBlockReason?: string;
+} {
+  const cfg = sanitizeRpiConfig(params.config);
+  if (!cfg.enabled) {
+    return {
+      adjustment: 0,
+      fallbackUsed: true,
+      explanation: ['Analiza RPI este dezactivată din configurație (ajustare 0 pct).'],
+    };
+  }
+
+  const snap = params.snapshot;
+  if (!snap || snap.dataState === 'UNAVAILABLE') {
+    return {
+      adjustment: 0,
+      fallbackUsed: true,
+      explanation: ['Date RPI indisponibile momentan — fallback determinist (ajustare 0 pct).'],
+    };
+  }
+  if (snap.dataState === 'ERROR') {
+    return {
+      adjustment: 0,
+      fallbackUsed: true,
+      explanation: [`Eroare date RPI (${snap.errorMessage || 'conexiune OKX'}) — fallback fără penalizare falsă (0 pct).`],
+    };
+  }
+  if (snap.dataState === 'STALE') {
+    return {
+      adjustment: 0,
+      fallbackUsed: true,
+      explanation: [`Date RPI expirate (${Math.round(snap.ageMs / 1000)}s > prag ${(cfg.maxAgeMs / 1000).toFixed(0)}s) — fallback determinist (0 pct).`],
+    };
+  }
+
+  const scale = params.asset ? XPERP_ASSET_SPECS[params.asset]?.nonRpiDepthScale ?? 1 : 1;
+  const minOrganicUSD = Math.max(2_000, cfg.minNonRpiDepthUSD * scale);
+  let adj = 0;
+  const explanation: string[] = [];
+  let severeBlockReason: string | undefined;
+
+  // 1. Organic (non-RPI) depth thickness & stability
+  if (snap.nonRpiDepthUSD < minOrganicUSD * 0.4) {
+    adj -= 5.0;
+    severeBlockReason = `Lichiditate organică (non-RPI) critic de mică ($${snap.nonRpiDepthUSD.toFixed(0)} < $${Math.round(minOrganicUSD * 0.4)}).`;
+    explanation.push(`${severeBlockReason} (-5.0 pct)`);
+  } else if (snap.nonRpiDepthUSD < minOrganicUSD) {
+    adj -= 2.5;
+    explanation.push(`Lichiditate organică (non-RPI) redusă ($${snap.nonRpiDepthUSD.toFixed(0)} < prag $${Math.round(minOrganicUSD)}) (-2.5 pct).`);
+  } else if (
+    snap.nonRpiDepthUSD >= minOrganicUSD * 1.8 &&
+    (snap.nonRpiDepthChangePct === null || snap.nonRpiDepthChangePct > -20)
+  ) {
+    adj += 2.0;
+    explanation.push(`Adâncime organică (non-RPI) solidă și stabilă ($${snap.nonRpiDepthUSD.toFixed(0)}) (+2.0 pct).`);
+  } else {
+    adj += 0.8;
+    explanation.push(`Adâncime organică (non-RPI) adecvată ($${snap.nonRpiDepthUSD.toFixed(0)}) (+0.8 pct).`);
+  }
+
+  // 2. RPI share dependency & true zero check
+  if (snap.trueZeroRpi) {
+    explanation.push('Lichiditate RPI efectiv zero pe adâncimea analizată (non-RPI activ, 0 pct).');
+  } else if (snap.rpiSharePct >= cfg.extremeRpiSharePct) {
+    adj -= 3.5;
+    explanation.push(`Dependență extremă de RPI ascunsă (${snap.rpiSharePct.toFixed(1)}% >= ${cfg.extremeRpiSharePct}%) (-3.5 pct).`);
+  } else if (snap.rpiSharePct >= cfg.highRpiSharePct) {
+    adj -= 1.8;
+    explanation.push(`Dependență ridicată de lichiditate RPI (${snap.rpiSharePct.toFixed(1)}% >= ${cfg.highRpiSharePct}%) (-1.8 pct).`);
+  } else if (snap.rpiSharePct >= 10 && snap.rpiSharePct <= 50 && snap.nonRpiDepthUSD >= minOrganicUSD) {
+    adj += 1.0;
+    explanation.push(`Pondere echilibrată RPI/organic (${snap.rpiSharePct.toFixed(1)}%) (+1.0 pct).`);
+  }
+
+  // 3. Imbalance confirmation vs divergence (requires persistence samples for positive bonus)
+  const dirSign = params.favoredDirection === 'LONG' ? 1 : -1;
+  const opposingSigns =
+    snap.nonRpiImbalance * snap.rpiImbalance < 0 &&
+    Math.abs(snap.nonRpiImbalance) >= 0.12 &&
+    Math.abs(snap.rpiImbalance) >= 0.12;
+
+  if (!snap.trueZeroRpi && snap.imbalanceDivergence >= cfg.divergenceThreshold && opposingSigns) {
+    adj -= 2.5;
+    explanation.push(
+      `Divergență puternică între imbalance non-RPI (${(snap.nonRpiImbalance * 100).toFixed(0)}%) și RPI (${(snap.rpiImbalance * 100).toFixed(0)}%) (-2.5 pct).`
+    );
+  } else if (snap.persistenceSamples >= cfg.minPersistentSamples && snap.nonRpiDepthUSD >= minOrganicUSD) {
+    if (params.botType === 'Neutral Grid') {
+      if (Math.abs(snap.nonRpiImbalance) <= 0.25 && (snap.trueZeroRpi || Math.abs(snap.rpiImbalance) <= 0.30)) {
+        adj += 2.0;
+        explanation.push('Imbalance organic și RPI echilibrate — confirmare pentru Neutral Grid (+2.0 pct).');
+      }
+    } else if (
+      snap.nonRpiImbalance * dirSign >= 0.12 &&
+      (snap.trueZeroRpi || snap.rpiImbalance * dirSign >= 0.08)
+    ) {
+      adj += 2.0;
+      explanation.push(`Imbalance non-RPI și RPI confirmă direcția ${params.favoredDirection} (+2.0 pct).`);
+    }
+  }
+
+  // 4. Rapid RPI liquidity withdrawal (anti-spoofing / instability guard)
+  if (snap.rapidRpiWithdrawal) {
+    adj -= 3.5;
+    explanation.push(`${snap.rapidRpiWithdrawalDetail || 'Retragere rapidă a lichidității RPI detectată'} (-3.5 pct).`);
+    if (snap.rpiSharePct >= cfg.highRpiSharePct && snap.imbalanceDivergence >= cfg.divergenceThreshold && !severeBlockReason) {
+      severeBlockReason = 'Retragere rapidă RPI combinată cu dependență RPI ridicată și divergență de imbalance.';
+    }
+  }
+
+  const clamped = parseFloat(
+    Math.max(cfg.maxNegativeAdjustment, Math.min(cfg.maxPositiveAdjustment, adj)).toFixed(2)
+  );
+  return {
+    adjustment: clamped,
+    fallbackUsed: false,
+    explanation,
+    severeBlockReason,
+  };
+}
+
+export function evaluateLiveEligibility(params: {
+  recommendation: Pick<
+    BtcSignalRecommendation,
+    | 'riskStatus'
+    | 'riskReasons'
+    | 'probabilityStatus'
+    | 'chosenDirectionProbabilityPct'
+    | 'minPx'
+    | 'maxPx'
+    | 'currentPrice'
+    | 'validUntil'
+    | 'invalidatedAt'
+    | 'finalScore'
+  >;
+  minProbabilityEdgePct: number;
+  rpiEval: { severeBlockReason?: string };
+  now?: number;
+}): { status: XPerpLiveEligibilityStatus; reasons: string[] } {
+  const { recommendation, minProbabilityEdgePct, rpiEval } = params;
+  const now = params.now ?? Date.now();
+  const reasons: string[] = [];
+
+  if (recommendation.invalidatedAt) {
+    reasons.push('Semnalul este invalidat.');
+  }
+  if (now > recommendation.validUntil) {
+    reasons.push('Semnalul a expirat.');
+  }
+  if (
+    recommendation.currentPrice > 0 &&
+    (recommendation.currentPrice < recommendation.minPx || recommendation.currentPrice > recommendation.maxPx)
+  ) {
+    reasons.push('Prețul curent este în afara intervalului recomandat.');
+  }
+  if (recommendation.riskStatus === 'INSUFFICIENT_DATA') {
+    reasons.push('Probabilitate istorică insuficient calibrată.');
+  } else if (recommendation.riskStatus === 'HIGH_RISK' || recommendation.riskStatus === 'INVALIDATED') {
+    reasons.push(...(recommendation.riskReasons.length > 0 ? recommendation.riskReasons : ['Status de risc nevalidat pentru LIVE.']));
+  }
+  if (
+    recommendation.probabilityStatus === 'CALIBRATED' &&
+    recommendation.chosenDirectionProbabilityPct !== null &&
+    recommendation.chosenDirectionProbabilityPct < minProbabilityEdgePct
+  ) {
+    reasons.push(
+      `Probabilitate (${recommendation.chosenDirectionProbabilityPct}%) sub pragul minim LIVE (${minProbabilityEdgePct}%).`
+    );
+  }
+  if ((recommendation.finalScore ?? 0) < 48) {
+    reasons.push(`Scor final (${(recommendation.finalScore ?? 0).toFixed(1)}) sub pragul minim LIVE (48).`);
+  }
+
+  // RPI cannot promote an ineligible candidate; it can only tighten eligibility on severe liquidity risk
+  if (rpiEval.severeBlockReason) {
+    reasons.push(rpiEval.severeBlockReason);
+  }
+
+  return {
+    status: reasons.length === 0 ? 'LIVE_ELIGIBLE' : 'INFO_ONLY',
+    reasons,
+  };
+}
+
+const ASSET_TIE_ORDER: Record<XPerpAssetKey, number> = { BTC: 0, ETH: 1, ZEC: 2 };
+
+export function rankXPerpCandidates(params: {
+  recommendations: Partial<Record<XPerpAssetKey, BtcSignalRecommendation | null>>;
+  activeBotsCountByAsset?: Partial<Record<XPerpAssetKey, number>>;
+  now?: number;
+}): RpiAssetRankingEntry[] {
+  const assets: XPerpAssetKey[] = ['BTC', 'ETH', 'ZEC'];
+  const entries: RpiAssetRankingEntry[] = [];
+  const now = params.now ?? Date.now();
+
+  for (const asset of assets) {
+    const rec = params.recommendations[asset];
+    const activeBotsCount = params.activeBotsCountByAsset?.[asset];
+    if (!rec) {
+      const spec = XPERP_ASSET_SPECS[asset];
+      entries.push({
+        rank: 0,
+        asset,
+        instId: spec.defaultInstId,
+        displayInstrument: spec.displayInstrument,
+        selected: false,
+        liveEligible: false,
+        eligibilityStatus: 'INFO_ONLY',
+        eligibilityReasons: ['Analiză încă indisponibilă pentru acest instrument.'],
+        probabilityStatus: 'INSUFFICIENT_DATA',
+        chosenDirectionProbabilityPct: null,
+        riskStatus: 'INSUFFICIENT_DATA',
+        riskReasons: ['Analiză încă indisponibilă pentru acest instrument.'],
+        initialScore: 0,
+        rpiAdjustment: 0,
+        finalScore: 0,
+        recommendedDirection: null,
+        recommendedBotType: 'Neutral Grid',
+        rpiDataState: 'UNAVAILABLE',
+        rpiSharePct: null,
+        nonRpiDepthUSD: null,
+        rpiDepthUSD: null,
+        rapidRpiWithdrawal: false,
+        rpiExplanation: ['Așteaptă prima analiză.'],
+        currentPrice: 0,
+        activeBotsCount,
+      });
+      continue;
+    }
+
+    const isInvalidated =
+      Boolean(rec.invalidatedAt) || rec.riskStatus === 'INVALIDATED' || now > rec.validUntil;
+    const liveEligible = !isInvalidated && rec.liveEligibility === 'LIVE_ELIGIBLE';
+    const eligibilityStatus: XPerpLiveEligibilityStatus = liveEligible ? 'LIVE_ELIGIBLE' : 'INFO_ONLY';
+    const eligibilityReasons = [...(rec.liveEligibilityReasons || [])];
+    if (isInvalidated && rec.invalidatedReason && !eligibilityReasons.includes(rec.invalidatedReason)) {
+      eligibilityReasons.unshift(rec.invalidatedReason);
+    }
+    const rpiSnap = rec.rpiSnapshot;
+    entries.push({
+      rank: 0,
+      asset,
+      instId: rec.instId,
+      displayInstrument: rec.displayInstrument,
+      selected: false,
+      liveEligible,
+      eligibilityStatus,
+      eligibilityReasons,
+      probabilityStatus: rec.probabilityStatus,
+      chosenDirectionProbabilityPct: rec.chosenDirectionProbabilityPct,
+      riskStatus: rec.riskStatus,
+      riskReasons: rec.riskReasons || [],
+      initialScore: rec.initialScore ?? 0,
+      rpiAdjustment: rec.rpiAdjustment ?? 0,
+      finalScore: rec.finalScore ?? 0,
+      recommendedDirection: rec.direction,
+      recommendedBotType: rec.recommendedBotType || 'Neutral Grid',
+      rpiDataState: rpiSnap?.dataState || 'UNAVAILABLE',
+      rpiSharePct: rpiSnap?.dataState === 'VALID' ? rpiSnap.rpiSharePct : null,
+      nonRpiDepthUSD: rpiSnap?.dataState === 'VALID' ? rpiSnap.nonRpiDepthUSD : null,
+      rpiDepthUSD: rpiSnap?.dataState === 'VALID' ? rpiSnap.rpiDepthUSD : null,
+      rapidRpiWithdrawal: Boolean(rpiSnap?.rapidRpiWithdrawal),
+      rpiExplanation: rec.rpiExplanation || [],
+      currentPrice: rec.currentPrice,
+      activeBotsCount,
+      validUntil: rec.validUntil,
+      invalidatedAt: rec.invalidatedAt,
+    });
+  }
+
+  // Ranking comparativ independent de pragurile de eligibilitate:
+  // toate cele 3 instrumente rămân în clasament ordonate strict descrescător după finalScore.
+  entries.sort((a, b) => {
+    if (b.finalScore !== a.finalScore) return b.finalScore - a.finalScore;
+    if (b.initialScore !== a.initialScore) return b.initialScore - a.initialScore;
+    return ASSET_TIE_ORDER[a.asset] - ASSET_TIE_ORDER[b.asset];
+  });
+
+  entries.forEach((entry, idx) => {
+    entry.rank = idx + 1;
+    entry.selected = idx === 0;
+  });
+
+  return entries;
+}
+
 export class BtcXPerpSignalMonitor {
   private okxPort: BtcReadOnlyOkxPort;
   private telegramPort: BtcTelegramPort;
   private assetSpec: XPerpAssetSpec;
   private stateFile: string;
   private state: PersistedBtcSignalsState;
+  private onAuditEvent?: (
+    type: 'CONFIG_UPDATED' | 'GRID_RISK_TRIGGERED' | 'RISK_REJECTED' | 'SCAN_COMPLETED',
+    message: string,
+    details?: any
+  ) => void;
 
+  private isStarted: boolean = false;
   private isAnalyzing: boolean = false;
   private isSyncingBots: boolean = false;
   private lastAnalysisError?: string;
   private lastBotSyncError?: string;
   private analysisTimer?: NodeJS.Timeout;
   private botMonitorTimer?: NodeJS.Timeout;
+  private lastLoggedRpiState?: RpiDataState;
+  private lastLoggedRapidWithdrawal: boolean = false;
 
   constructor(
     okxPort: BtcReadOnlyOkxPort,
@@ -721,12 +1188,19 @@ export class BtcXPerpSignalMonitor {
       asset?: XPerpAssetKey;
       dataDir?: string;
       telegramPort?: BtcTelegramPort;
+      onAuditEvent?: (
+        type: 'CONFIG_UPDATED' | 'GRID_RISK_TRIGGERED' | 'RISK_REJECTED' | 'SCAN_COMPLETED',
+        message: string,
+        details?: any
+      ) => void;
     }
   ) {
-    const asset: XPerpAssetKey = options?.asset === 'ZEC' ? 'ZEC' : 'BTC';
+    const rawAsset = String(options?.asset || 'BTC').toUpperCase();
+    const asset: XPerpAssetKey = rawAsset === 'ZEC' ? 'ZEC' : rawAsset === 'ETH' ? 'ETH' : 'BTC';
     this.assetSpec = XPERP_ASSET_SPECS[asset];
     this.okxPort = okxPort;
     this.telegramPort = options?.telegramPort || telegramService;
+    this.onAuditEvent = options?.onAuditEvent;
     const dataDir = options?.dataDir || path.join(process.cwd(), '.data');
     if (!fs.existsSync(dataDir)) {
       fs.mkdirSync(dataDir, { recursive: true });
@@ -803,12 +1277,14 @@ export class BtcXPerpSignalMonitor {
   }
 
   public start(): void {
+    this.isStarted = true;
     this.rescheduleLoops();
     // Immediate startup sync & analysis in background
     void this.runStartupCycle();
   }
 
   public stop(): void {
+    this.isStarted = false;
     if (this.analysisTimer) {
       clearInterval(this.analysisTimer);
       this.analysisTimer = undefined;
@@ -848,6 +1324,7 @@ export class BtcXPerpSignalMonitor {
       ...this.state.config,
       trackedAlgoIds: [...(this.state.config.trackedAlgoIds || [])],
       telegramPreferences: { ...this.state.config.telegramPreferences },
+      rpi: sanitizeRpiConfig(this.state.config.rpi),
     };
   }
 
@@ -863,6 +1340,10 @@ export class BtcXPerpSignalMonitor {
         ...this.state.config.telegramPreferences,
         ...(updates.telegramPreferences || {}),
       },
+      rpi: sanitizeRpiConfig({
+        ...(this.state.config.rpi || DEFAULT_RPI_CONFIG),
+        ...(updates.rpi || {}),
+      }),
     };
     next.analysisIntervalSec = Math.max(
       30,
@@ -884,7 +1365,9 @@ export class BtcXPerpSignalMonitor {
 
     this.state.config = next;
     this.saveState();
-    this.rescheduleLoops();
+    if (this.isStarted) {
+      this.rescheduleLoops();
+    }
     return this.getConfig();
   }
 
@@ -897,6 +1380,12 @@ export class BtcXPerpSignalMonitor {
       instId: this.state.instId,
       currentPrice: this.state.currentPrice,
       recommendedDirection: rec ? rec.direction : null,
+      recommendedBotType: rec?.recommendedBotType,
+      initialScore: rec?.initialScore,
+      rpiAdjustment: rec?.rpiAdjustment,
+      finalScore: rec?.finalScore,
+      liveEligibility: rec?.liveEligibility,
+      rpiDataState: rec?.rpiSnapshot?.dataState || this.state.lastRpiSnapshot?.dataState,
       probabilityStatus: rec ? rec.probabilityStatus : 'INSUFFICIENT_DATA',
       longProbabilityPct: rec ? rec.longProbabilityPct : null,
       shortProbabilityPct: rec ? rec.shortProbabilityPct : null,
@@ -922,6 +1411,7 @@ export class BtcXPerpSignalMonitor {
       lastAnalysisError: this.lastAnalysisError,
       lastBotSyncError: this.lastBotSyncError,
       activeRecommendation: this.state.activeRecommendation,
+      rpiSnapshot: this.state.lastRpiSnapshot || this.state.activeRecommendation?.rpiSnapshot || null,
       activeBots: this.state.activeBots,
       recentClosedBots: this.state.recentClosedBots,
       signalHistory: this.state.signalHistory,
@@ -1099,8 +1589,10 @@ export class BtcXPerpSignalMonitor {
       if (!this.okxPort.hasCredentials()) {
         this.lastBotSyncError =
           'Cheile API OKX nu sunt configurate. Configurează API Key, Secret și Passphrase în tabul [5: CONEXIUNE OKX EEA].';
+        await this.checkAndHandleSignalInvalidation();
         this.state.lastBotSyncAt = Date.now();
         this.saveState();
+        this.scheduleRefreshIfMissingProposal();
         return { activeBots: this.state.activeBots, newlyClosedBots: [] };
       }
 
@@ -1109,8 +1601,10 @@ export class BtcXPerpSignalMonitor {
         this.lastBotSyncError =
           authStatus?.message ||
           'Autentificarea OKX este suspendată (Cod 50105 / cheie invalidă). Verifică acreditările în tabul [5: CONEXIUNE OKX EEA].';
+        await this.checkAndHandleSignalInvalidation();
         this.state.lastBotSyncAt = Date.now();
         this.saveState();
+        this.scheduleRefreshIfMissingProposal();
         return { activeBots: this.state.activeBots, newlyClosedBots: [] };
       }
 
@@ -1122,8 +1616,10 @@ export class BtcXPerpSignalMonitor {
 
       if (pendingError && pendingRaw.length === 0) {
         this.lastBotSyncError = pendingError;
+        await this.checkAndHandleSignalInvalidation();
         this.state.lastBotSyncAt = Date.now();
         this.saveState();
+        this.scheduleRefreshIfMissingProposal();
         return { activeBots: this.state.activeBots, newlyClosedBots: [] };
       }
 
@@ -1275,12 +1771,25 @@ export class BtcXPerpSignalMonitor {
       await this.checkAndHandleSignalInvalidation();
 
       this.saveState();
+      this.scheduleRefreshIfMissingProposal();
       return { activeBots, newlyClosedBots };
     } catch (err: any) {
       this.lastBotSyncError = err?.message || 'Eroare la sincronizarea boților BTC OKX';
       return { activeBots: this.state.activeBots, newlyClosedBots: [] };
     } finally {
       this.isSyncingBots = false;
+    }
+  }
+
+  private hasActiveRunningBot(): boolean {
+    return this.state.activeBots.some((b) => b.state === 'running' || b.state === 'stopping');
+  }
+
+  private scheduleRefreshIfMissingProposal(): void {
+    if (!this.isStarted || !this.state.config.enabled || this.isAnalyzing) return;
+    if (this.hasActiveRunningBot()) return;
+    if (!this.isRecommendationStillValid(this.state.activeRecommendation, this.state.currentPrice)) {
+      void this.runMarketAnalysis('SCHEDULE').catch(() => {});
     }
   }
 
@@ -1464,6 +1973,13 @@ export class BtcXPerpSignalMonitor {
     rec.invalidatedAt = Date.now();
     rec.invalidatedReason = reason;
     rec.riskStatus = 'INVALIDATED';
+    rec.liveEligibility = 'INFO_ONLY';
+    if (!rec.liveEligibilityReasons) {
+      rec.liveEligibilityReasons = [];
+    }
+    if (!rec.liveEligibilityReasons.includes(reason)) {
+      rec.liveEligibilityReasons.unshift(reason);
+    }
     const histItem = this.state.signalHistory.find((h) => h.id === rec.id);
     if (histItem) {
       histItem.invalidatedAt = rec.invalidatedAt;
@@ -1524,10 +2040,8 @@ export class BtcXPerpSignalMonitor {
       }
     }
 
-    // Trigger immediate fresh analysis right after confirmed bot closure (non-blocking if called in loop)
-    if (this.state.config.enabled) {
-      await this.runMarketAnalysis('BOT_CLOSED').catch(() => {});
-    }
+    // Trigger immediate fresh post-close analysis unconditionally for this asset
+    await this.runMarketAnalysis('BOT_CLOSED').catch(() => {});
   }
 
   /**
@@ -1546,8 +2060,9 @@ export class BtcXPerpSignalMonitor {
 
     try {
       const instId = await this.resolveBtcInstrument();
+      const rpiCfg = sanitizeRpiConfig(this.state.config.rpi);
 
-      const [klines15m, klines1h, klines4h, tickerPx, extras] = await Promise.all([
+      const [klines15m, klines1h, klines4h, tickerPx, extras, rpiSnapshot] = await Promise.all([
         this.okxPort.getKlines(instId, '15m', 120),
         this.okxPort.getKlines(instId, '1H', 240),
         this.okxPort.getKlines(instId, '4H', 90),
@@ -1560,7 +2075,53 @@ export class BtcXPerpSignalMonitor {
           orderBookDepthUSD: 0,
           spreadBps: 0,
         })),
+        rpiCfg.enabled && this.okxPort.getRpiSnapshot
+          ? this.okxPort
+              .getRpiSnapshot(instId, {
+                depthLevels: rpiCfg.depthLevels,
+                maxAgeMs: rpiCfg.maxAgeMs,
+                rapidWithdrawalDropPct: rpiCfg.rapidWithdrawalDropPct,
+                refreshIfStale: true,
+              })
+              .catch((err: any): RpiSnapshot => ({
+                instId,
+                dataState: 'ERROR',
+                dataSource: 'REST_RPI',
+                wsConnected: false,
+                errorMessage: err?.message || 'RPI fetch failed',
+                fetchedAt: Date.now(),
+                ageMs: 0,
+                depthLevelsRequested: rpiCfg.depthLevels,
+                depthLevelsAnalyzed: 0,
+                ctVal: 1,
+                ctMult: 1,
+                ctValCcy: 'USDT',
+                ctType: 'linear',
+                bestNonRpiBid: null,
+                bestNonRpiAsk: null,
+                bestRpiBid: null,
+                bestRpiAsk: null,
+                nonRpiBidUSD: 0,
+                nonRpiAskUSD: 0,
+                nonRpiDepthUSD: 0,
+                rpiBidUSD: 0,
+                rpiAskUSD: 0,
+                rpiDepthUSD: 0,
+                totalDepthUSD: 0,
+                rpiSharePct: 0,
+                nonRpiImbalance: 0,
+                rpiImbalance: 0,
+                imbalanceDivergence: 0,
+                nonRpiDepthChangePct: null,
+                rpiDepthChangePct: null,
+                rpiShareDeltaPp: null,
+                rapidRpiWithdrawal: false,
+                persistenceSamples: 0,
+                trueZeroRpi: false,
+              }))
+          : Promise.resolve(null),
       ]);
+      this.state.lastRpiSnapshot = rpiSnapshot;
 
       const latestKlinePx =
         klines15m[klines15m.length - 1]?.close ||
@@ -1941,20 +2502,91 @@ export class BtcXPerpSignalMonitor {
       const issuedAt = Date.now();
       const validUntil = issuedAt + this.state.config.signalValidityMinutes * 60_000;
 
+      // Preserve existing initial scoring + apply deterministic RPI adjustment & bot-type decision
+      const initialScore = computeInitialSignalScore({
+        liveDirectionalBias,
+        chosenDirectionProbabilityPct,
+        probabilityEdgePct,
+        adx1h: di1h.adx,
+        choppiness1h,
+        efficiencyRatio1h,
+        atr1hPct: atr1h.atrPct,
+        highVolAtrPct: this.assetSpec.highVolAtrPct,
+        spreadBps: extras.spreadBps,
+        riskStatus,
+      });
+
+      const botTypeEval = evaluateRecommendedBotType({
+        direction,
+        liveDirectionalBias,
+        adx1h: di1h.adx,
+        choppiness1h,
+        efficiencyRatio1h,
+        rpiSnapshot,
+      });
+
+      const rpiEval = evaluateRpiFactor({
+        snapshot: rpiSnapshot,
+        favoredDirection: direction,
+        botType: botTypeEval.botType,
+        config: rpiCfg,
+        asset: this.assetSpec.asset,
+      });
+
+      const finalScore = parseFloat(
+        Math.max(0, Math.min(100, initialScore + rpiEval.adjustment)).toFixed(1)
+      );
+
+      const prevRec = this.state.activeRecommendation;
+      const hasRunningBot = this.hasActiveRunningBot();
+      const reuseExistingProposal =
+        (trigger === 'SCHEDULE' || trigger === 'STARTUP') &&
+        prevRec !== null &&
+        this.isRecommendationStillValid(prevRec, currentPrice) &&
+        prevRec.direction === direction &&
+        prevRec.recommendedBotType === botTypeEval.botType;
+
+      const proposalId = reuseExistingProposal ? prevRec.id : `${this.assetSpec.asset}_SIG_${issuedAt}`;
+      const proposalIssuedAt = reuseExistingProposal ? prevRec.issuedAt : issuedAt;
+      const proposalValidUntil = reuseExistingProposal ? prevRec.validUntil : validUntil;
+      const effMinPx = reuseExistingProposal ? prevRec.minPx : minPx;
+      const effMaxPx = reuseExistingProposal ? prevRec.maxPx : maxPx;
+      const effRangeSpanUSD = reuseExistingProposal ? prevRec.rangeSpanUSD : rangeSpanUSD;
+      const effGridStepUSD = reuseExistingProposal ? prevRec.gridStepUSD : gridStepUSD;
+
+      const eligibilityEval = evaluateLiveEligibility({
+        recommendation: {
+          riskStatus,
+          riskReasons,
+          probabilityStatus: calibration.status,
+          chosenDirectionProbabilityPct,
+          minPx: effMinPx,
+          maxPx: effMaxPx,
+          currentPrice,
+          validUntil: proposalValidUntil,
+          finalScore,
+        },
+        minProbabilityEdgePct: this.state.config.minProbabilityEdgePct,
+        rpiEval,
+        now: issuedAt,
+      });
+
       const recommendation: BtcSignalRecommendation = {
-        id: `${this.assetSpec.asset}_SIG_${issuedAt}`,
+        id: proposalId,
         asset: this.assetSpec.asset,
         instId,
         displayInstrument: this.assetSpec.displayInstrument,
         botType: 'OKX Native Futures Grid',
+        recommendedBotType: botTypeEval.botType,
+        recommendedBotTypeReason: botTypeEval.reason,
         direction,
         preferredAlternationFrom: lastDir,
         currentPrice: parseFloat(currentPrice.toFixed(this.assetSpec.priceDecimals)),
-        minPx,
-        maxPx,
-        rangeSpanUSD,
+        minPx: effMinPx,
+        maxPx: effMaxPx,
+        rangeSpanUSD: effRangeSpanUSD,
         gridNum: BTC_GRID_COUNT,
-        gridStepUSD,
+        gridStepUSD: effGridStepUSD,
         tpMarginPct: BTC_TP_MARGIN_PCT,
         slMarginPct: BTC_SL_MARGIN_PCT,
         tpSlBasis: 'INVESTED_MARGIN',
@@ -1963,34 +2595,114 @@ export class BtcXPerpSignalMonitor {
         shortProbabilityPct: calibration.shortProbabilityPct,
         chosenDirectionProbabilityPct,
         probabilityEdgePct,
+        initialScore,
+        rpiAdjustment: rpiEval.adjustment,
+        finalScore,
+        rpiExplanation: rpiEval.explanation,
+        rpiFallbackUsed: rpiEval.fallbackUsed,
+        rpiSnapshot,
+        liveEligibility: eligibilityEval.status,
+        liveEligibilityReasons: eligibilityEval.reasons,
         riskStatus,
         riskReasons,
         arguments: argsList,
         contributions,
         calibration,
         indicators,
-        issuedAt,
-        validUntil,
+        issuedAt: proposalIssuedAt,
+        validUntil: proposalValidUntil,
       };
+
+      // Event-driven audit logging only on meaningful state transitions (zero idle-tick spam)
+      if (this.onAuditEvent) {
+        const scoreDelta = prevRec?.finalScore !== undefined ? Math.abs(finalScore - prevRec.finalScore) : 0;
+        const rpiStateNow = rpiSnapshot?.dataState || 'UNAVAILABLE';
+        if (this.lastLoggedRpiState && this.lastLoggedRpiState !== rpiStateNow) {
+          this.onAuditEvent(
+            rpiStateNow === 'ERROR' ? 'GRID_RISK_TRIGGERED' : 'SCAN_COMPLETED',
+            `[RPI ${this.assetSpec.asset}] Tranziție stare RPI: ${this.lastLoggedRpiState} -> ${rpiStateNow}${rpiSnapshot?.errorMessage ? ` (${rpiSnapshot.errorMessage})` : ''}`,
+            { instId, rpiStateNow, rpiDataSource: rpiSnapshot?.dataSource }
+          );
+        }
+        this.lastLoggedRpiState = rpiStateNow;
+
+        const rapidNow = Boolean(rpiSnapshot?.rapidRpiWithdrawal);
+        if (rapidNow && !this.lastLoggedRapidWithdrawal) {
+          this.onAuditEvent(
+            'GRID_RISK_TRIGGERED',
+            `[RPI ${this.assetSpec.asset}] Retragere rapidă lichiditate RPI detectată: ${rpiSnapshot?.rapidRpiWithdrawalDetail || 'scădere abruptă'}`,
+            { instId, rpiSharePct: rpiSnapshot?.rpiSharePct, rpiDepthUSD: rpiSnapshot?.rpiDepthUSD }
+          );
+        }
+        this.lastLoggedRapidWithdrawal = rapidNow;
+
+        if (
+          prevRec &&
+          (scoreDelta >= 2 ||
+            prevRec.recommendedBotType !== recommendation.recommendedBotType ||
+            prevRec.liveEligibility !== recommendation.liveEligibility)
+        ) {
+          this.onAuditEvent(
+            'SCAN_COMPLETED',
+            `[X-PERP ${this.assetSpec.asset}] Scor ${initialScore} ${rpiEval.adjustment >= 0 ? '+' : ''}${rpiEval.adjustment} RPI = ${finalScore} | Bot: ${botTypeEval.botType} | Status: ${eligibilityEval.status}`,
+            {
+              instId,
+              initialScore,
+              rpiAdjustment: rpiEval.adjustment,
+              finalScore,
+              recommendedBotType: botTypeEval.botType,
+              liveEligibility: eligibilityEval.status,
+            }
+          );
+        }
+      }
 
       this.state.activeRecommendation = recommendation;
       this.state.lastAnalysisAt = issuedAt;
 
-      // Telegram dispatch with strict deduplication
-      const telegramSent = await this.maybeSendOpportunityTelegram(recommendation, trigger);
+      if (reuseExistingProposal) {
+        const existingHist = this.state.signalHistory.find((h) => h.id === recommendation.id);
+        if (existingHist) {
+          existingHist.initialScore = initialScore;
+          existingHist.rpiAdjustment = rpiEval.adjustment;
+          existingHist.finalScore = finalScore;
+          existingHist.recommendedBotType = botTypeEval.botType;
+          existingHist.liveEligibility = eligibilityEval.status;
+          existingHist.rpiDataState = rpiSnapshot?.dataState || 'UNAVAILABLE';
+          existingHist.riskStatus = riskStatus;
+          existingHist.chosenProbabilityPct = chosenDirectionProbabilityPct;
+          existingHist.longProbabilityPct = calibration.longProbabilityPct;
+          existingHist.shortProbabilityPct = calibration.shortProbabilityPct;
+        }
+        this.saveState();
+        return recommendation;
+      }
+
+      // Telegram dispatch with duplicate suppression (never blocked by score < 48, prob < 54% or negative RPI)
+      const telegramSent = await this.maybeSendOpportunityTelegram(
+        recommendation,
+        trigger,
+        hasRunningBot
+      );
 
       const histEntry: BtcSignalHistoryEntry = {
         id: recommendation.id,
-        issuedAt,
+        issuedAt: proposalIssuedAt,
         direction,
         instId,
         priceAtSignal: recommendation.currentPrice,
-        minPx,
-        maxPx,
+        minPx: effMinPx,
+        maxPx: effMaxPx,
         probabilityStatus: calibration.status,
         chosenProbabilityPct: chosenDirectionProbabilityPct,
         longProbabilityPct: calibration.longProbabilityPct,
         shortProbabilityPct: calibration.shortProbabilityPct,
+        initialScore,
+        rpiAdjustment: rpiEval.adjustment,
+        finalScore,
+        recommendedBotType: botTypeEval.botType,
+        liveEligibility: eligibilityEval.status,
+        rpiDataState: rpiSnapshot?.dataState || 'UNAVAILABLE',
         riskStatus,
         trigger,
         telegramSent,
@@ -2010,12 +2722,13 @@ export class BtcXPerpSignalMonitor {
   private buildSignalSignature(rec: BtcSignalRecommendation): string {
     const bucketUnit = Math.max(1, rec.gridStepUSD || 100);
     const minBucket = Math.round(rec.minPx / bucketUnit) * bucketUnit;
-    return `${this.assetSpec.asset}:${rec.direction}:${minBucket}:${rec.riskStatus}:${rec.probabilityStatus}`;
+    return `${this.assetSpec.asset}:${rec.recommendedBotType || 'Neutral Grid'}:${rec.direction}:${minBucket}`;
   }
 
   private async maybeSendOpportunityTelegram(
     rec: BtcSignalRecommendation,
-    trigger: 'STARTUP' | 'SCHEDULE' | 'BOT_CLOSED' | 'MANUAL'
+    trigger: 'STARTUP' | 'SCHEDULE' | 'BOT_CLOSED' | 'MANUAL',
+    hasRunningBot: boolean = false
   ): Promise<boolean> {
     const prefs = this.state.config.telegramPreferences;
     const dirAllowed =
@@ -2023,15 +2736,20 @@ export class BtcXPerpSignalMonitor {
       (rec.direction === 'SHORT' && prefs.onShortOpportunity);
     if (!dirAllowed) return false;
 
-    // On automatic background cycles, do not spam when riskStatus is HIGH_RISK/INSUFFICIENT_DATA unless direction changed or manual
-    if (trigger !== 'MANUAL' && rec.riskStatus !== 'VALID') {
+    // Avoid duplicate opportunity notifications while a bot is already running on the same asset
+    // (post-close & manual triggers still notify when requested).
+    if (hasRunningBot && trigger !== 'MANUAL' && trigger !== 'BOT_CLOSED') {
       return false;
     }
 
     const sig = this.buildSignalSignature(rec);
+    const validityWindowMs = Math.max(
+      5 * 60_000,
+      (this.state.config.signalValidityMinutes || 30) * 60_000
+    );
     const sameSigRecent =
       this.state.lastDispatchedSignalSignature === sig &&
-      Date.now() - this.state.lastDispatchedSignalAt < 25 * 60_000;
+      Date.now() - this.state.lastDispatchedSignalAt < validityWindowMs;
 
     if (trigger !== 'MANUAL' && sameSigRecent) {
       return false;
@@ -2039,8 +2757,8 @@ export class BtcXPerpSignalMonitor {
 
     const title =
       rec.direction === 'LONG'
-        ? `🟢 OPORTUNITATE LONG — ${this.assetSpec.displayInstrument}`
-        : `🔴 OPORTUNITATE SHORT — ${this.assetSpec.displayInstrument}`;
+        ? `🟢 PROPUNERE LONG — ${this.assetSpec.displayInstrument}`
+        : `🔴 PROPUNERE SHORT — ${this.assetSpec.displayInstrument}`;
 
     const text = this.formatRecommendationTelegramMessage(rec, title);
     const sent = await this.telegramPort.sendMessage(text).catch(() => false);
@@ -2065,15 +2783,29 @@ export class BtcXPerpSignalMonitor {
         ? rec.arguments.slice(0, 4).map((a) => `  • ${a}`).join('\n')
         : '  • Semnale mixte';
 
+    const warnings = Array.from(
+      new Set([...(rec.riskReasons || []), ...(rec.liveEligibilityReasons || [])].filter(Boolean))
+    );
     const riskLine =
-      rec.riskReasons.length > 0
-        ? `\n⚠️ Risc / Atenționări:\n${rec.riskReasons.map((r) => `  • ${r}`).join('\n')}\n`
+      warnings.length > 0
+        ? `\n⚠️ Avertismente risc / indicatori slabi:\n${warnings.map((r) => `  • ${r}`).join('\n')}\n`
         : '';
+
+    const rpiAdjStr =
+      rec.rpiAdjustment !== undefined
+        ? `${rec.rpiAdjustment >= 0 ? '+' : ''}${rec.rpiAdjustment.toFixed(2)}`
+        : '0.00';
+    const rpiState = rec.rpiSnapshot?.dataState || 'UNAVAILABLE';
+    const scoreLine =
+      rec.finalScore !== undefined && rec.initialScore !== undefined
+        ? `${rec.finalScore.toFixed(1)} (Inițial ${rec.initialScore.toFixed(1)} | RPI ${rpiAdjStr} [${rpiState}])`
+        : 'N/A';
 
     return (
       `${header}\n\n` +
       `• Instrument: ${this.assetSpec.displayInstrument} (${rec.instId})\n` +
-      `• Direcție recomandată: ${rec.direction} (OKX Native Futures Grid — deschidere manuală)\n` +
+      `• Tip bot recomandat: ${rec.recommendedBotType || 'Neutral Grid'} · Direcție: ${rec.direction} (OKX Native Futures Grid — deschidere manuală)\n` +
+      `• Scor: ${scoreLine}\n` +
       `• Preț ${this.assetSpec.asset} actual: $${rec.currentPrice.toFixed(this.assetSpec.priceDecimals)}\n` +
       `• Interval recomandat: $${rec.minPx} – $${rec.maxPx} (diferență $${rec.rangeSpanUSD})\n` +
       `• Grile: ${rec.gridNum} grile (distanță $${rec.gridStepUSD} / grilă)\n` +
@@ -2087,7 +2819,11 @@ export class BtcXPerpSignalMonitor {
   }
 
   public async sendCurrentRecommendationToTelegram(): Promise<{ success: boolean; error?: string }> {
-    const rec = this.state.activeRecommendation || (await this.runMarketAnalysis('MANUAL'));
+    const rec =
+      this.state.activeRecommendation &&
+      this.isRecommendationStillValid(this.state.activeRecommendation, this.state.currentPrice)
+        ? this.state.activeRecommendation
+        : await this.runMarketAnalysis('MANUAL');
     if (!this.telegramPort.isConfigured()) {
       return {
         success: false,
