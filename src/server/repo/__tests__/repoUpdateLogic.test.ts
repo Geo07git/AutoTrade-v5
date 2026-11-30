@@ -12,7 +12,10 @@ import path from 'path';
 import {
   deriveRepoUpdateDecision,
   isRuntimePath,
+  MAX_CHECK_INTERVAL_MS,
+  MIN_CHECK_INTERVAL_MS,
   RepoUpdateInputs,
+  resolveCheckIntervalMs,
   shouldReleaseSync,
 } from '../repoUpdateLogic';
 
@@ -175,6 +178,52 @@ test('the sync latch is released when there is nothing left to do', () => {
     true,
     'the backstop must always win: a stuck flag cannot lock the feature out forever'
   );
+});
+
+test('a valid env interval is used as-is and says nothing', () => {
+  const r = resolveCheckIntervalMs(undefined, '120000');
+  eq(r.intervalMs, 120000, 'two minutes is inside the bounds');
+  eq(r.source, 'env', 'the value came from the environment');
+  eq(r.accepted, true, 'nothing was overridden');
+  eq(r.note, '', 'a correct configuration must not produce noise');
+});
+
+test('an explicit argument wins over the environment', () => {
+  const r = resolveCheckIntervalMs(90000, '999999');
+  eq(r.intervalMs, 90000, 'the constructor argument is authoritative (tests rely on it)');
+  eq(r.source, 'argument', 'and it is reported as such');
+});
+
+test('an interval below the floor is clamped AND explained', () => {
+  // The old code clamped silently: REPO_UPDATE_CHECK_MS=100 became 60 s with no trace in the
+  // status, so the operator saw a cadence that contradicted .env and could not tell why.
+  const r = resolveCheckIntervalMs(undefined, '100');
+  eq(r.intervalMs, MIN_CHECK_INTERVAL_MS, 'a 100 ms poll would hammer the remote');
+  eq(r.accepted, false, 'the override must be visible');
+  eq(r.note.includes('prea mic'), true, 'and it must say which way it went');
+  eq(r.note.includes(String(MIN_CHECK_INTERVAL_MS)), true, 'naming the bound actually used');
+});
+
+test('an interval above the ceiling is clamped AND explained', () => {
+  const r = resolveCheckIntervalMs(undefined, '100000000');
+  eq(r.intervalMs, MAX_CHECK_INTERVAL_MS, 'a typo must not mute the badge for a day');
+  eq(r.accepted, false, 'and it is reported, not swallowed');
+  eq(r.note.includes('prea mare'), true, 'the direction is named');
+});
+
+test('a non-numeric env value falls back to the default and says so', () => {
+  // Silently defaulting is how a broken .env survives for months.
+  const r = resolveCheckIntervalMs(undefined, 'abc');
+  eq(r.source, 'default', 'unusable value cannot be the source');
+  eq(r.intervalMs, 5 * 60 * 1000, 'the documented default');
+  eq(r.note.includes('abc'), true, 'the offending value is quoted back to the operator');
+});
+
+test('an absent env falls back quietly', () => {
+  const r = resolveCheckIntervalMs(undefined, undefined);
+  eq(r.intervalMs, 5 * 60 * 1000, 'default interval');
+  eq(r.source, 'default', 'defaulted');
+  eq(r.note, '', 'not configuring it is not a mistake worth a warning');
 });
 
 test('PowerShell scripts do not shadow reserved automatic variable $args', () => {

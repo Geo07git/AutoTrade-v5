@@ -53,10 +53,82 @@ export function isRuntimePath(filePath: string): boolean {
 }
 
 /**
+ * Interval bounds for the unattended origin poll (`REPO_UPDATE_CHECK_MS`).
+ *
+ * The floor exists because every poll spawns a `git fetch`: a 1-second interval would hammer the
+ * remote (and GitHub rate limits) for an answer that cannot change that fast. The ceiling keeps a
+ * typo like `100000000` from muting the badge for over a day.
+ */
+export const MIN_CHECK_INTERVAL_MS = 60 * 1000;
+export const MAX_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
+const DEFAULT_CHECK_INTERVAL_MS = 5 * 60 * 1000;
+
+export interface CheckIntervalResolution {
+  /** The interval actually used, always inside [MIN_CHECK_INTERVAL_MS, MAX_CHECK_INTERVAL_MS]. */
+  intervalMs: number;
+  /** What was asked for: an explicit argument first, then the raw env value, then the default. */
+  requestedMs: number;
+  /** Where the value came from, for the status payload. */
+  source: 'argument' | 'env' | 'default';
+  /** True when the requested value was accepted unmodified. */
+  accepted: boolean;
+  /** Short human explanation when the value had to be clamped. Empty when accepted. */
+  note: string;
+}
+
+/**
+ * Resolves the poll interval, and says out loud when it had to override the request.
+ *
+ * WHY THIS IS NOT A ONE-LINER
+ *   The previous code clamped silently: `REPO_UPDATE_CHECK_MS=100` became 60 s and
+ *   `REPO_UPDATE_CHECK_MS=abc` silently fell back to 5 min. The operator then saw a poll cadence
+ *   that contradicted `.env` with nothing in the status explaining it - the same class of lie as
+ *   a badge that says "up to date" while the process runs old code.
+ */
+export function resolveCheckIntervalMs(
+  explicitMs: number | undefined,
+  rawEnvValue: string | undefined,
+  defaultMs: number = DEFAULT_CHECK_INTERVAL_MS
+): CheckIntervalResolution {
+  let source: 'argument' | 'env' | 'default';
+  let requestedMs: number;
+
+  if (explicitMs !== undefined && Number.isFinite(explicitMs) && explicitMs > 0) {
+    source = 'argument';
+    requestedMs = explicitMs;
+  } else {
+    const envMs = Number(rawEnvValue);
+    const envUsable = rawEnvValue !== undefined && rawEnvValue.trim() !== '' && Number.isFinite(envMs) && envMs > 0;
+    if (envUsable) {
+      source = 'env';
+      requestedMs = envMs;
+    } else {
+      source = 'default';
+      requestedMs = defaultMs;
+    }
+  }
+
+  const clamped = Math.min(MAX_CHECK_INTERVAL_MS, Math.max(MIN_CHECK_INTERVAL_MS, Math.round(requestedMs)));
+  const accepted = clamped === Math.round(requestedMs);
+
+  let note = '';
+  if (!accepted) {
+    const direction = requestedMs < MIN_CHECK_INTERVAL_MS ? 'prea mic' : 'prea mare';
+    note =
+      `Intervalul cerut (${Math.round(requestedMs)} ms) este ${direction}; ` +
+      `folosesc ${clamped} ms (limite: ${MIN_CHECK_INTERVAL_MS}-${MAX_CHECK_INTERVAL_MS} ms).`;
+  } else if (source === 'default' && rawEnvValue !== undefined && rawEnvValue.trim() !== '') {
+    // Non-empty but unusable: say so instead of pretending the default was configured.
+    note = `REPO_UPDATE_CHECK_MS="${rawEnvValue}" nu este un numar valid; folosesc implicitul ${clamped} ms.`;
+  }
+
+  return { intervalMs: clamped, requestedMs: Math.round(requestedMs), source, accepted, note };
+}
+
+/**
  * Facts available AFTER a check, used to decide whether the "sync in progress" latch may be
  * released. Nothing here is about what to pull - it is about whether a sync can still be running.
- */
-export interface SyncLatchInputs {
+ */export interface SyncLatchInputs {
   /** The check itself succeeded (git answered about origin). */
   ok: boolean;
   /** Commits on origin that HEAD does not have. */

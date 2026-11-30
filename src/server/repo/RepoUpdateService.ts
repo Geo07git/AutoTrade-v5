@@ -1,7 +1,13 @@
 import { spawn } from 'child_process';
 import fs from 'fs';
 import path from 'path';
-import { deriveRepoUpdateDecision, isRuntimePath, RepoUpdateDecision, shouldReleaseSync } from './repoUpdateLogic';
+import {
+  deriveRepoUpdateDecision,
+  isRuntimePath,
+  RepoUpdateDecision,
+  resolveCheckIntervalMs,
+  shouldReleaseSync,
+} from './repoUpdateLogic';
 
 /**
  * "Did origin move?" - answered on a schedule, by the server itself.
@@ -37,14 +43,17 @@ export interface RepoUpdateStatus extends RepoUpdateDecision {
   dataIgnored: boolean;
   checkedAt: number;
   checkIntervalMs: number;
+  /**
+   * Empty when the configured interval was used as-is. Otherwise it explains the override, so a
+   * `.env` value that lost to the bounds is visible instead of silently ignored.
+   */
+  checkIntervalNote: string;
   nextCheckAt: number;
   checking: boolean;
   syncing: boolean;
   autoCheckEnabled: boolean;
 }
 
-const DEFAULT_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
-const MIN_INTERVAL_MS = 60 * 1000;
 /**
  * Hard backstop for the "a sync is running" flag. A docs-only sync finishes WITHOUT a restart, so
  * nothing would ever reset it; left unbounded it would 409 every later attempt until a restart.
@@ -53,7 +62,7 @@ const SYNC_BACKSTOP_MS = 10 * 60 * 1000;
 const GIT_TIMEOUT_MS = 25_000;
 const MAX_BUFFER = 200_000;
 
-function emptyStatus(repoRoot: string, checkIntervalMs: number): RepoUpdateStatus {
+function emptyStatus(repoRoot: string, checkIntervalMs: number, checkIntervalNote: string = ''): RepoUpdateStatus {
   return {
     ok: false,
     repoRoot,
@@ -74,6 +83,7 @@ function emptyStatus(repoRoot: string, checkIntervalMs: number): RepoUpdateStatu
     summary: 'Verificare neinitializata.',
     checkedAt: 0,
     checkIntervalMs,
+    checkIntervalNote,
     nextCheckAt: 0,
     checking: false,
     syncing: false,
@@ -164,15 +174,17 @@ export class RepoUpdateService {
   private inFlight?: Promise<RepoUpdateStatus>;
   private syncing = false;
   private syncingSince = 0;
+  /** Empty when the configured poll interval was accepted unmodified. */
+  private readonly checkIntervalNote: string;
   /** HEAD at boot: the only way to know what the running code actually is. */
   private runningShaFull = '';
 
   constructor(repoRoot: string = process.cwd(), intervalMs?: number) {
-    const envInterval = Number(process.env.REPO_UPDATE_CHECK_MS);
-    const requested = intervalMs ?? (Number.isFinite(envInterval) && envInterval > 0 ? envInterval : DEFAULT_INTERVAL_MS);
-    this.intervalMs = Math.max(MIN_INTERVAL_MS, Math.round(requested));
+    const interval = resolveCheckIntervalMs(intervalMs, process.env.REPO_UPDATE_CHECK_MS);
+    this.intervalMs = interval.intervalMs;
+    this.checkIntervalNote = interval.note;
     this.repoRoot = path.resolve(repoRoot);
-    this.status = emptyStatus(this.repoRoot, this.intervalMs);
+    this.status = emptyStatus(this.repoRoot, this.intervalMs, this.checkIntervalNote);
     void this.captureRunningSha();
   }
 
@@ -226,6 +238,7 @@ export class RepoUpdateService {
       ...this.status,
       syncing: this.syncing,
       checkIntervalMs: this.intervalMs,
+      checkIntervalNote: this.checkIntervalNote,
       autoCheckEnabled: Boolean(this.timer),
     };
   }
@@ -299,7 +312,7 @@ export class RepoUpdateService {
   }
 
   private async collect(): Promise<RepoUpdateStatus> {
-    const base = emptyStatus(this.repoRoot, this.intervalMs);
+    const base = emptyStatus(this.repoRoot, this.intervalMs, this.checkIntervalNote);
     base.checkedAt = Date.now();
 
     if (!fs.existsSync(path.join(this.repoRoot, '.git'))) {
