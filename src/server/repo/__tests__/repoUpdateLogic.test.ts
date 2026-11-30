@@ -7,6 +7,8 @@
  * without touching a real repository.
  */
 
+import fs from 'fs';
+import path from 'path';
 import { deriveRepoUpdateDecision, isRuntimePath, RepoUpdateInputs } from '../repoUpdateLogic';
 
 const eq = (actual: unknown, expected: unknown, msg: string): void => {
@@ -124,6 +126,20 @@ test('runtime path detection matches scripts/sync-repo.ps1', () => {
   eq(isRuntimePath('README.md'), false, 'docs are not runtime');
   eq(isRuntimePath('scripts/restart-app.ps1'), false, 'repo tooling is not runtime');
   eq(isRuntimePath('.github/workflows/deploy.yml'), false, 'workflow config is not runtime');
+});
+
+test('PowerShell scripts do not shadow reserved automatic variable $args', () => {
+  const scriptsDir = path.resolve(process.cwd(), 'scripts');
+  const ps1Files = fs.readdirSync(scriptsDir).filter((f) => f.endsWith('.ps1'));
+  eq(ps1Files.length > 0, true, 'expected PowerShell scripts under scripts/');
+  for (const file of ps1Files) {
+    const content = fs.readFileSync(path.join(scriptsDir, file), 'utf8');
+    eq(
+      /\[\s*string\[\]\s*\]\s*\$Args\b/i.test(content) || /\B-Args\b/.test(content),
+      false,
+      `${file} must not declare $Args parameter or pass -Args (PowerShell automatic variable collision)`
+    );
+  }
 });
 
 const run = () => {

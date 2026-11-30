@@ -171,15 +171,15 @@ function Resolve-NodeAndNpm {
 function Invoke-Npm {
     param(
         [pscustomobject] $NpmRunner,
-        [string[]]       $Args,
+        [string[]]       $NpmArgs,
         [int]            $TimeoutSec = 300
     )
 
     if ($NpmRunner.NodeExe -and $NpmRunner.NpmCli) {
-        return Invoke-Exe -FilePath $NpmRunner.NodeExe -Arguments (@($NpmRunner.NpmCli) + $Args) -TimeoutSec $TimeoutSec
+        return Invoke-Exe -FilePath $NpmRunner.NodeExe -Arguments (@($NpmRunner.NpmCli) + $NpmArgs) -TimeoutSec $TimeoutSec
     }
     if ($NpmRunner.NpmCmd) {
-        return Invoke-Exe -FilePath 'cmd.exe' -Arguments (@('/d', '/c', $NpmRunner.NpmCmd) + $Args) -TimeoutSec $TimeoutSec
+        return Invoke-Exe -FilePath 'cmd.exe' -Arguments (@('/d', '/c', $NpmRunner.NpmCmd) + $NpmArgs) -TimeoutSec $TimeoutSec
     }
     return [pscustomobject]@{
         ExitCode = 1
@@ -275,7 +275,7 @@ function Resolve-Pm2HomeFromDaemon {
 function Invoke-Pm2 {
     param(
         [pscustomobject] $Pm2Runner,
-        [string[]]       $Args,
+        [string[]]       $Pm2Args,
         [int]            $TimeoutSec = 30
     )
 
@@ -292,10 +292,10 @@ function Invoke-Pm2 {
     }
 
     if ($Pm2Runner.NodeExe -and $Pm2Runner.Pm2Bin) {
-        return Invoke-Exe -FilePath $Pm2Runner.NodeExe -Arguments (@($Pm2Runner.Pm2Bin) + $Args) -TimeoutSec $TimeoutSec -Environment $envVars
+        return Invoke-Exe -FilePath $Pm2Runner.NodeExe -Arguments (@($Pm2Runner.Pm2Bin) + $Pm2Args) -TimeoutSec $TimeoutSec -Environment $envVars
     }
     if ($Pm2Runner.Pm2Cmd) {
-        return Invoke-Exe -FilePath 'cmd.exe' -Arguments (@('/d', '/c', $Pm2Runner.Pm2Cmd) + $Args) -TimeoutSec $TimeoutSec -Environment $envVars
+        return Invoke-Exe -FilePath 'cmd.exe' -Arguments (@('/d', '/c', $Pm2Runner.Pm2Cmd) + $Pm2Args) -TimeoutSec $TimeoutSec -Environment $envVars
     }
     return [pscustomobject]@{ ExitCode = 1; StdOut = ''; StdErr = 'Calea PM2 nu a putut fi rezolvata'; TimedOut = $false }
 }
@@ -309,7 +309,7 @@ function Get-Pm2AppInfo {
 
     if (-not $Pm2Runner) { return $null }
 
-    $res = Invoke-Pm2 -Pm2Runner $Pm2Runner -Args @('jlist') -TimeoutSec 15
+    $res = Invoke-Pm2 -Pm2Runner $Pm2Runner -Pm2Args @('jlist') -TimeoutSec 15
     if ($res.ExitCode -ne 0 -or [string]::IsNullOrWhiteSpace($res.StdOut)) {
         return $null
     }
@@ -726,7 +726,7 @@ if ($usePm2Mode) {
     }
 
     if ($pm2App) {
-        $stopRes = Invoke-Pm2 -Pm2Runner $pm2Runner -Args @('stop', $Pm2AppName) -TimeoutSec $Pm2TimeoutSec
+        $stopRes = Invoke-Pm2 -Pm2Runner $pm2Runner -Pm2Args @('stop', $Pm2AppName) -TimeoutSec $Pm2TimeoutSec
         if ($stopRes.TimedOut -or $stopRes.ExitCode -ne 0) {
             Write-Host ("   ATENTIE: pm2 stop {0} a esuat (exit={1}, timeout={2})" -f $Pm2AppName, $stopRes.ExitCode, $stopRes.TimedOut) -ForegroundColor Yellow
             Show-LinesTail -Text $stopRes.StdErr -Lines 10 -Color 'DarkRed'
@@ -793,8 +793,8 @@ if ($usePm2Mode) {
         # reporneasca automat dist/server.cjs peste portul 3000 cand oprim procesul.
         if ($pm2App) {
             Write-Host ("   elimin intrarea PM2 ramasa ({0}) ca sa revenim curat la npm run dev" -f $Pm2AppName) -ForegroundColor Yellow
-            [void](Invoke-Pm2 -Pm2Runner $pm2Runner -Args @('delete', $Pm2AppName) -TimeoutSec $Pm2TimeoutSec)
-            [void](Invoke-Pm2 -Pm2Runner $pm2Runner -Args @('save') -TimeoutSec 15)
+            [void](Invoke-Pm2 -Pm2Runner $pm2Runner -Pm2Args @('delete', $Pm2AppName) -TimeoutSec $Pm2TimeoutSec)
+            [void](Invoke-Pm2 -Pm2Runner $pm2Runner -Pm2Args @('save') -TimeoutSec 15)
         }
 
         Stop-StrayProcesses -P $Port -RepoRoot $root
@@ -834,7 +834,7 @@ if ($needsBuild) {
     } else {
         Write-Host '2. construiesc bundle-ul de productie (npm run build)' -ForegroundColor Cyan
     }
-    $buildRes = Invoke-Npm -NpmRunner $npmRunner -Args @('run', 'build') -TimeoutSec $BuildTimeoutSec
+    $buildRes = Invoke-Npm -NpmRunner $npmRunner -NpmArgs @('run', 'build') -TimeoutSec $BuildTimeoutSec
     if ($buildRes.TimedOut -or $buildRes.ExitCode -ne 0 -or -not (Test-Path $distServerFile)) {
         Write-Host ("   ESEC npm run build (exit={0}, timeout={1}). Nu repornesc PM2 peste un build stricat." -f $buildRes.ExitCode, $buildRes.TimedOut) -ForegroundColor Red
         Show-LinesTail -Text $buildRes.StdOut -Lines 20 -Color 'DarkGray'
@@ -859,23 +859,23 @@ if ($usePm2Mode) {
     if ($pm2App) {
         if (-not $pm2App.RunsDistServer -and $ecosystemPath) {
             Write-Host '   proces PM2 anterior nu rula dist/server.cjs -> reincarc din ecosystem.config.cjs' -ForegroundColor Yellow
-            [void](Invoke-Pm2 -Pm2Runner $pm2Runner -Args @('delete', $Pm2AppName) -TimeoutSec $Pm2TimeoutSec)
-            $pm2StartRes = Invoke-Pm2 -Pm2Runner $pm2Runner -Args @('start', $ecosystemPath, '--only', $Pm2AppName, '--update-env') -TimeoutSec $Pm2TimeoutSec
+            [void](Invoke-Pm2 -Pm2Runner $pm2Runner -Pm2Args @('delete', $Pm2AppName) -TimeoutSec $Pm2TimeoutSec)
+            $pm2StartRes = Invoke-Pm2 -Pm2Runner $pm2Runner -Pm2Args @('start', $ecosystemPath, '--only', $Pm2AppName, '--update-env') -TimeoutSec $Pm2TimeoutSec
         } else {
-            $pm2StartRes = Invoke-Pm2 -Pm2Runner $pm2Runner -Args @('restart', $Pm2AppName, '--update-env') -TimeoutSec $Pm2TimeoutSec
+            $pm2StartRes = Invoke-Pm2 -Pm2Runner $pm2Runner -Pm2Args @('restart', $Pm2AppName, '--update-env') -TimeoutSec $Pm2TimeoutSec
             if ($pm2StartRes.ExitCode -ne 0 -or $pm2StartRes.TimedOut) {
                 Write-Host '   pm2 restart a esuat, incerc pm2 start...' -ForegroundColor Yellow
                 if ($ecosystemPath) {
-                    $pm2StartRes = Invoke-Pm2 -Pm2Runner $pm2Runner -Args @('start', $ecosystemPath, '--only', $Pm2AppName, '--update-env') -TimeoutSec $Pm2TimeoutSec
+                    $pm2StartRes = Invoke-Pm2 -Pm2Runner $pm2Runner -Pm2Args @('start', $ecosystemPath, '--only', $Pm2AppName, '--update-env') -TimeoutSec $Pm2TimeoutSec
                 } else {
-                    $pm2StartRes = Invoke-Pm2 -Pm2Runner $pm2Runner -Args @('start', $Pm2AppName, '--update-env') -TimeoutSec $Pm2TimeoutSec
+                    $pm2StartRes = Invoke-Pm2 -Pm2Runner $pm2Runner -Pm2Args @('start', $Pm2AppName, '--update-env') -TimeoutSec $Pm2TimeoutSec
                 }
             }
         }
     } elseif ($ecosystemPath) {
-        $pm2StartRes = Invoke-Pm2 -Pm2Runner $pm2Runner -Args @('start', $ecosystemPath, '--only', $Pm2AppName, '--update-env') -TimeoutSec $Pm2TimeoutSec
+        $pm2StartRes = Invoke-Pm2 -Pm2Runner $pm2Runner -Pm2Args @('start', $ecosystemPath, '--only', $Pm2AppName, '--update-env') -TimeoutSec $Pm2TimeoutSec
     } else {
-        $pm2StartRes = Invoke-Pm2 -Pm2Runner $pm2Runner -Args @('start', $distServerFile, '--name', $Pm2AppName, '--update-env') -TimeoutSec $Pm2TimeoutSec
+        $pm2StartRes = Invoke-Pm2 -Pm2Runner $pm2Runner -Pm2Args @('start', $distServerFile, '--name', $Pm2AppName, '--update-env') -TimeoutSec $Pm2TimeoutSec
     }
 
     if ($pm2StartRes.TimedOut -or $pm2StartRes.ExitCode -ne 0) {
@@ -889,12 +889,12 @@ if ($usePm2Mode) {
     $pm2AppAfter = Get-Pm2AppInfo -Pm2Runner $pm2Runner -AppName $Pm2AppName -RepoRoot $root
     if ($pm2AppAfter -and ($pm2AppAfter.Status -eq 'stopped' -or $pm2AppAfter.Status -eq 'errored') -and $ecosystemPath) {
         Write-Host ("   PM2 status={0}, incerc start curat din ecosystem.config.cjs..." -f $pm2AppAfter.Status) -ForegroundColor Yellow
-        $pm2StartRes = Invoke-Pm2 -Pm2Runner $pm2Runner -Args @('start', $ecosystemPath, '--only', $Pm2AppName, '--update-env') -TimeoutSec $Pm2TimeoutSec
+        $pm2StartRes = Invoke-Pm2 -Pm2Runner $pm2Runner -Pm2Args @('start', $ecosystemPath, '--only', $Pm2AppName, '--update-env') -TimeoutSec $Pm2TimeoutSec
         Start-Sleep -Milliseconds 500
         $pm2AppAfter = Get-Pm2AppInfo -Pm2Runner $pm2Runner -AppName $Pm2AppName -RepoRoot $root
     }
 
-    [void](Invoke-Pm2 -Pm2Runner $pm2Runner -Args @('save') -TimeoutSec 15)
+    [void](Invoke-Pm2 -Pm2Runner $pm2Runner -Pm2Args @('save') -TimeoutSec 15)
 
     if ($pm2AppAfter) {
         if ($pm2AppAfter.OutLog) { $outLog = $pm2AppAfter.OutLog }
@@ -964,7 +964,7 @@ if ($health -and $health.status -eq 'ok') {
 
 Write-Host ("ESEC: /api/health nu a raspuns in {0}s pe portul {1}." -f $HealthTimeoutSec, $Port) -ForegroundColor Red
 if ($usePm2Mode) {
-    $pm2Status = Invoke-Pm2 -Pm2Runner $pm2Runner -Args @('describe', $Pm2AppName) -TimeoutSec 10
+    $pm2Status = Invoke-Pm2 -Pm2Runner $pm2Runner -Pm2Args @('describe', $Pm2AppName) -TimeoutSec 10
     if ($pm2Status.StdOut) {
         Write-Host "Stare PM2:" -ForegroundColor DarkGray
         Show-LinesTail -Text $pm2Status.StdOut -Lines 15 -Color 'DarkGray'

@@ -180,15 +180,15 @@ function Resolve-NodeAndNpm {
 function Invoke-Npm {
     param(
         [pscustomobject] $NpmRunner,
-        [string[]]       $Args,
+        [string[]]       $NpmArgs,
         [int]            $TimeoutSec = 300
     )
 
     if ($NpmRunner.NodeExe -and $NpmRunner.NpmCli) {
-        return Invoke-Exe -FilePath $NpmRunner.NodeExe -Arguments (@($NpmRunner.NpmCli) + $Args) -TimeoutSec $TimeoutSec
+        return Invoke-Exe -FilePath $NpmRunner.NodeExe -Arguments (@($NpmRunner.NpmCli) + $NpmArgs) -TimeoutSec $TimeoutSec
     }
     if ($NpmRunner.NpmCmd) {
-        return Invoke-Exe -FilePath 'cmd.exe' -Arguments (@('/d', '/c', $NpmRunner.NpmCmd) + $Args) -TimeoutSec $TimeoutSec
+        return Invoke-Exe -FilePath 'cmd.exe' -Arguments (@('/d', '/c', $NpmRunner.NpmCmd) + $NpmArgs) -TimeoutSec $TimeoutSec
     }
     return [pscustomobject]@{
         ExitCode = 1
@@ -510,7 +510,7 @@ $npmRunner = Resolve-NodeAndNpm
 if ($needsLint -and -not $SkipLint) {
     Write-Log ''
     Write-Log $(if ($npmRunner.NodeExe -and $npmRunner.NpmCli) { '3. npm run lint (prin node + npm-cli.js)' } else { '3. npm run lint' }) 'Cyan'
-    $lint = Invoke-Npm -NpmRunner $npmRunner -Args @('run', 'lint') -TimeoutSec $LintTimeoutSec
+    $lint = Invoke-Npm -NpmRunner $npmRunner -NpmArgs @('run', 'lint') -TimeoutSec $LintTimeoutSec
     $lintRan = $true
     $lintOutput = ($lint.StdOut + "`n" + $lint.StdErr)
     if ($lint.TimedOut) {
