@@ -27,6 +27,8 @@ import {
   computeDynamicBtcGridRange,
   computeDynamicGridRangeForAsset,
   evaluateRecommendedBotType,
+  evaluateTrailingRecommendation,
+  evaluateWithdrawProfitAdvisory,
   isBtcXPerpInstrument,
   isXPerpInstrumentForAsset,
   resolveRecommendedDirection,
@@ -902,6 +904,323 @@ test('direction & botType: live bullish bias overrides 10-day bearish calibratio
       rec.recommendedBotType === 'Long Grid' || rec.recommendedBotType === 'Neutral Grid',
       `bullish breakout must not force Short Grid (got ${rec.recommendedBotType})`
     );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 8. Trailing recommendation & Withdraw Profit advisory evaluators
+// ---------------------------------------------------------------------------
+test('evaluators: Trailing Up/Down is pro-trend only and Withdraw Profit preserves unpaired reserve', () => {
+  // Neutral Grid -> unsupported
+  const trNeutral = evaluateTrailingRecommendation({
+    asset: 'ZEC',
+    botType: 'Neutral Grid',
+    direction: 'SHORT',
+    currentPrice: 740,
+    minPx: 720,
+    maxPx: 760,
+    rangeSpanUSD: 40,
+    liveDirectionalBias: 0.4,
+    adx1h: 17,
+    riskStatus: 'VALID',
+    finalScore: 55,
+  });
+  eq(trNeutral.supportedByBotType, false, 'Neutral Grid must mark Trailing as unsupported');
+  eq(trNeutral.trailingUp, false, 'Neutral Grid trailingUp is false');
+  eq(trNeutral.trailingDown, false, 'Neutral Grid trailingDown is false');
+
+  // Strong bullish Long Grid -> pro-trend Trailing Up only
+  const trLong = evaluateTrailingRecommendation({
+    asset: 'BTC',
+    botType: 'Long Grid',
+    direction: 'LONG',
+    currentPrice: 90500,
+    minPx: 90000,
+    maxPx: 91000,
+    rangeSpanUSD: 1000,
+    liveDirectionalBias: 2.6,
+    adx1h: 25,
+    riskStatus: 'VALID',
+    finalScore: 68,
+  });
+  eq(trLong.supportedByBotType, true, 'Long Grid supports trailing');
+  eq(trLong.trailingUp, true, 'Strong Long Grid enables pro-trend Trailing Up');
+  eq(trLong.trailingDown, false, 'Long Grid never enables counter-trend Trailing Down');
+  ok((trLong.trailingUpPrice ?? 0) > 91000, 'Trailing Up price cap sits above maxPx');
+
+  // Strong bearish Short Grid -> pro-trend Trailing Down only
+  const trShort = evaluateTrailingRecommendation({
+    asset: 'ZEC',
+    botType: 'Short Grid',
+    direction: 'SHORT',
+    currentPrice: 765,
+    minPx: 745,
+    maxPx: 785,
+    rangeSpanUSD: 40,
+    liveDirectionalBias: -2.3,
+    adx1h: 24,
+    riskStatus: 'VALID',
+    finalScore: 64,
+  });
+  eq(trShort.supportedByBotType, true, 'Short Grid supports trailing');
+  eq(trShort.trailingUp, false, 'Short Grid never enables counter-trend Trailing Up');
+  eq(trShort.trailingDown, true, 'Strong Short Grid enables pro-trend Trailing Down');
+  ok((trShort.trailingDownPrice ?? 9999) < 745, 'Trailing Down price cap sits below minPx');
+
+  // HIGH_RISK suppresses trailing
+  const trWeak = evaluateTrailingRecommendation({
+    asset: 'BTC',
+    botType: 'Short Grid',
+    direction: 'SHORT',
+    currentPrice: 90500,
+    minPx: 90000,
+    maxPx: 91000,
+    rangeSpanUSD: 1000,
+    liveDirectionalBias: -2.6,
+    adx1h: 26,
+    riskStatus: 'HIGH_RISK',
+    finalScore: 44,
+  });
+  eq(trWeak.trailingUp, false, 'Weak/HIGH_RISK signal disables Trailing Up');
+  eq(trWeak.trailingDown, false, 'Weak/HIGH_RISK signal disables Trailing Down');
+
+  // Withdraw Profit advisory: exact real-world example -> HOLD_UNPAIRED protects negative float
+  const holdUnpaired = evaluateWithdrawProfitAdvisory({
+    algoId: 'ZEC_1',
+    instId: 'ZEC-USD_UM_XPERP-310530',
+    direction: 'short',
+    state: 'running',
+    currentPx: 760,
+    liqPx: 910,
+    minPx: 745,
+    maxPx: 785,
+    gridNum: 15,
+    lever: 5,
+    actualLever: 2.28,
+    investedMarginUSD: 30.86,
+    gridProfitUSD: 1.2952,
+    floatProfitUSD: -0.9631,
+    totalPnlUSD: 0.3321,
+    totalPnlPct: 1.08,
+    arbitrageNum: 6,
+    bandPositionPct: 37.5,
+    tpProgressPct: 21.6,
+    slProgressPct: 0,
+    cTime: Date.now(),
+    uTime: Date.now(),
+  });
+  eq(holdUnpaired.status, 'HOLD_UNPAIRED', 'must hold when gridProfit minus unpaired reserve is below min threshold');
+  eq(holdUnpaired.recommended, false, 'must not recommend withdrawal when unpaired drawdown absorbs most profit');
+
+  // Healthy excess -> RECOMMENDED
+  const recWithdraw = evaluateWithdrawProfitAdvisory({
+    algoId: 'ZEC_2',
+    instId: 'ZEC-USD_UM_XPERP-310530',
+    direction: 'short',
+    state: 'running',
+    currentPx: 760,
+    liqPx: 910,
+    minPx: 745,
+    maxPx: 785,
+    gridNum: 10,
+    lever: 5,
+    actualLever: 2.4,
+    investedMarginUSD: 30.86,
+    gridProfitUSD: 2.1,
+    floatProfitUSD: -0.15,
+    totalPnlUSD: 1.95,
+    totalPnlPct: 6.32,
+    arbitrageNum: 11,
+    bandPositionPct: 37.5,
+    tpProgressPct: 100,
+    slProgressPct: 0,
+    cTime: Date.now(),
+    uTime: Date.now(),
+  });
+  eq(recWithdraw.status, 'RECOMMENDED', 'recommends manual withdrawal when excess after reserve >= threshold');
+  eq(recWithdraw.recommended, true, 'recommended flag true');
+  ok(recWithdraw.estimatedSafeUSD >= 1.7, 'estimates safe surplus excluding unpaired reserve');
+
+  // Liquidation too close (<10%) -> HOLD_MARGIN
+  const holdMargin = evaluateWithdrawProfitAdvisory({
+    algoId: 'ZEC_3',
+    instId: 'ZEC-USD_UM_XPERP-310530',
+    direction: 'short',
+    state: 'running',
+    currentPx: 760,
+    liqPx: 815, // 7.2% away
+    minPx: 745,
+    maxPx: 785,
+    gridNum: 10,
+    lever: 5,
+    actualLever: 4.5,
+    investedMarginUSD: 30.86,
+    gridProfitUSD: 2.0,
+    floatProfitUSD: 0.1,
+    totalPnlUSD: 2.1,
+    totalPnlPct: 6.8,
+    arbitrageNum: 10,
+    bandPositionPct: 37.5,
+    tpProgressPct: 100,
+    slProgressPct: 0,
+    cTime: Date.now(),
+    uTime: Date.now(),
+  });
+  eq(holdMargin.status, 'HOLD_MARGIN', 'blocks withdrawal advisory when liquidation is <10% away');
+});
+
+// ---------------------------------------------------------------------------
+// 9. Read-only Trailing shift detection, OKX telemetry & Withdraw Telegram alerts
+// ---------------------------------------------------------------------------
+test('syncMonitoredBots: tracks trailing minPx/maxPx shifts, actualLever/availEq/profit, and dispatches alerts', async () => {
+  const dir = makeTempDir();
+  try {
+    let minPx = 745;
+    let maxPx = 785;
+    let gridProfit = '0.40';
+    let floatProfit = '-0.05';
+    let totalPnl = '0.35';
+    let currentPx = 765;
+
+    const okxPort: BtcReadOnlyOkxPort = {
+      hasCredentials: () => true,
+      isCredentialsPermanentlyFailed: () => false,
+      resolveLiveInstrumentId: async () => 'ZEC-USD_UM_XPERP-310530',
+      getKlines: async () => [],
+      getTickerPrice: async () => currentPx,
+      fetchMarketIntelligenceExtras: async () => ({
+        openInterestUSD: 30_000_000,
+        fundingRatePct: 0.005,
+        nextFundingRatePct: 0.005,
+        orderBookImbalance: 0,
+        orderBookDepthUSD: 500_000,
+        spreadBps: 1.5,
+      }),
+      getNativeContractGridBots: async (mode) =>
+        mode === 'pending'
+          ? [
+              {
+                algoId: 'ZEC_TRAIL_1',
+                instId: 'ZEC-USD_UM_XPERP-310530',
+                direction: 'short',
+                state: 'running',
+                minPx: String(minPx),
+                maxPx: String(maxPx),
+                gridNum: '15',
+                lever: '5',
+                actualLever: '2.28',
+                investment: '30.86',
+                investmentCcy: 'USDC',
+                availEq: '28.50',
+                ordFrozen: '2.36',
+                profit: '0.9646',
+                liqPx: '950',
+                tpRatio: '0.05',
+                slRatio: '0.025',
+                gridProfit,
+                floatProfit,
+                totalPnl,
+                arbitrageNum: '8',
+                cTime: String(Date.now() - 3600_000),
+                uTime: String(Date.now()),
+              },
+            ]
+          : [],
+      getNativeContractGridDetails: async (algoId) =>
+        algoId === 'ZEC_TRAIL_1'
+          ? {
+              algoId: 'ZEC_TRAIL_1',
+              instId: 'ZEC-USD_UM_XPERP-310530',
+              direction: 'short',
+              state: 'running',
+              minPx: String(minPx),
+              maxPx: String(maxPx),
+              gridNum: '15',
+              lever: '5',
+              actualLever: '2.28',
+              investment: '30.86',
+              investmentCcy: 'USDC',
+              availEq: '28.50',
+              ordFrozen: '2.36',
+              profit: '0.9646',
+              liqPx: '950',
+              tpRatio: '0.05',
+              slRatio: '0.025',
+              gridProfit,
+              floatProfit,
+              totalPnl,
+              arbitrageNum: '8',
+              cTime: String(Date.now() - 3600_000),
+              uTime: String(Date.now()),
+            }
+          : null,
+    };
+
+    const messages: string[] = [];
+    const auditEvents: Array<{ type: string; msg: string }> = [];
+    const tgPort: BtcTelegramPort = {
+      isConfigured: () => true,
+      isNotificationsEnabled: () => true,
+      sendMessage: async (text) => {
+        messages.push(text);
+        return true;
+      },
+    };
+
+    const monitor = new BtcXPerpSignalMonitor(okxPort, {
+      asset: 'ZEC',
+      dataDir: dir,
+      telegramPort: tgPort,
+      onAuditEvent: (type, msg) => auditEvents.push({ type, msg }),
+    });
+
+    // Poll 1: baseline capture + telemetry parsing
+    const s1 = await monitor.syncMonitoredBots();
+    eq(s1.activeBots.length, 1, 'tracks ZEC bot');
+    eq(s1.activeBots[0].actualLever, 2.28, 'parses actualLever from OKX details');
+    eq(s1.activeBots[0].availEqUSD, 28.5, 'parses availEqUSD from OKX details');
+    eq(s1.activeBots[0].ordFrozenUSD, 2.36, 'parses ordFrozenUSD from OKX details');
+    eq(s1.activeBots[0].okxReportedProfitUSD, 0.9646, 'parses okxReportedProfitUSD if populated by OKX');
+    eq(s1.activeBots[0].rangeShiftCount ?? 0, 0, 'baseline has zero shifts');
+    eq(s1.activeBots[0].withdrawAdvisory?.status, 'TOO_SMALL', 'initial $0.40 grid profit is TOO_SMALL');
+    eq(messages.length, 0, 'no trailing or profit Telegram alerts on baseline poll');
+
+    // Poll 2: Counter-trend UP shift on SHORT bot (745-785 -> 760-800) + profitable excess ($2.20 / -0.20)
+    minPx = 760;
+    maxPx = 800;
+    currentPx = 785;
+    gridProfit = '2.20';
+    floatProfit = '-0.20';
+    totalPnl = '2.00';
+
+    const s2 = await monitor.syncMonitoredBots();
+    const bot2 = s2.activeBots[0];
+    eq(bot2.rangeShiftCount, 1, 'detects first trailing range shift');
+    eq(bot2.previousMinPx, 745, 'records previousMinPx');
+    eq(bot2.previousMaxPx, 785, 'records previousMaxPx');
+    eq(bot2.rangeShiftDirection, 'UP', 'identifies UP shift');
+    eq(bot2.isCounterTrendShift, true, 'flags SHORT bot shifting UP as counter-trend');
+    eq(bot2.withdrawAdvisory?.status, 'RECOMMENDED', 'detects safe manual profit withdrawal');
+    ok(
+      messages.some((m) => m.includes('TRAILING CONTRA-TREND DETECTAT')),
+      'sends counter-trend trailing Telegram alert'
+    );
+    ok(
+      messages.some((m) => m.includes('PROFIT DISPONIBIL PENTRU RETRAGERE MANUALĂ')),
+      'sends withdraw profit advisory Telegram alert'
+    );
+    ok(
+      auditEvents.some((e) => e.type === 'GRID_RISK_TRIGGERED' && e.msg.includes('CONTRA-TREND')),
+      'logs GRID_RISK_TRIGGERED audit event for counter-trend shift'
+    );
+
+    // Poll 3: Same range and profit -> deduplicates both alerts while carrying shift metadata forward
+    const msgCountBefore3 = messages.length;
+    const s3 = await monitor.syncMonitoredBots();
+    eq(s3.activeBots[0].rangeShiftCount, 1, 'preserves rangeShiftCount across subsequent polls');
+    eq(messages.length, msgCountBefore3, 'does not spam repeated trailing or withdraw alerts');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

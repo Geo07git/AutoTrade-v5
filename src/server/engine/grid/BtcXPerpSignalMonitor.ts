@@ -23,6 +23,9 @@ import {
   XPerpBotLimitStatus,
   XPerpBotTypeRecommendation,
   XPerpLiveEligibilityStatus,
+  XPerpTrailingRecommendation,
+  XPerpWithdrawAdvisory,
+  XPerpWithdrawStatus,
 } from '../../../shared/types';
 import { telegramService } from '../../telegram/TelegramService';
 import { writeJsonAtomic } from '../../utils/atomicFile';
@@ -126,6 +129,8 @@ export const DEFAULT_BTC_SIGNALS_CONFIG: BtcSignalsConfig = {
     onNextRecommendation: true,
     onSignalInvalidated: true,
     onBotLimitReached: true,
+    onProfitWithdrawReady: true,
+    onTrailingShiftDetected: true,
   },
   rpi: { ...DEFAULT_RPI_CONFIG },
 };
@@ -216,6 +221,21 @@ interface PersistedBtcSignalsState {
   lastInvalidatedSignalId: string;
   lastClosedDirection: BtcGridDirection | null;
   botLimitAlerts: Record<string, { status: XPerpBotLimitStatus; alertedAt: number }>;
+  botRangeHistory?: Record<
+    string,
+    {
+      minPx: number;
+      maxPx: number;
+      shiftCount: number;
+      lastShiftAt?: number;
+      prevMinPx?: number;
+      prevMaxPx?: number;
+      shiftDirection?: 'UP' | 'DOWN' | 'BOTH';
+      isCounterTrendShift?: boolean;
+    }
+  >;
+  botProfitAlerts?: Record<string, { recommended: boolean; estimatedSafeUSD: number; alertedAt: number }>;
+  botTrailingAlerts?: Record<string, { shiftCount: number; alertedAt: number }>;
 }
 
 export function isXPerpInstrumentForAsset(
@@ -1021,6 +1041,166 @@ export function evaluateOpenPositionOnCreation(params: {
   };
 }
 
+export function evaluateTrailingRecommendation(params: {
+  asset?: XPerpAssetKey;
+  botType: XPerpBotTypeRecommendation;
+  direction: BtcGridDirection;
+  currentPrice: number;
+  minPx: number;
+  maxPx: number;
+  rangeSpanUSD: number;
+  liveDirectionalBias: number;
+  adx1h: number | null;
+  rpiSnapshot?: RpiSnapshot | null;
+  riskStatus: BtcSignalRiskStatus;
+  finalScore: number;
+}): XPerpTrailingRecommendation {
+  const {
+    asset = 'BTC',
+    botType,
+    currentPrice,
+    minPx,
+    maxPx,
+    rangeSpanUSD,
+    liveDirectionalBias,
+    adx1h,
+    rpiSnapshot,
+    riskStatus,
+    finalScore,
+  } = params;
+
+  if (botType === 'Neutral Grid') {
+    return {
+      supportedByBotType: false,
+      trailingUp: false,
+      trailingDown: false,
+      reason:
+        'Indisponibil pe Neutral Grid: OKX nu oferă opțiunile Trailing Up / Trailing Down pe strategia Neutral (sunt disponibile doar pe Long Grid și Short Grid).',
+    };
+  }
+
+  if (riskStatus !== 'VALID' || finalScore < 48) {
+    return {
+      supportedByBotType: true,
+      trailingUp: false,
+      trailingDown: false,
+      reason:
+        'Recomandat NU pentru ambele: scor sub 48 sau avertisment de risc — păstrează intervalul fix pentru a nu deplasa grilele pe semnal slab.',
+    };
+  }
+
+  if (rpiSnapshot?.dataState === 'VALID' && rpiSnapshot.rapidRpiWithdrawal) {
+    return {
+      supportedByBotType: true,
+      trailingUp: false,
+      trailingDown: false,
+      reason:
+        'Recomandat NU pentru ambele: retragere rapidă a lichidității RPI detectată — evită urmărirea automată a prețului (trailing) în condiții instabile.',
+    };
+  }
+
+  const gridDec = XPERP_ASSET_SPECS[asset]?.gridDecimals ?? 0;
+  const baseSpan = rangeSpanUSD > 0 ? rangeSpanUSD : Math.max(0.01, maxPx - minPx);
+  const extension = Math.max(baseSpan * 0.6, currentPrice * 0.012);
+
+  if (botType === 'Long Grid') {
+    if ((adx1h ?? 0) >= 21 && liveDirectionalBias >= 1.5) {
+      const trailingUpPrice = parseFloat((maxPx + extension).toFixed(gridDec));
+      return {
+        supportedByBotType: true,
+        trailingUp: true,
+        trailingDown: false,
+        trailingUpPrice,
+        reason: `Long Grid cu trend bullish confirmat (ADX ${adx1h?.toFixed(1) ?? 'N/A'}, bias +${liveDirectionalBias.toFixed(1)}): activează pro-trend Trailing Up până la $${trailingUpPrice.toFixed(gridDec)}; Trailing Down rămâne NU (evită extinderea expunerii în scădere).`,
+      };
+    }
+    return {
+      supportedByBotType: true,
+      trailingUp: false,
+      trailingDown: false,
+      reason: `Momentum bullish moderat (ADX ${adx1h?.toFixed(1) ?? 'N/A'}, bias ${liveDirectionalBias.toFixed(1)}): recomandat NU pentru Trailing Up și Trailing Down (bandă statică).`,
+    };
+  }
+
+  // Short Grid
+  if ((adx1h ?? 0) >= 21 && liveDirectionalBias <= -1.5) {
+    const trailingDownPrice = parseFloat(
+      Math.max(minPx > 0 ? minPx * 0.2 : 0.01, minPx - extension).toFixed(gridDec)
+    );
+    return {
+      supportedByBotType: true,
+      trailingUp: false,
+      trailingDown: true,
+      trailingDownPrice,
+      reason: `Short Grid cu trend bearish confirmat (ADX ${adx1h?.toFixed(1) ?? 'N/A'}, bias ${liveDirectionalBias.toFixed(1)}): activează pro-trend Trailing Down până la $${trailingDownPrice.toFixed(gridDec)}; Trailing Up rămâne NU (evită creșterea expunerii short pe urcare).`,
+    };
+  }
+
+  return {
+    supportedByBotType: true,
+    trailingUp: false,
+    trailingDown: false,
+    reason: `Momentum bearish moderat (ADX ${adx1h?.toFixed(1) ?? 'N/A'}, bias ${liveDirectionalBias.toFixed(1)}): recomandat NU pentru Trailing Up și Trailing Down (bandă statică).`,
+  };
+}
+
+export function evaluateWithdrawProfitAdvisory(bot: BtcMonitoredBot): XPerpWithdrawAdvisory {
+  const minThresholdUSD = Math.max(0.5, parseFloat((bot.investedMarginUSD * 0.015).toFixed(2)));
+  const unpairedLoss = Math.max(0, -bot.floatProfitUSD);
+  const safetyReserve =
+    bot.investedMarginUSD > 0 ? Math.max(0.15, bot.investedMarginUSD * 0.005) : 0.15;
+  const unpairedReserveUSD = parseFloat((unpairedLoss + safetyReserve).toFixed(2));
+  const netExcessUSD = parseFloat(
+    Math.max(0, bot.gridProfitUSD - unpairedLoss - safetyReserve).toFixed(2)
+  );
+  const liqDistancePct =
+    bot.liqPx && bot.liqPx > 0 && bot.currentPx > 0
+      ? parseFloat(((Math.abs(bot.liqPx - bot.currentPx) / bot.currentPx) * 100).toFixed(1))
+      : null;
+
+  const leverTooHigh =
+    bot.actualLever !== undefined && bot.lever > 0 && bot.actualLever > bot.lever * 1.35;
+  const liqTooClose = liqDistancePct !== null && liqDistancePct < 10;
+  const drawdownTooDeep = bot.totalPnlPct <= -1.5;
+
+  let status: XPerpWithdrawStatus;
+  let recommended = false;
+  let estimatedSafeUSD = 0;
+  let reason: string;
+
+  if (bot.gridProfitUSD < minThresholdUSD) {
+    status = 'TOO_SMALL';
+    reason = `Grid profit (+$${bot.gridProfitUSD.toFixed(2)}) este sub pragul minim recomandat ($${minThresholdUSD.toFixed(2)}).`;
+  } else if (liqTooClose || leverTooHigh || drawdownTooDeep) {
+    status = 'HOLD_MARGIN';
+    const marginFlags: string[] = [];
+    if (liqTooClose) marginFlags.push(`distanță lichidare ${liqDistancePct}% (<10%)`);
+    if (leverTooHigh) marginFlags.push(`levier efectiv ${bot.actualLever?.toFixed(2)}x > ${bot.lever}x`);
+    if (drawdownTooDeep) marginFlags.push(`PnL total ${bot.totalPnlPct.toFixed(2)}%`);
+    reason = `Păstrează profitul în bot ca tampon de marjă (${marginFlags.join(', ')}).`;
+  } else if (bot.totalPnlUSD <= 0 || netExcessUSD < minThresholdUSD) {
+    status = 'HOLD_UNPAIRED';
+    estimatedSafeUSD = netExcessUSD;
+    reason = `Rezerva pentru PnL neîmperecheat (${bot.floatProfitUSD >= 0 ? '+' : ''}$${bot.floatProfitUSD.toFixed(2)}) + buffer lasă $${netExcessUSD.toFixed(2)} exces sigur (sub pragul $${minThresholdUSD.toFixed(2)}).`;
+  } else {
+    status = 'RECOMMENDED';
+    recommended = true;
+    estimatedSafeUSD = netExcessUSD;
+    reason = `Grid profit (+$${bot.gridProfitUSD.toFixed(2)}) acoperă rezerva neîmperecheată ($${unpairedReserveUSD.toFixed(2)}) și marja este sigură. Poți retrage manual ~$${netExcessUSD.toFixed(2)} din interfața OKX (Withdraw Profit) fără oprirea botului.`;
+  }
+
+  return {
+    status,
+    recommended,
+    estimatedSafeUSD,
+    okxReportedProfitUSD: bot.okxReportedProfitUSD,
+    unpairedReserveUSD,
+    minThresholdUSD,
+    liqDistancePct,
+    reason,
+  };
+}
+
 export function evaluateRpiFactor(params: {
   snapshot: RpiSnapshot | null | undefined;
   favoredDirection: BtcGridDirection;
@@ -1250,6 +1430,12 @@ export function rankXPerpCandidates(params: {
         recommendedBotType: 'Neutral Grid',
         openPositionOnCreation: false,
         openPositionOnCreationReason: 'Așteaptă prima analiză.',
+        trailingRecommendation: {
+          supportedByBotType: false,
+          trailingUp: false,
+          trailingDown: false,
+          reason: 'Așteaptă prima analiză.',
+        },
         rpiDataState: 'UNAVAILABLE',
         rpiSharePct: null,
         nonRpiDepthUSD: null,
@@ -1291,6 +1477,7 @@ export function rankXPerpCandidates(params: {
       recommendedBotType: rec.recommendedBotType || 'Neutral Grid',
       openPositionOnCreation: Boolean(rec.openPositionOnCreation),
       openPositionOnCreationReason: rec.openPositionOnCreationReason,
+      trailingRecommendation: rec.trailingRecommendation,
       rpiDataState: rpiSnap?.dataState || 'UNAVAILABLE',
       rpiSharePct: rpiSnap?.dataState === 'VALID' ? rpiSnap.rpiSharePct : null,
       nonRpiDepthUSD: rpiSnap?.dataState === 'VALID' ? rpiSnap.nonRpiDepthUSD : null,
@@ -1389,6 +1576,9 @@ export class BtcXPerpSignalMonitor {
       lastInvalidatedSignalId: '',
       lastClosedDirection: null,
       botLimitAlerts: {},
+      botRangeHistory: {},
+      botProfitAlerts: {},
+      botTrailingAlerts: {},
     };
 
     try {
@@ -1418,6 +1608,18 @@ export class BtcXPerpSignalMonitor {
         botLimitAlerts:
           parsed.botLimitAlerts && typeof parsed.botLimitAlerts === 'object'
             ? parsed.botLimitAlerts
+            : {},
+        botRangeHistory:
+          parsed.botRangeHistory && typeof parsed.botRangeHistory === 'object'
+            ? parsed.botRangeHistory
+            : {},
+        botProfitAlerts:
+          parsed.botProfitAlerts && typeof parsed.botProfitAlerts === 'object'
+            ? parsed.botProfitAlerts
+            : {},
+        botTrailingAlerts:
+          parsed.botTrailingAlerts && typeof parsed.botTrailingAlerts === 'object'
+            ? parsed.botTrailingAlerts
             : {},
       };
     } catch {
@@ -1612,8 +1814,28 @@ export class BtcXPerpSignalMonitor {
     const maxPx = parseFloat(raw.maxPx || '0') || 0;
     const gridNum = parseInt(raw.gridNum || '10', 10) || 10;
     const lever = parseFloat(raw.lever || '1') || 1;
+    const rawActualLever = parseFloat(raw.actualLever || '0');
+    const actualLever =
+      Number.isFinite(rawActualLever) && rawActualLever > 0
+        ? parseFloat(rawActualLever.toFixed(2))
+        : undefined;
     const investedMarginUSD = parseFloat(raw.investment || raw.sz || '0') || 0;
     const investmentCcy = String(raw.investmentCcy || raw.ccy || 'USDC').toUpperCase();
+    const rawAvailEq = parseFloat(raw.availEq ?? '');
+    const availEqUSD =
+      raw.availEq !== undefined && raw.availEq !== '' && Number.isFinite(rawAvailEq)
+        ? parseFloat(rawAvailEq.toFixed(4))
+        : undefined;
+    const rawOrdFrozen = parseFloat(raw.ordFrozen ?? '');
+    const ordFrozenUSD =
+      raw.ordFrozen !== undefined && raw.ordFrozen !== '' && Number.isFinite(rawOrdFrozen)
+        ? parseFloat(rawOrdFrozen.toFixed(4))
+        : undefined;
+    const rawOkxProfit = parseFloat(raw.profit ?? '');
+    const okxReportedProfitUSD =
+      raw.profit !== undefined && raw.profit !== '' && Number.isFinite(rawOkxProfit)
+        ? parseFloat(rawOkxProfit.toFixed(4))
+        : undefined;
     const currentPx = parseFloat(raw.last || raw.curPx || '0') || fallbackPrice || 0;
     const openPx = parseFloat(raw.openPx || raw.runPx || raw.triggerPx || '0') || undefined;
     const liqPx = parseFloat(raw.liqPx || '0') || undefined;
@@ -1702,8 +1924,12 @@ export class BtcXPerpSignalMonitor {
       maxPx,
       gridNum,
       lever,
+      actualLever,
       investedMarginUSD: parseFloat(investedMarginUSD.toFixed(2)),
       investmentCcy,
+      availEqUSD,
+      ordFrozenUSD,
+      okxReportedProfitUSD,
       tpRatio,
       slRatio,
       tpMarginPct,
@@ -1900,7 +2126,10 @@ export class BtcXPerpSignalMonitor {
 
       for (const bot of activeBots) {
         this.applyBotLimitAdvisory(bot);
+        this.trackBotRangeShiftAndWithdraw(bot);
       }
+
+      this.pruneStaleBotTrackingMaps(activeBots);
 
       this.state.activeBots = activeBots;
       this.state.recentClosedBots = Array.from(closedMap.values())
@@ -1910,6 +2139,9 @@ export class BtcXPerpSignalMonitor {
 
       // Notify if any running bot approaches or breaches its minPx / maxPx grid boundaries
       await this.checkAndHandleBotLimitAlerts(activeBots);
+      // Read-only advisories: detected Trailing Up/Down range shifts & safe manual profit withdrawal
+      await this.checkAndHandleTrailingShiftAlerts(activeBots);
+      await this.checkAndHandleWithdrawProfitAlerts(activeBots);
 
       // Continuity workflow when one or more bots close:
       // 1) Record closed direction, 2) Immediately dispatch existing valid recommendation on Telegram,
@@ -2102,6 +2334,207 @@ export class BtcXPerpSignalMonitor {
         `• Interval nou sugerat: $${bot.suggestedNewRange.minPx.toFixed(gridDec)} – $${bot.suggestedNewRange.maxPx.toFixed(gridDec)} (10 grile, pas $${bot.suggestedNewRange.gridStepUSD.toFixed(stepDec)})\n` +
         `• Direcție analizată: ${bot.suggestedNewRange.direction} · TP 5% / SL 2.5% din marjă\n` +
         `• Read-Only: TB5 nu modifică botul automat.\n` +
+        `• Ora: ${formatBucharestDateTime()} (București)`;
+
+      await this.telegramPort.sendMessage(msg).catch(() => false);
+    }
+  }
+
+  private trackBotRangeShiftAndWithdraw(bot: BtcMonitoredBot): void {
+    if (!this.state.botRangeHistory || typeof this.state.botRangeHistory !== 'object') {
+      this.state.botRangeHistory = {};
+    }
+
+    if (bot.minPx > 0 && bot.maxPx > bot.minPx) {
+      const eps = Math.max(1e-4, (bot.maxPx - bot.minPx) * 0.0005);
+      const hist = this.state.botRangeHistory[bot.algoId];
+      if (!hist) {
+        this.state.botRangeHistory[bot.algoId] = {
+          minPx: bot.minPx,
+          maxPx: bot.maxPx,
+          shiftCount: 0,
+        };
+      } else {
+        const minDelta = bot.minPx - hist.minPx;
+        const maxDelta = bot.maxPx - hist.maxPx;
+        if (Math.abs(minDelta) > eps || Math.abs(maxDelta) > eps) {
+          let shiftDirection: 'UP' | 'DOWN' | 'BOTH' = 'BOTH';
+          if (minDelta > eps && maxDelta >= -eps) {
+            shiftDirection = 'UP';
+          } else if (maxDelta > eps && Math.abs(minDelta) <= eps) {
+            shiftDirection = 'UP';
+          } else if (minDelta < -eps && maxDelta <= eps) {
+            shiftDirection = 'DOWN';
+          } else if (maxDelta < -eps && Math.abs(minDelta) <= eps) {
+            shiftDirection = 'DOWN';
+          }
+
+          const isCounterTrendShift =
+            (bot.direction === 'short' && (shiftDirection === 'UP' || shiftDirection === 'BOTH')) ||
+            (bot.direction === 'long' && (shiftDirection === 'DOWN' || shiftDirection === 'BOTH'));
+
+          hist.prevMinPx = hist.minPx;
+          hist.prevMaxPx = hist.maxPx;
+          hist.minPx = bot.minPx;
+          hist.maxPx = bot.maxPx;
+          hist.shiftCount += 1;
+          hist.lastShiftAt = Date.now();
+          hist.shiftDirection = shiftDirection;
+          hist.isCounterTrendShift = isCounterTrendShift;
+        }
+
+        if (hist.shiftCount > 0) {
+          bot.rangeShiftCount = hist.shiftCount;
+          bot.lastRangeShiftAt = hist.lastShiftAt;
+          bot.previousMinPx = hist.prevMinPx;
+          bot.previousMaxPx = hist.prevMaxPx;
+          bot.rangeShiftDirection = hist.shiftDirection;
+          bot.isCounterTrendShift = hist.isCounterTrendShift;
+        }
+      }
+    }
+
+    bot.withdrawAdvisory = evaluateWithdrawProfitAdvisory(bot);
+  }
+
+  private pruneStaleBotTrackingMaps(activeBots: BtcMonitoredBot[]): void {
+    const activeIds = new Set(activeBots.map((b) => b.algoId));
+    if (this.state.botRangeHistory) {
+      for (const id of Object.keys(this.state.botRangeHistory)) {
+        if (!activeIds.has(id)) delete this.state.botRangeHistory[id];
+      }
+    }
+    if (this.state.botProfitAlerts) {
+      for (const id of Object.keys(this.state.botProfitAlerts)) {
+        if (!activeIds.has(id)) delete this.state.botProfitAlerts[id];
+      }
+    }
+    if (this.state.botTrailingAlerts) {
+      for (const id of Object.keys(this.state.botTrailingAlerts)) {
+        if (!activeIds.has(id)) delete this.state.botTrailingAlerts[id];
+      }
+    }
+  }
+
+  private async checkAndHandleTrailingShiftAlerts(activeBots: BtcMonitoredBot[]): Promise<void> {
+    if (!this.state.botTrailingAlerts || typeof this.state.botTrailingAlerts !== 'object') {
+      this.state.botTrailingAlerts = {};
+    }
+    const sendEnabled = this.state.config.telegramPreferences.onTrailingShiftDetected !== false;
+    const gridDec = this.assetSpec.gridDecimals;
+    const pxDec = this.assetSpec.priceDecimals;
+    const now = Date.now();
+
+    for (const bot of activeBots) {
+      if (bot.state !== 'running') continue;
+      const shiftCount = bot.rangeShiftCount || 0;
+      if (shiftCount <= 0) continue;
+
+      const prevAlert = this.state.botTrailingAlerts[bot.algoId];
+      if (prevAlert && prevAlert.shiftCount >= shiftCount) continue;
+
+      this.state.botTrailingAlerts[bot.algoId] = { shiftCount, alertedAt: now };
+
+      const prevBand =
+        bot.previousMinPx !== undefined && bot.previousMaxPx !== undefined
+          ? `$${bot.previousMinPx.toFixed(gridDec)} – $${bot.previousMaxPx.toFixed(gridDec)}`
+          : '—';
+      const newBand = `$${bot.minPx.toFixed(gridDec)} – $${bot.maxPx.toFixed(gridDec)}`;
+      const shiftLabel = bot.rangeShiftDirection || 'UP';
+
+      this.onAuditEvent?.(
+        bot.isCounterTrendShift ? 'GRID_RISK_TRIGGERED' : 'SCAN_COMPLETED',
+        `[Trailing ${this.assetSpec.asset}] Bot #${bot.algoId} (${bot.direction.toUpperCase()}) deplasare interval #${shiftCount} (${shiftLabel}): ${prevBand} -> ${newBand}${bot.isCounterTrendShift ? ' [CONTRA-TREND]' : ''}`,
+        {
+          algoId: bot.algoId,
+          direction: bot.direction,
+          shiftCount,
+          shiftDirection: shiftLabel,
+          isCounterTrendShift: Boolean(bot.isCounterTrendShift),
+          previousMinPx: bot.previousMinPx,
+          previousMaxPx: bot.previousMaxPx,
+          minPx: bot.minPx,
+          maxPx: bot.maxPx,
+        }
+      );
+
+      if (!sendEnabled) continue;
+
+      const header = bot.isCounterTrendShift
+        ? `⚠️ TRAILING CONTRA-TREND DETECTAT — ${this.assetSpec.displayInstrument}`
+        : `🔄 TRAILING INTERVAL ACTUALIZAT — ${this.assetSpec.displayInstrument}`;
+      const counterWarning = bot.isCounterTrendShift
+        ? `• Atenție risc: deplasarea (${shiftLabel}) este contra direcției botului (${bot.direction.toUpperCase()}) și poate mări expunerea neîmperecheată!\n`
+        : '';
+
+      const msg =
+        `${header}\n\n` +
+        `• Bot #${bot.algoId} (${bot.direction.toUpperCase()} · Deplasare #${shiftCount} · ${shiftLabel})\n` +
+        `• Interval anterior: ${prevBand}\n` +
+        `• Interval nou: ${newBand}\n` +
+        `• Preț ${this.assetSpec.asset} curent: $${bot.currentPx.toFixed(pxDec)}\n` +
+        `• Unpaired PnL: ${bot.floatProfitUSD >= 0 ? '+' : ''}$${bot.floatProfitUSD.toFixed(4)}${bot.actualLever !== undefined ? ` · Levier efectiv: ${bot.actualLever.toFixed(2)}x` : ''}\n` +
+        counterWarning +
+        `• Read-Only: detectat automat din OKX (TB5 nu modifică botul).\n` +
+        `• Ora: ${formatBucharestDateTime()} (București)`;
+
+      await this.telegramPort.sendMessage(msg).catch(() => false);
+    }
+  }
+
+  private async checkAndHandleWithdrawProfitAlerts(activeBots: BtcMonitoredBot[]): Promise<void> {
+    if (!this.state.botProfitAlerts || typeof this.state.botProfitAlerts !== 'object') {
+      this.state.botProfitAlerts = {};
+    }
+    const sendEnabled = this.state.config.telegramPreferences.onProfitWithdrawReady !== false;
+    const now = Date.now();
+    const cooldownMs = 6 * 3600_000;
+
+    for (const bot of activeBots) {
+      if (bot.state !== 'running') continue;
+      const adv = bot.withdrawAdvisory;
+      const prev = this.state.botProfitAlerts[bot.algoId];
+
+      if (!adv || !adv.recommended) {
+        if (prev?.recommended && adv && bot.gridProfitUSD < adv.minThresholdUSD * 0.5) {
+          delete this.state.botProfitAlerts[bot.algoId];
+        } else if (prev?.recommended) {
+          this.state.botProfitAlerts[bot.algoId] = {
+            recommended: false,
+            estimatedSafeUSD: 0,
+            alertedAt: prev.alertedAt,
+          };
+        }
+        continue;
+      }
+
+      const significantJump = prev && adv.estimatedSafeUSD >= prev.estimatedSafeUSD + 1.5;
+      const cooldownPassed = !prev || now - prev.alertedAt >= cooldownMs;
+      const shouldNotify = !prev || (!prev.recommended && cooldownPassed) || (cooldownPassed && adv.estimatedSafeUSD >= adv.minThresholdUSD) || significantJump;
+
+      if (!shouldNotify) continue;
+
+      this.state.botProfitAlerts[bot.algoId] = {
+        recommended: true,
+        estimatedSafeUSD: adv.estimatedSafeUSD,
+        alertedAt: now,
+      };
+
+      if (!sendEnabled) continue;
+
+      const ccy = bot.investmentCcy || 'USDC';
+      const okxProfitLine =
+        adv.okxReportedProfitUSD !== undefined
+          ? `• Profit raportat OKX API: $${adv.okxReportedProfitUSD.toFixed(4)} ${ccy}\n`
+          : '';
+      const msg =
+        `💰 PROFIT DISPONIBIL PENTRU RETRAGERE MANUALĂ — ${this.assetSpec.displayInstrument}\n\n` +
+        `• Bot #${bot.algoId} (${bot.direction.toUpperCase()} · ${bot.lever}x${bot.actualLever !== undefined ? `, efectiv ${bot.actualLever.toFixed(2)}x` : ''})\n` +
+        `• Exces sigur estimat de TB5: ~$${adv.estimatedSafeUSD.toFixed(2)} ${ccy}\n` +
+        okxProfitLine +
+        `• Grid profit: +$${bot.gridProfitUSD.toFixed(4)} · Unpaired PnL: ${bot.floatProfitUSD >= 0 ? '+' : ''}$${bot.floatProfitUSD.toFixed(4)} (rezervă păstrată $${adv.unpairedReserveUSD.toFixed(2)})\n` +
+        `• PnL Total: ${bot.totalPnlUSD >= 0 ? '+' : ''}$${bot.totalPnlUSD.toFixed(4)} (${bot.totalPnlPct >= 0 ? '+' : ''}${bot.totalPnlPct.toFixed(2)}%)\n` +
+        `• Acțiune recomandată (manual în OKX UI): Withdraw Profit fără oprirea botului (API OKX Contract Grid nu oferă endpoint public de retragere).\n` +
         `• Ora: ${formatBucharestDateTime()} (București)`;
 
       await this.telegramPort.sendMessage(msg).catch(() => false);
@@ -2724,6 +3157,21 @@ export class BtcXPerpSignalMonitor {
         finalScore,
       });
 
+      const trailingRec = evaluateTrailingRecommendation({
+        asset: this.assetSpec.asset,
+        botType: botTypeEval.botType,
+        direction,
+        currentPrice,
+        minPx: effMinPx,
+        maxPx: effMaxPx,
+        rangeSpanUSD: effRangeSpanUSD,
+        liveDirectionalBias,
+        adx1h: di1h.adx,
+        rpiSnapshot,
+        riskStatus,
+        finalScore,
+      });
+
       const recommendation: BtcSignalRecommendation = {
         id: proposalId,
         asset: this.assetSpec.asset,
@@ -2734,6 +3182,7 @@ export class BtcXPerpSignalMonitor {
         recommendedBotTypeReason: botTypeEval.reason,
         openPositionOnCreation: openPosEval.openPositionOnCreation,
         openPositionOnCreationReason: openPosEval.reason,
+        trailingRecommendation: trailingRec,
         direction,
         preferredAlternationFrom: lastDir,
         currentPrice: parseFloat(currentPrice.toFixed(this.assetSpec.priceDecimals)),
@@ -2956,11 +3405,23 @@ export class BtcXPerpSignalMonitor {
         ? `${rec.finalScore.toFixed(1)} (Inițial ${rec.initialScore.toFixed(1)} | RPI ${rpiAdjStr} [${rpiState}])`
         : 'N/A';
 
+    const tr = rec.trailingRecommendation;
+    const trailingLine = !tr
+      ? 'N/A'
+      : !tr.supportedByBotType
+      ? 'Indisponibil pe Neutral Grid'
+      : tr.trailingUp
+      ? `Trailing Up DA (limită ~$${tr.trailingUpPrice}) · Trailing Down NU`
+      : tr.trailingDown
+      ? `Trailing Up NU · Trailing Down DA (limită ~$${tr.trailingDownPrice})`
+      : 'Trailing Up NU · Trailing Down NU';
+
     return (
       `${header}\n\n` +
       `• Instrument: ${this.assetSpec.displayInstrument} (${rec.instId})\n` +
       `• Tip bot recomandat: ${rec.recommendedBotType || 'Neutral Grid'} · Direcție: ${rec.direction} (OKX Native Futures Grid — deschidere manuală)\n` +
       `• Open a position on creation: ${rec.openPositionOnCreation ? 'DA (ON)' : 'NU (OFF)'}${rec.openPositionOnCreationReason ? ` — ${rec.openPositionOnCreationReason}` : ''}\n` +
+      `• Trailing Up / Down: ${trailingLine}\n` +
       `• Scor: ${scoreLine}\n` +
       `• Preț ${this.assetSpec.asset} actual: $${rec.currentPrice.toFixed(this.assetSpec.priceDecimals)}\n` +
       `• Interval recomandat: $${rec.minPx} – $${rec.maxPx} (diferență $${rec.rangeSpanUSD})\n` +

@@ -1690,6 +1690,32 @@ export interface RpiSnapshot {
   trueZeroRpi: boolean;
 }
 
+export interface XPerpTrailingRecommendation {
+  supportedByBotType: boolean;
+  trailingUp: boolean;
+  trailingDown: boolean;
+  trailingUpPrice?: number;
+  trailingDownPrice?: number;
+  reason: string;
+}
+
+export type XPerpWithdrawStatus =
+  | 'RECOMMENDED'
+  | 'HOLD_UNPAIRED'
+  | 'HOLD_MARGIN'
+  | 'TOO_SMALL';
+
+export interface XPerpWithdrawAdvisory {
+  status: XPerpWithdrawStatus;
+  recommended: boolean;
+  estimatedSafeUSD: number;
+  okxReportedProfitUSD?: number;
+  unpairedReserveUSD: number;
+  minThresholdUSD: number;
+  liqDistancePct?: number | null;
+  reason: string;
+}
+
 export interface RpiAssetRankingEntry {
   rank: number;
   asset: XPerpAssetKey;
@@ -1710,6 +1736,7 @@ export interface RpiAssetRankingEntry {
   recommendedBotType: XPerpBotTypeRecommendation;
   openPositionOnCreation?: boolean;
   openPositionOnCreationReason?: string;
+  trailingRecommendation?: XPerpTrailingRecommendation;
   rpiDataState: RpiDataState;
   rpiSharePct: number | null;
   nonRpiDepthUSD: number | null;
@@ -1745,6 +1772,7 @@ export interface BtcSignalRecommendation {
   recommendedBotTypeReason?: string;
   openPositionOnCreation?: boolean;
   openPositionOnCreationReason?: string;
+  trailingRecommendation?: XPerpTrailingRecommendation;
   direction: BtcGridDirection;
   preferredAlternationFrom?: BtcGridDirection | null;
   currentPrice: number;
@@ -1797,8 +1825,12 @@ export interface BtcMonitoredBot {
   maxPx: number;
   gridNum: number;
   lever: number;
+  actualLever?: number;
   investedMarginUSD: number;
   investmentCcy?: string;
+  availEqUSD?: number;
+  ordFrozenUSD?: number;
+  okxReportedProfitUSD?: number;
   tpRatio?: number;
   slRatio?: number;
   tpMarginPct?: number;
@@ -1824,6 +1856,13 @@ export interface BtcMonitoredBot {
     rangeSpanUSD: number;
     gridStepUSD: number;
   };
+  rangeShiftCount?: number;
+  lastRangeShiftAt?: number;
+  previousMinPx?: number;
+  previousMaxPx?: number;
+  rangeShiftDirection?: 'UP' | 'DOWN' | 'BOTH';
+  isCounterTrendShift?: boolean;
+  withdrawAdvisory?: XPerpWithdrawAdvisory;
   cTime: number;
   uTime: number;
   confirmedClosedAt?: number;
@@ -1841,6 +1880,8 @@ export interface BtcTelegramPreferences {
   onNextRecommendation: boolean;
   onSignalInvalidated: boolean;
   onBotLimitReached?: boolean;
+  onProfitWithdrawReady?: boolean;
+  onTrailingShiftDetected?: boolean;
 }
 
 export interface BtcSignalsConfig {

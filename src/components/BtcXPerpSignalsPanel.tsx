@@ -406,11 +406,20 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
   const handleCopyManualParams = () => {
     const rec = status?.activeRecommendation;
     if (!rec) return;
+    const tr = rec.trailingRecommendation;
+    const trailingCopyText = !tr
+      ? '—'
+      : !tr.supportedByBotType
+      ? 'Indisponibil pe Neutral Grid'
+      : `${tr.trailingUp ? `Trailing Up DA (limită ~$${tr.trailingUpPrice})` : 'Trailing Up NU'} / ${
+          tr.trailingDown ? `Trailing Down DA (limită ~$${tr.trailingDownPrice})` : 'Trailing Down NU'
+        }`;
     const text = [
       `Instrument: ${displayInstrument} (${rec.instId})`,
       `Tip bot recomandat: ${rec.recommendedBotType || 'Neutral Grid'}`,
       `Direcție: ${rec.direction}`,
       `Open a position on creation: ${rec.openPositionOnCreation ? 'DA (ON)' : 'NU (OFF)'}${rec.openPositionOnCreationReason ? ` — ${rec.openPositionOnCreationReason}` : ''}`,
+      `Trailing Up/Down: ${trailingCopyText}`,
       `Scor: ${rec.finalScore ?? '—'} (Inițial ${rec.initialScore ?? '—'}, RPI ${rec.rpiAdjustment !== undefined ? (rec.rpiAdjustment >= 0 ? `+${rec.rpiAdjustment}` : rec.rpiAdjustment) : '0'})`,
       `Preț minim: ${rec.minPx}`,
       `Preț maxim: ${rec.maxPx}`,
@@ -782,6 +791,26 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                         >
                           Open pos: {row.openPositionOnCreation ? 'ON' : 'OFF'}
                         </div>
+                        {row.trailingRecommendation && (
+                          <div
+                            className={`text-[10px] font-mono ${
+                              !row.trailingRecommendation.supportedByBotType
+                                ? 'text-zinc-500'
+                                : row.trailingRecommendation.trailingUp || row.trailingRecommendation.trailingDown
+                                ? 'text-cyan-300 font-bold'
+                                : 'text-zinc-400'
+                            }`}
+                            title={row.trailingRecommendation.reason}
+                          >
+                            {!row.trailingRecommendation.supportedByBotType
+                              ? 'Trailing: N/A (Neutral)'
+                              : row.trailingRecommendation.trailingUp
+                              ? `Trailing Up: ${formatUsd(row.trailingRecommendation.trailingUpPrice || 0, rowDecimals === 1 ? 0 : 1)}`
+                              : row.trailingRecommendation.trailingDown
+                              ? `Trailing Down: ${formatUsd(row.trailingRecommendation.trailingDownPrice || 0, rowDecimals === 1 ? 0 : 1)}`
+                              : 'Trailing: OFF'}
+                          </div>
+                        )}
                       </td>
                       <td className="py-2 px-2 text-right font-mono text-zinc-300">
                         {row.initialScore.toFixed(1)}
@@ -1364,6 +1393,54 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                   'Recomandarea deterministă (ON/OFF) pentru deschiderea poziției inițiale la pornirea botului în OKX.'}
               </div>
             </div>
+
+            <div className="col-span-2 bg-black border border-zinc-800 rounded p-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[10px] text-zinc-400">
+                  Trailing Up / Trailing Down (opțiune OKX)
+                </span>
+                {rec?.trailingRecommendation ? (
+                  !rec.trailingRecommendation.supportedByBotType ? (
+                    <span className="font-mono font-bold text-xs px-2 py-0.5 rounded border bg-zinc-900 border-zinc-700 text-zinc-400">
+                      Indisponibil (Neutral Grid)
+                    </span>
+                  ) : (
+                    <div className="flex flex-wrap items-center gap-1.5 font-mono text-xs font-black">
+                      <span
+                        className={`px-2 py-0.5 rounded border ${
+                          rec.trailingRecommendation.trailingUp
+                            ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300'
+                            : 'bg-zinc-900 border-zinc-700 text-zinc-400'
+                        }`}
+                      >
+                        Up:{' '}
+                        {rec.trailingRecommendation.trailingUp
+                          ? `DA (${formatUsd(rec.trailingRecommendation.trailingUpPrice || 0, gridBoundDecimals)})`
+                          : 'NU'}
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded border ${
+                          rec.trailingRecommendation.trailingDown
+                            ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300'
+                            : 'bg-zinc-900 border-zinc-700 text-zinc-400'
+                        }`}
+                      >
+                        Down:{' '}
+                        {rec.trailingRecommendation.trailingDown
+                          ? `DA (${formatUsd(rec.trailingRecommendation.trailingDownPrice || 0, gridBoundDecimals)})`
+                          : 'NU'}
+                      </span>
+                    </div>
+                  )
+                ) : (
+                  <span className="font-mono font-bold text-xs text-zinc-500">—</span>
+                )}
+              </div>
+              <div className="text-[11px] text-zinc-300 mt-1 leading-snug">
+                {rec?.trailingRecommendation?.reason ||
+                  'Evaluare pro-trend pentru opțiunile Trailing Up / Trailing Down în OKX Futures Grid (activ doar pe Long/Short Grid cu trend confirmat).'}
+              </div>
+            </div>
           </div>
 
           <div className="text-[11px] text-zinc-400 bg-black border border-zinc-800 rounded p-2.5 leading-relaxed">
@@ -1627,6 +1704,9 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                         {bot.liqPx ? (
                           <div className="text-[10px] text-amber-300">
                             Liq: {formatUsd(bot.liqPx, botPriceDecimals)}
+                            {bot.withdrawAdvisory?.liqDistancePct != null
+                              ? ` (${bot.withdrawAdvisory.liqDistancePct}%)`
+                              : ''}
                           </div>
                         ) : null}
                       </td>
@@ -1643,13 +1723,58 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                         <div className="text-[10px] text-zinc-500 mt-0.5">
                           Poziție în bandă: {bot.bandPositionPct !== null ? `${bot.bandPositionPct}%` : '—'}
                         </div>
+                        {(bot.rangeShiftCount ?? 0) > 0 && (
+                          <div
+                            className={`mt-1 inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-bold ${
+                              bot.isCounterTrendShift
+                                ? 'bg-rose-500/20 border-rose-500/50 text-rose-300'
+                                : 'bg-cyan-500/15 border-cyan-500/40 text-cyan-300'
+                            }`}
+                            title={
+                              bot.previousMinPx !== undefined && bot.previousMaxPx !== undefined
+                                ? `Interval anterior: ${formatUsd(bot.previousMinPx, botBoundDecimals)} – ${formatUsd(bot.previousMaxPx, botBoundDecimals)}`
+                                : 'Deplasare detectată din OKX (read-only)'
+                            }
+                          >
+                            <span>
+                              {bot.isCounterTrendShift ? '⚠ Trailing contra-trend' : '↻ Trailing mutat'} ×{bot.rangeShiftCount} ({bot.rangeShiftDirection})
+                            </span>
+                          </div>
+                        )}
+                        {bot.previousMinPx !== undefined && bot.previousMaxPx !== undefined && (
+                          <div className="text-[9px] font-mono text-zinc-500 mt-0.5">
+                            Anterior: {formatUsd(bot.previousMinPx, botBoundDecimals)} – {formatUsd(bot.previousMaxPx, botBoundDecimals)}
+                          </div>
+                        )}
                       </td>
                       <td className="py-2.5 px-2 text-right align-top font-mono text-zinc-200">
                         <div>{bot.gridNum} grile</div>
                         <div className="text-[10px] text-zinc-400">{bot.lever}x</div>
+                        {bot.actualLever !== undefined && (
+                          <div
+                            className={`text-[10px] ${
+                              bot.actualLever > bot.lever * 1.25 ? 'text-amber-300 font-bold' : 'text-zinc-500'
+                            }`}
+                            title="Levier efectiv raportat de OKX (orders-algo-details)"
+                          >
+                            Efectiv: {bot.actualLever.toFixed(2)}x
+                          </div>
+                        )}
                       </td>
-                      <td className="py-2.5 px-2 text-right align-top font-mono font-bold text-amber-300">
-                        {bot.investedMarginUSD.toFixed(2)} {bot.investmentCcy || 'USDC'}
+                      <td className="py-2.5 px-2 text-right align-top font-mono">
+                        <div className="font-bold text-amber-300">
+                          {bot.investedMarginUSD.toFixed(2)} {bot.investmentCcy || 'USDC'}
+                        </div>
+                        {(bot.availEqUSD !== undefined || bot.ordFrozenUSD !== undefined) && (
+                          <div className="text-[10px] text-zinc-400 mt-0.5">
+                            Avail: ${(bot.availEqUSD ?? 0).toFixed(2)} · Frozen: ${(bot.ordFrozenUSD ?? 0).toFixed(2)}
+                          </div>
+                        )}
+                        {bot.okxReportedProfitUSD !== undefined && (
+                          <div className="text-[10px] text-cyan-300">
+                            OKX Profit: ${bot.okxReportedProfitUSD.toFixed(4)}
+                          </div>
+                        )}
                       </td>
                       <td className="py-2.5 px-2 text-right align-top font-mono text-[11px]">
                         <div className="text-emerald-400">
@@ -1672,6 +1797,28 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                         <div className="text-[10px] text-zinc-400">
                           Unpaired: {bot.floatProfitUSD >= 0 ? '+' : ''}{bot.floatProfitUSD.toFixed(4)}
                         </div>
+                        {bot.withdrawAdvisory && (
+                          <div
+                            className={`mt-1 inline-block px-1.5 py-0.5 rounded text-[10px] font-bold border ${
+                              bot.withdrawAdvisory.status === 'RECOMMENDED'
+                                ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300'
+                                : bot.withdrawAdvisory.status === 'HOLD_MARGIN'
+                                ? 'bg-rose-500/15 border-rose-500/40 text-rose-300'
+                                : bot.withdrawAdvisory.status === 'HOLD_UNPAIRED'
+                                ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                                : 'bg-zinc-900 border-zinc-800 text-zinc-500'
+                            }`}
+                            title={bot.withdrawAdvisory.reason}
+                          >
+                            {bot.withdrawAdvisory.status === 'RECOMMENDED'
+                              ? `Retragere profit OK (~$${bot.withdrawAdvisory.estimatedSafeUSD.toFixed(2)})`
+                              : bot.withdrawAdvisory.status === 'HOLD_MARGIN'
+                              ? 'Păstrează marjă (risc)'
+                              : bot.withdrawAdvisory.status === 'HOLD_UNPAIRED'
+                              ? `Rezervă unpaired ($${bot.withdrawAdvisory.unpairedReserveUSD.toFixed(2)})`
+                              : `Sub prag ($${bot.withdrawAdvisory.minThresholdUSD.toFixed(2)})`}
+                          </div>
+                        )}
                       </td>
                       <td className="py-2.5 px-2 align-top min-w-[140px]">
                         <div className="text-[10px] flex justify-between text-emerald-400">
@@ -1868,6 +2015,8 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                 ['onNextRecommendation', 'Recomandare imediată pentru următorul bot'],
                 ['onSignalInvalidated', 'Invalidarea semnalului (ieșire din interval / expirare)'],
                 ['onBotLimitReached', 'Alertă atingere / ieșire din limitele botului (+ recomandare limite noi)'],
+                ['onProfitWithdrawReady', 'Alertă profit disponibil sigur pentru retragere manuală în OKX'],
+                ['onTrailingShiftDetected', 'Alertă deplasare interval bot (Trailing Up / Down detectat)'],
               ] as Array<[keyof BtcTelegramPreferences, string]>
             ).map(([key, label]) => {
               const checked = cfg?.telegramPreferences?.[key] ?? true;
