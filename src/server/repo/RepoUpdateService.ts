@@ -110,6 +110,9 @@ function runGit(args: string[], cwd: string, timeoutMs: number = GIT_TIMEOUT_MS)
         stdio: ['ignore', 'pipe', 'pipe'],
         env: {
           ...process.env,
+          ...(process.platform === 'win32' && !process.env.HOME && process.env.USERPROFILE
+            ? { HOME: process.env.USERPROFILE }
+            : {}),
           GIT_TERMINAL_PROMPT: '0', // never block on a credential prompt
           GIT_PAGER: 'cat',
           GIT_OPTIONAL_LOCKS: '0',
@@ -335,6 +338,8 @@ export class RepoUpdateService {
 
     const fetchRes = await runGit(['fetch', 'origin', '--prune'], this.repoRoot, GIT_TIMEOUT_MS);
     if (fetchRes.code !== 0) {
+      const rawErr = (fetchRes.stderr || fetchRes.stdout || 'git fetch a esuat.').trim().slice(0, 400);
+      const isHostKeyErr = /Host key verification failed/i.test(rawErr);
       return {
         ...base,
         isRepo: true,
@@ -342,8 +347,12 @@ export class RepoUpdateService {
         headSha: headSha.slice(0, 7),
         dataIgnored,
         ok: false,
-        error: (fetchRes.stderr || fetchRes.stdout || 'git fetch a esuat.').trim().slice(0, 400),
-        summary: 'Nu pot contacta origin (offline sau remote inaccesibil).',
+        error: isHostKeyErr
+          ? `${rawErr} — Verifica remote-ul origin (HTTPS vs SSH) sau adauga cheia github.com in known_hosts.`
+          : rawErr,
+        summary: isHostKeyErr
+          ? 'Verificare SSH (known_hosts) esuata pentru origin.'
+          : 'Nu pot contacta origin (offline sau remote inaccesibil).',
         ...deriveRepoUpdateDecision({ dataIgnored, behind: 0, ahead: 0, dirtyFiles: [], incomingFiles: [], stale }),
       };
     }

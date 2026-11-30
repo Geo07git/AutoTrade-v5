@@ -132,10 +132,14 @@ function Invoke-Exe {
 
 function Invoke-Git {
     param([string[]] $GitArgs, [int] $TimeoutSec = $script:GitTimeoutSec)
-    return Invoke-Exe -FilePath 'git' -Arguments $GitArgs -TimeoutSec $TimeoutSec -Environment @{
+    $gitEnv = @{
         GIT_TERMINAL_PROMPT = '0'   # nu astepta niciodata input de credentiale
         GIT_PAGER           = 'cat'
     }
+    if ([string]::IsNullOrWhiteSpace($env:HOME) -and -not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+        $gitEnv['HOME'] = $env:USERPROFILE
+    }
+    return Invoke-Exe -FilePath 'git' -Arguments $GitArgs -TimeoutSec $TimeoutSec -Environment $gitEnv
 }
 
 function Exit-With {
