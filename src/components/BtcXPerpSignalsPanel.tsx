@@ -123,6 +123,10 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
   const [historyTab, setHistoryTab] = useState<'SIGNALS' | 'BOTS'>('SIGNALS');
   const [copiedParams, setCopiedParams] = useState<boolean>(false);
   const [manualAlgoIdInput, setManualAlgoIdInput] = useState<string>('');
+  const [trailingDrafts, setTrailingDrafts] = useState<
+    Record<string, { initialTpPct: string; pullbackPp: string }>
+  >({});
+  const [savingTrailingAlgoId, setSavingTrailingAlgoId] = useState<string | null>(null);
 
   const status = statusByAsset[selectedAsset] || null;
   const priceDecimals = selectedAsset === 'BTC' ? 1 : 2;
@@ -400,6 +404,72 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
       onNotify({ type: 'error', text: err?.message || 'Eroare de rețea la trimiterea Telegram.' });
     } finally {
       setIsSendingTelegram(false);
+    }
+  };
+
+  const handleConfigureTrailingTp = async (
+    bot: XPerpActiveBotEntry,
+    enabled: boolean,
+    overrideInitialTp?: number,
+    overridePullback?: number
+  ) => {
+    const draft = trailingDrafts[bot.algoId];
+    const defaultTp = bot.trailingTp?.initialTpPct ?? bot.tpMarginPct ?? 5;
+    const defaultPullback = bot.trailingTp?.pullbackPp ?? 1;
+    const initialTpPct =
+      overrideInitialTp ?? (draft?.initialTpPct !== undefined ? Number(draft.initialTpPct) : defaultTp);
+    const pullbackPp =
+      overridePullback ?? (draft?.pullbackPp !== undefined ? Number(draft.pullbackPp) : defaultPullback);
+
+    setSavingTrailingAlgoId(bot.algoId);
+    try {
+      const res = await fetch('/api/bot/btc-signals/trailing-tp', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-bot-token': controlToken,
+        },
+        body: JSON.stringify({
+          asset: bot.asset,
+          algoId: bot.algoId,
+          enabled,
+          initialTpPct,
+          pullbackPp,
+        }),
+      });
+      const data = await res.json();
+      applyServerOverview(data);
+      if (data?.status) {
+        setStatusByAsset((prev) => ({ ...prev, [bot.asset]: data.status }));
+      }
+      if (data?.success) {
+        const tpState = data.trailingTp;
+        if (!enabled) {
+          onNotify({ type: 'info', text: `Trailing TP dezactivat pentru ${bot.asset} #${bot.algoId}.` });
+        } else if (tpState?.reserveTpAmendFailed) {
+          onNotify({
+            type: 'info',
+            text: `Trailing TP activat pe #${bot.algoId}, dar OKX a păstrat TP inițial (${tpState.lastError || 'amend refuzat'}).`,
+          });
+        } else {
+          onNotify({
+            type: 'success',
+            text: `Trailing TP activat pentru ${bot.asset} #${bot.algoId}: start +${tpState?.initialTpPct}% · retragere ${tpState?.pullbackPp} pp · rezervă OKX +${tpState?.reserveTpPct}%.`,
+          });
+        }
+      } else {
+        onNotify({
+          type: 'error',
+          text: data?.error || 'Eroare la configurarea Trailing TP.',
+        });
+      }
+    } catch (err: any) {
+      onNotify({
+        type: 'error',
+        text: err?.message || 'Eroare de rețea la configurarea Trailing TP.',
+      });
+    } finally {
+      setSavingTrailingAlgoId(null);
     }
   };
 
@@ -1462,12 +1532,12 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
               <Activity className="w-4 h-4 text-cyan-400" />
               <span>
                 {botsFilter === 'ALL'
-                  ? 'Toți Boții Activi OKX (BTC / ETH / ZEC — Simultan, Read-Only)'
-                  : `Boți Activi OKX ${displayInstrument} (LONG / SHORT / NEUTRAL — Read-Only)`}
+                  ? 'Toți Boții Activi OKX (BTC / ETH / ZEC — Simultan)'
+                  : `Boți Activi OKX ${displayInstrument} (LONG / SHORT / NEUTRAL)`}
               </span>
             </h3>
             <p className="text-[11px] text-zinc-400 mt-0.5">
-              Afișează simultan toți boții activi din OKX pe BTC, ETH și ZEC (LONG, SHORT sau NEUTRAL) sincronizați la fiecare 30s. Click pe moneda unui bot pentru a inspecta analiza ei.
+              Monitorizare read-only implicită la fiecare 30s; poți activa opțional Trailing TP per bot (6s când este armat). Click pe moneda unui bot pentru analiză.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -1660,6 +1730,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                   <th className="py-2 px-2 text-right">TP / SL (Margin)</th>
                   <th className="py-2 px-2 text-right">PnL Total / Grid / Unpaired</th>
                   <th className="py-2 px-2">Progres TP/SL</th>
+                  <th className="py-2 px-2">Trailing TP (TB5)</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-zinc-900">
@@ -1797,6 +1868,22 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                         <div className="text-[10px] text-zinc-400">
                           Unpaired: {bot.floatProfitUSD >= 0 ? '+' : ''}{bot.floatProfitUSD.toFixed(4)}
                         </div>
+                        {bot.netRealizablePnlPct !== undefined && (
+                          <div
+                            className={`text-[10px] font-bold ${
+                              bot.netRealizablePnlPct >= 0 ? 'text-cyan-300' : 'text-rose-300'
+                            }`}
+                            title={`PnL net realizabil estimat după buffer ieșire (${bot.exitCostBufferPct ?? 0.15}%)`}
+                          >
+                            Net est.: {bot.netRealizablePnlPct >= 0 ? '+' : ''}
+                            {bot.netRealizablePnlPct.toFixed(2)}%
+                          </div>
+                        )}
+                        {(bot.feeUSD !== undefined || bot.fundingFeeUSD !== undefined) && (
+                          <div className="text-[9px] text-zinc-500">
+                            Fee: {(bot.feeUSD ?? 0).toFixed(3)} · Fund: {(bot.fundingFeeUSD ?? 0).toFixed(3)}
+                          </div>
+                        )}
                         {bot.withdrawAdvisory && (
                           <div
                             className={`mt-1 inline-block px-1.5 py-0.5 rounded text-[10px] font-bold border ${
@@ -1841,6 +1928,152 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                             style={{ width: `${Math.max(0, Math.min(100, bot.slProgressPct || 0))}%` }}
                           />
                         </div>
+                      </td>
+                      <td className="py-2.5 px-2 align-top min-w-[235px]">
+                        {(() => {
+                          const t = bot.trailingTp;
+                          const isEnabled = Boolean(t?.enabled);
+                          const isSavingThis = savingTrailingAlgoId === bot.algoId;
+                          const draft = trailingDrafts[bot.algoId];
+                          const tpInputVal =
+                            draft?.initialTpPct ?? String(t?.initialTpPct ?? bot.tpMarginPct ?? 5);
+                          const pullbackInputVal =
+                            draft?.pullbackPp ?? String(t?.pullbackPp ?? 1);
+                          const statusBadgeClass =
+                            t?.status === 'ARMED'
+                              ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300'
+                              : t?.status === 'WAITING'
+                              ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-300'
+                              : t?.status === 'CLOSING'
+                              ? 'bg-amber-500/20 border-amber-500/50 text-amber-300'
+                              : t?.status === 'ERROR'
+                              ? 'bg-rose-500/20 border-rose-500/50 text-rose-300'
+                              : 'bg-zinc-900 border-zinc-700 text-zinc-400';
+                          const statusLabel =
+                            !isEnabled || !t || t.status === 'INACTIVE'
+                              ? 'Inactiv'
+                              : t.status === 'ARMED'
+                              ? 'Activ (Armat)'
+                              : t.status === 'WAITING'
+                              ? `Activ (Așteaptă +${t.initialTpPct}%)`
+                              : t.status === 'CLOSING'
+                              ? 'Se închide...'
+                              : t.status === 'CLOSED'
+                              ? 'Închis'
+                              : 'Eroare';
+                          return (
+                            <div className="space-y-1.5 text-[10px]">
+                              <div className="flex items-center justify-between gap-1.5">
+                                <span className={`px-1.5 py-0.5 rounded border font-bold ${statusBadgeClass}`}>
+                                  {statusLabel}
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={isSavingThis || bot.state !== 'running'}
+                                  onClick={() => void handleConfigureTrailingTp(bot, !isEnabled)}
+                                  className={`px-2 py-0.5 rounded font-bold cursor-pointer disabled:opacity-40 ${
+                                    isEnabled
+                                      ? 'bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border border-zinc-600'
+                                      : 'bg-emerald-500 hover:bg-emerald-400 text-black'
+                                  }`}
+                                >
+                                  {isSavingThis ? '...' : isEnabled ? 'Dezactivează' : 'Activează'}
+                                </button>
+                              </div>
+
+                              <div className="flex items-center gap-1.5 font-mono">
+                                <label className="flex items-center gap-1 bg-black border border-zinc-800 rounded px-1.5 py-0.5">
+                                  <span className="text-zinc-500">TP%</span>
+                                  <input
+                                    type="number"
+                                    step="0.5"
+                                    min={0.5}
+                                    max={100}
+                                    value={tpInputVal}
+                                    onChange={(e) =>
+                                      setTrailingDrafts((prev) => ({
+                                        ...prev,
+                                        [bot.algoId]: {
+                                          initialTpPct: e.target.value,
+                                          pullbackPp: pullbackInputVal,
+                                        },
+                                      }))
+                                    }
+                                    className="w-10 bg-transparent text-white text-right focus:outline-none"
+                                  />
+                                </label>
+                                <label className="flex items-center gap-1 bg-black border border-zinc-800 rounded px-1.5 py-0.5">
+                                  <span className="text-zinc-500">-pp</span>
+                                  <input
+                                    type="number"
+                                    step="0.1"
+                                    min={0.1}
+                                    max={50}
+                                    value={pullbackInputVal}
+                                    onChange={(e) =>
+                                      setTrailingDrafts((prev) => ({
+                                        ...prev,
+                                        [bot.algoId]: {
+                                          initialTpPct: tpInputVal,
+                                          pullbackPp: e.target.value,
+                                        },
+                                      }))
+                                    }
+                                    className="w-10 bg-transparent text-white text-right focus:outline-none"
+                                  />
+                                </label>
+                                {isEnabled && (
+                                  <button
+                                    type="button"
+                                    disabled={isSavingThis}
+                                    onClick={() => void handleConfigureTrailingTp(bot, true)}
+                                    className="px-1.5 py-0.5 rounded bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 text-cyan-300 font-bold cursor-pointer"
+                                    title="Salvează TP inițial și retragerea"
+                                  >
+                                    OK
+                                  </button>
+                                )}
+                              </div>
+
+                              {isEnabled && t && (
+                                <div className="bg-black/70 border border-zinc-800 rounded px-1.5 py-1 font-mono space-y-0.5 text-[10px]">
+                                  <div className="flex justify-between">
+                                    <span className="text-zinc-400">Peak:</span>
+                                    <span className="text-emerald-300 font-bold">
+                                      {t.peakPnlPct !== null ? `+${t.peakPnlPct.toFixed(2)}%` : '—'}
+                                    </span>
+                                  </div>
+                                  <div className="flex justify-between">
+                                    <span className="text-zinc-400">Prag protecție:</span>
+                                    <span className="text-amber-300 font-bold">
+                                      {t.floorPnlPct !== null
+                                        ? `${t.floorPnlPct >= 0 ? '+' : ''}${t.floorPnlPct.toFixed(2)}%`
+                                        : '—'}
+                                    </span>
+                                  </div>
+                                  <div className="flex justify-between text-[9px] text-zinc-400">
+                                    <span>Retragere: {t.pullbackPp} pp</span>
+                                    <span>
+                                      {t.reserveTpAmended
+                                        ? `OKX rez: +${t.reserveTpPct}%`
+                                        : t.reserveTpAmendFailed
+                                        ? 'OKX: TP inițial'
+                                        : 'OKX: aștept'}
+                                    </span>
+                                  </div>
+                                  <div className="text-[9px] text-zinc-500">
+                                    Actualizat: {formatRoTime(t.lastUpdatedAt)}
+                                  </div>
+                                  {t.lastError && (
+                                    <div className="text-[9px] text-rose-300 leading-tight">
+                                      ⚠ {t.lastError}
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })()}
                       </td>
                     </tr>
                   );

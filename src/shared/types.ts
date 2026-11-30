@@ -1811,6 +1811,34 @@ export interface BtcSignalRecommendation {
 
 export type XPerpBotLimitStatus = 'INSIDE' | 'NEAR_MIN' | 'NEAR_MAX' | 'OUT_LOW' | 'OUT_HIGH';
 
+export type XPerpTrailingTpStatus =
+  | 'INACTIVE'
+  | 'WAITING'
+  | 'ARMED'
+  | 'CLOSING'
+  | 'CLOSED'
+  | 'ERROR';
+
+export interface XPerpTrailingTpState {
+  algoId: string;
+  enabled: boolean;
+  status: XPerpTrailingTpStatus;
+  initialTpPct: number;
+  pullbackPp: number;
+  reserveTpPct: number;
+  peakPnlPct: number | null;
+  floorPnlPct: number | null;
+  lastNetPnlPct: number | null;
+  exitCostBufferPct: number;
+  reserveTpAmended: boolean;
+  reserveTpAmendFailed?: boolean;
+  armedAt?: number;
+  lastUpdatedAt: number;
+  lastActionAt?: number;
+  lastError?: string;
+  consecutiveErrors?: number;
+}
+
 export interface BtcMonitoredBot {
   algoId: string;
   instId: string;
@@ -1843,6 +1871,11 @@ export interface BtcMonitoredBot {
   floatProfitUSD: number;
   totalPnlUSD: number;
   totalPnlPct: number;
+  feeUSD?: number;
+  fundingFeeUSD?: number;
+  okxPnlRatioPct?: number;
+  exitCostBufferPct?: number;
+  netRealizablePnlPct?: number;
   arbitrageNum: number;
   bandPositionPct: number | null;
   tpProgressPct: number | null;
@@ -1863,6 +1896,7 @@ export interface BtcMonitoredBot {
   rangeShiftDirection?: 'UP' | 'DOWN' | 'BOTH';
   isCounterTrendShift?: boolean;
   withdrawAdvisory?: XPerpWithdrawAdvisory;
+  trailingTp?: XPerpTrailingTpState;
   cTime: number;
   uTime: number;
   confirmedClosedAt?: number;
@@ -1946,7 +1980,7 @@ export interface BtcSignalsFullStatus {
   asset?: XPerpAssetKey;
   displayInstrument?: string;
   config: BtcSignalsConfig;
-  readOnlyGuaranteed: true;
+  readOnlyGuaranteed: boolean;
   instId: string;
   currentPrice: number;
   isAnalyzing: boolean;

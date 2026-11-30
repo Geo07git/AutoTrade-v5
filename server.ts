@@ -1879,6 +1879,89 @@ async function startServer() {
     }
   });
 
+  app.post('/api/bot/btc-signals/trailing-tp', requireControlAuth, async (req, res) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const asset = parseXPerpAsset(body.asset ?? req.query.asset);
+      const algoId = String(body.algoId || '').trim();
+      if (!/^\d{4,32}$/.test(algoId)) {
+        return res.status(400).json({
+          success: false,
+          error: 'Bot ID invalid pentru Trailing TP (algoId numeric așteptat).',
+        });
+      }
+      if (typeof body.enabled !== 'boolean') {
+        return res.status(400).json({
+          success: false,
+          error: 'Parametrul enabled (boolean) este obligatoriu.',
+        });
+      }
+
+      let initialTpPct: number | undefined;
+      if (body.initialTpPct !== undefined) {
+        const v = Number(body.initialTpPct);
+        if (!Number.isFinite(v) || v < 0.5 || v > 100) {
+          return res.status(400).json({
+            success: false,
+            error: 'TP inițial trebuie să fie între 0.5% și 100%.',
+          });
+        }
+        initialTpPct = v;
+      }
+
+      let pullbackPp: number | undefined;
+      if (body.pullbackPp !== undefined) {
+        const v = Number(body.pullbackPp);
+        if (!Number.isFinite(v) || v < 0.1 || v > 50) {
+          return res.status(400).json({
+            success: false,
+            error: 'Retragerea (pp) trebuie să fie între 0.1 și 50.',
+          });
+        }
+        pullbackPp = v;
+      }
+
+      let reserveTpPct: number | undefined;
+      if (body.reserveTpPct !== undefined) {
+        const v = Number(body.reserveTpPct);
+        if (!Number.isFinite(v) || v < 1 || v > 200) {
+          return res.status(400).json({
+            success: false,
+            error: 'TP-ul de rezervă OKX trebuie să fie între 1% și 200%.',
+          });
+        }
+        reserveTpPct = v;
+      }
+
+      const result = await tradeBot.configureXPerpTrailingTp({
+        asset,
+        algoId,
+        enabled: body.enabled,
+        initialTpPct,
+        pullbackPp,
+        reserveTpPct,
+      });
+      const appStatus = tradeBot.getStatus();
+      const payload = {
+        ...result,
+        asset,
+        summaries: tradeBot.getXPerpSummaries(),
+        ...tradeBot.getXPerpRankingOverview(),
+        executionMode: appStatus.executionMode,
+        killSwitchEngaged: Boolean(appStatus.config?.killSwitchEngaged),
+      };
+      if (!result.success) {
+        return res.status(400).json(payload);
+      }
+      res.json(payload);
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Eroare la configurarea Trailing TP pentru botul X-PERP.',
+      });
+    }
+  });
+
   app.post('/api/bot/btc-signals/execute-live', requireControlAuth, async (req, res) => {
     try {
       const body = req.body && typeof req.body === 'object' ? req.body : {};

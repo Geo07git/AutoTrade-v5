@@ -26,6 +26,7 @@ import {
   XPerpActiveBotEntry,
   XPerpAssetKey,
   XPerpLiveExecutionRecord,
+  XPerpTrailingTpState,
 } from '../../shared/types';
 import { IExecutionAdapter } from '../exchange/IExecutionAdapter';
 import { OKXAdapter } from '../exchange/OKXAdapter';
@@ -39,6 +40,8 @@ import {
   evaluateRpiFactor,
   rankXPerpCandidates,
   sanitizeRpiConfig,
+  type XPerpCapitalAvailability,
+  type XPerpTrailingControlPort,
 } from '../engine/grid/BtcXPerpSignalMonitor';
 import { NeutralGridAnalyzer } from '../engine/grid/NeutralGridAnalyzer';
 import { GridOptimizer } from '../engine/grid/GridOptimizer';
@@ -397,27 +400,54 @@ export class TradeBot {
       ) => this.okxAdapter.getNativeContractGridBots(mode, isDemo, includeAllDirections, instId),
       getNativeContractGridDetails: (algoId: string, isDemo?: boolean) =>
         this.okxAdapter.getNativeContractGridDetails(algoId, isDemo),
+      getCapitalAvailability: (requiredMarginUSD: number, forceRefresh?: boolean) =>
+        this.getXPerpCapitalAvailability(requiredMarginUSD, forceRefresh),
     };
     const xPerpAuditHook = (
       type: 'CONFIG_UPDATED' | 'GRID_RISK_TRIGGERED' | 'RISK_REJECTED' | 'SCAN_COMPLETED',
       message: string,
       details?: any
     ) => this.logAudit(type, message, details);
+    const onAnyXPerpBotClosed = (closedAsset: XPerpAssetKey) => {
+      const peers: Array<[XPerpAssetKey, BtcXPerpSignalMonitor]> = [
+        ['BTC', this.btcSignalMonitor],
+        ['ETH', this.ethSignalMonitor],
+        ['ZEC', this.zecSignalMonitor],
+      ];
+      for (const [peerAsset, peerMonitor] of peers) {
+        if (peerAsset !== closedAsset) {
+          void peerMonitor.handleCapitalReleasedNotification().catch(() => {});
+        }
+      }
+    };
+
+    const xPerpTrailingControlPort: XPerpTrailingControlPort = {
+      amendNativeContractGrid: (p) => this.okxAdapter.amendNativeContractGrid(p),
+      stopNativeContractGrid: (p) => this.okxAdapter.stopNativeContractGrid(p),
+      closeNativeContractGridPosition: (p) => this.okxAdapter.closeNativeContractGridPosition(p),
+      getTakerFeeRate: () => this.okxAdapter.getCachedFeeTierInfo().takerFeeRate,
+    };
 
     this.btcSignalMonitor = new BtcXPerpSignalMonitor(xPerpReadOnlyPort, {
       asset: 'BTC',
       telegramPort: telegramService,
+      trailingControlPort: xPerpTrailingControlPort,
       onAuditEvent: xPerpAuditHook,
+      onBotClosedEvent: onAnyXPerpBotClosed,
     });
     this.ethSignalMonitor = new BtcXPerpSignalMonitor(xPerpReadOnlyPort, {
       asset: 'ETH',
       telegramPort: telegramService,
+      trailingControlPort: xPerpTrailingControlPort,
       onAuditEvent: xPerpAuditHook,
+      onBotClosedEvent: onAnyXPerpBotClosed,
     });
     this.zecSignalMonitor = new BtcXPerpSignalMonitor(xPerpReadOnlyPort, {
       asset: 'ZEC',
       telegramPort: telegramService,
+      trailingControlPort: xPerpTrailingControlPort,
       onAuditEvent: xPerpAuditHook,
+      onBotClosedEvent: onAnyXPerpBotClosed,
     });
 
     // DeepSeek autonomous agent — decision layer on top of the OKX native grid engine.
@@ -2737,6 +2767,75 @@ export class TradeBot {
     return this.btcSignalMonitor;
   }
 
+  public async getXPerpCapitalAvailability(
+    requiredMarginUSD: number = 25,
+    forceRefresh: boolean = false
+  ): Promise<XPerpCapitalAvailability> {
+    const req = Math.max(5, Number(requiredMarginUSD) || 25);
+    if (!this.okxAdapter.hasCredentials() || this.okxAdapter.isCredentialsPermanentlyFailed()) {
+      return {
+        hasBalanceData: false,
+        equityUSD: 0,
+        availBalanceUSD: 0,
+        frozenMarginUSD: 0,
+        requiredMarginUSD: req,
+        hasFreeCapital: true,
+      };
+    }
+
+    const bal = await this.okxAdapter.fetchAccountBalance(forceRefresh).catch(() => ({
+      equity: 0,
+      walletBalance: 0,
+      availBalance: 0,
+      frozenMargin: 0,
+      unrealizedPnl: 0,
+    }));
+
+    const activeXPerpBots = this.getAllActiveXPerpBots().filter(
+      (b) => b.state === 'running' || b.state === 'stopping'
+    );
+    const activeAutoLimitBots = this.gridEngine
+      .getRunningBots()
+      .filter((b) => b.executionMode === 'LIVE');
+    const totalActiveBotsCount = activeXPerpBots.length + activeAutoLimitBots.length;
+
+    const equityUSD = Math.max(0, Number(bal.equity || 0));
+    const walletUSD = Math.max(0, Number(bal.walletBalance || 0));
+    const availBalanceUSD = Math.max(0, Number(bal.availBalance || 0));
+    const frozenMarginUSD = Math.max(0, Number(bal.frozenMargin || 0));
+
+    const hasBalanceData =
+      equityUSD > 0 ||
+      walletUSD > 0 ||
+      availBalanceUSD > 0 ||
+      frozenMarginUSD > 0 ||
+      totalActiveBotsCount > 0;
+
+    if (!hasBalanceData) {
+      return {
+        hasBalanceData: false,
+        equityUSD: 0,
+        availBalanceUSD: 0,
+        frozenMarginUSD: 0,
+        requiredMarginUSD: req,
+        hasFreeCapital: true,
+      };
+    }
+
+    const effectiveThreshold =
+      totalActiveBotsCount > 0 || frozenMarginUSD >= 1 ? req : Math.min(req, 5);
+    const hasFreeCapital = availBalanceUSD >= effectiveThreshold;
+
+    return {
+      hasBalanceData: true,
+      equityUSD,
+      availBalanceUSD,
+      frozenMarginUSD,
+      requiredMarginUSD: req,
+      hasFreeCapital,
+    };
+  }
+
   public getXPerpSummaries(): {
     BTC: BtcSignalsStatusSummary;
     ETH: BtcSignalsStatusSummary;
@@ -2855,6 +2954,33 @@ export class TradeBot {
     return {
       success: true,
       config,
+      status: monitor.getFullStatus(),
+    };
+  }
+
+  public async configureXPerpTrailingTp(params: {
+    asset: XPerpAssetKey;
+    algoId: string;
+    enabled: boolean;
+    initialTpPct?: number;
+    pullbackPp?: number;
+    reserveTpPct?: number;
+  }): Promise<{
+    success: boolean;
+    trailingTp?: XPerpTrailingTpState;
+    status: BtcSignalsFullStatus;
+    error?: string;
+  }> {
+    const monitor = this.getSignalMonitor(params.asset);
+    const res = await monitor.configureBotTrailingTp({
+      algoId: params.algoId,
+      enabled: params.enabled,
+      initialTpPct: params.initialTpPct,
+      pullbackPp: params.pullbackPp,
+      reserveTpPct: params.reserveTpPct,
+    });
+    return {
+      ...res,
       status: monitor.getFullStatus(),
     };
   }
