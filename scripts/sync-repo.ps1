@@ -1,40 +1,43 @@
-# sync-repo.ps1 - aduce repo-ul local la zi cu origin/main, in siguranta.
+# sync-repo.ps1 - aduce repo-ul local la zi cu origin/main, ruleaza lint si reporneste sigur (mod dev: npm run dev).
 #
 # Rulare (din radacina repo-ului):
-#   powershell -ExecutionPolicy Bypass -File scripts\sync-repo.ps1
-#   powershell -ExecutionPolicy Bypass -File scripts\sync-repo.ps1 -Status      # doar raporteaza
-#   powershell -ExecutionPolicy Bypass -File scripts\sync-repo.ps1 -Restart     # pull + restart
-#   powershell -ExecutionPolicy Bypass -File scripts\sync-repo.ps1 -SkipLint    # nu rula tsc
+#   powershell -ExecutionPolicy Bypass -File scripts\sync-repo.ps1             # pull + lint + start/restart dev
+#   powershell -ExecutionPolicy Bypass -File scripts\sync-repo.ps1 -Status     # doar raporteaza
+#   powershell -ExecutionPolicy Bypass -File scripts\sync-repo.ps1 -Restart    # echivalent explicit
+#   powershell -ExecutionPolicy Bypass -File scripts\sync-repo.ps1 -NoRestart  # pull + lint fara restart
+#   powershell -ExecutionPolicy Bypass -File scripts\sync-repo.ps1 -ForceRestart # forteaza lint + restart chiar si fara commit-uri noi
+#   powershell -ExecutionPolicy Bypass -File scripts\sync-repo.ps1 -SkipLint   # nu rula tsc (nerecomandat)
 #
 # Cod de iesire:
-#   0  repo actualizat (si, daca s-a cerut, server repornit)
-#   2  deja la zi - nimic de facut
-#   1  blocat: modificari locale, divergenta, fetch/pull esuat, lint rosu
+#   0  repo actualizat (si serverul dev pornit/repornit cand e cazul, cu /api/health ok cand ruleaza sincron)
+#   2  deja la zi si serverul dev raspunde - nimic de facut
+#   1  blocat: modificari locale, divergenta, fetch/pull esuat, lint rosu sau restart esuat
 #
 # Ce face, in ordine:
 #   1. verifica repo-ul (branch main, HEAD atasat, fara rebase/merge in curs)
 #   2. git status - daca exista modificari la fisiere URMARITE -> stop, nu atinge nimic
 #   3. git fetch origin  (GIT_TERMINAL_PROMPT=0, deci nu se blocheaza pe credentiale)
-#   4. compara HEAD cu origin/main (in urma / inainte)
+#   4. compara HEAD cu origin/main; verifica si daca serverul raspunde pe port
 #   5. garda pe ce intra: .data\ trebuie sa fie ignorat, iar commit-urile de tras nu au
 #      voie sa atinga .data/, .env*, *.pem, *.key, *.zip, *.patch -> stop INAINTE de pull
 #   6. git pull --ff-only origin main   - NUMAI fast-forward
-#   7. npm run lint, dar doar daca s-a schimbat cod (src/, server.ts, configs)
-#   8. optional (-Restart): lanseaza scripts\restart-app.ps1 - si numai dupa lint verde
-#      (restart-app.ps1 face singur copie de siguranta a .data\ si shutdown curat)
+#   7. npm run lint (tsc --noEmit) cand s-a schimbat cod runtime (sau -ForceRestart)
+#   8. scripts\restart-app.ps1 (porneste `npm run dev` / `tsx server.ts`, fara build si fara PM2),
+#      sincron din terminal sau detasat prin WMI cand este apelat din interiorul procesului serverului
 #
 # Ce NU face NICIODATA (reguli din AGENTS.md):
 #   - git reset --hard / git clean / git checkout -- . / git restore .
 #   - git rebase, git merge, git commit --amend pe istoric deja publicat
 #   - git push (sincronizarea doar TRAGE; publicarea ramane decizia proprietarului)
-#   - nu reporneste serverul daca lint-ul a picat (serverul vechi ramane sus, functional)
+#   - nu reporneste serverul daca lint-ul a picat (serverul vechi ramane sus)
 #   - nu citeste, nu scrie si nu afiseaza .env* sau .data\
 
 [CmdletBinding()]
 param(
     [switch] $Status,        # doar raporteaza starea, nu trage si nu reporneste nimic
-    [switch] $Restart,       # dupa un pull reusit, lanseaza scripts\restart-app.ps1
-    [switch] $ForceRestart,  # reporneste si cand s-au schimbat doar fisiere non-runtime (docs, scripts)
+    [switch] $Restart,       # pastrat pentru compatibilitate (repornirea e activa implicit cand e necesara)
+    [switch] $NoRestart,     # trage + lint, dar NU reporneste serverul
+    [switch] $ForceRestart,  # forteaza lint + restart chiar si fara commit-uri noi runtime
     [switch] $SkipLint,      # nu rula npm run lint (nerecomandat)
     [string] $Branch = 'main',
     [int]    $Port = 3000,
@@ -111,11 +114,14 @@ function Invoke-Exe {
         if (-not $proc.WaitForExit($TimeoutSec * 1000)) {
             $result.TimedOut = $true
             try { $proc.Kill() } catch {}
+            try { [void] $proc.WaitForExit(2000) } catch {}
+        } else {
+            $proc.WaitForExit()
         }
 
-        $result.ExitCode = $proc.ExitCode
-        $result.StdOut = $stdoutTask.Result
-        $result.StdErr = $stderrTask.Result
+        $result.ExitCode = if ($proc.HasExited) { $proc.ExitCode } else { 1 }
+        if ($stdoutTask.Wait(2000)) { $result.StdOut = $stdoutTask.Result }
+        if ($stderrTask.Wait(2000)) { $result.StdErr = $stderrTask.Result }
         $proc.Dispose()
     } catch {
         $result.StdErr = $_.Exception.Message
@@ -141,13 +147,159 @@ function Exit-With {
     exit $Code
 }
 
+function Resolve-NodeAndNpm {
+    $nodeCmd = Get-Command node.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $nodeCmd) {
+        $nodeCmd = Get-Command node -ErrorAction SilentlyContinue | Select-Object -First 1
+    }
+    $nodeExe = if ($nodeCmd) { $nodeCmd.Source } else { $null }
+    if (-not $nodeExe -and (Test-Path 'C:\Program Files\nodejs\node.exe')) {
+        $nodeExe = 'C:\Program Files\nodejs\node.exe'
+    }
+
+    $npmCli = if ($nodeExe) { Join-Path (Split-Path $nodeExe) 'node_modules\npm\bin\npm-cli.js' } else { $null }
+    if ($npmCli -and -not (Test-Path $npmCli)) { $npmCli = $null }
+
+    $npmCmdObj = Get-Command npm.cmd -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $npmCmdObj) {
+        $npmCmdObj = Get-Command npm -ErrorAction SilentlyContinue | Select-Object -First 1
+    }
+    $npmCmd = if ($npmCmdObj) { $npmCmdObj.Source } else { $null }
+
+    return [pscustomobject]@{
+        NodeExe = $nodeExe
+        NpmCli  = $npmCli
+        NpmCmd  = $npmCmd
+    }
+}
+
+function Invoke-Npm {
+    param(
+        [pscustomobject] $NpmRunner,
+        [string[]]       $Args,
+        [int]            $TimeoutSec = 300
+    )
+
+    if ($NpmRunner.NodeExe -and $NpmRunner.NpmCli) {
+        return Invoke-Exe -FilePath $NpmRunner.NodeExe -Arguments (@($NpmRunner.NpmCli) + $Args) -TimeoutSec $TimeoutSec
+    }
+    if ($NpmRunner.NpmCmd) {
+        return Invoke-Exe -FilePath 'cmd.exe' -Arguments (@('/d', '/c', $NpmRunner.NpmCmd) + $Args) -TimeoutSec $TimeoutSec
+    }
+    return [pscustomobject]@{
+        ExitCode = 1
+        StdOut   = ''
+        StdErr   = 'Nu gasesc node/npm in PATH.'
+        TimedOut = $false
+    }
+}
+
+function Test-ServerHealthy {
+    param([int] $P)
+    try {
+        $health = Invoke-RestMethod -Uri "http://localhost:$P/api/health" -TimeoutSec 3
+        return [bool]($health -and $health.status -eq 'ok')
+    } catch {
+        return $false
+    }
+}
+
+function Test-RunningDistServer {
+    try {
+        $escapedRoot = [regex]::Escape(([System.IO.Path]::GetFullPath($script:RepoRoot)).TrimEnd('\', '/'))
+        $distProcs = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
+            Where-Object {
+                $_.CommandLine -and
+                $_.CommandLine -notmatch 'PM2.*God Daemon' -and
+                $_.CommandLine -match 'dist[/\\]server\.cjs' -and
+                $_.CommandLine -match $escapedRoot
+            })
+        return ($distProcs.Count -gt 0)
+    } catch {
+        return $false
+    }
+}
+
+function Test-InsideServerTree {
+    param([int] $P)
+
+    $ancestorTargets = New-Object 'System.Collections.Generic.List[int]'
+    try {
+        $listeners = @(Get-NetTCPConnection -LocalPort $P -State Listen -ErrorAction SilentlyContinue |
+            Select-Object -ExpandProperty OwningProcess -Unique)
+        foreach ($l in $listeners) {
+            if ($l -gt 0) { [void] $ancestorTargets.Add([int]$l) }
+        }
+    } catch {}
+
+    try {
+        $escapedRoot = [regex]::Escape(([System.IO.Path]::GetFullPath($script:RepoRoot)).TrimEnd('\', '/'))
+        $procs = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
+            Where-Object {
+                $_.CommandLine -and
+                $_.CommandLine -notmatch 'PM2.*God Daemon' -and
+                $_.CommandLine -match '(server\.ts|dist[/\\]server\.cjs)' -and
+                $_.CommandLine -match $escapedRoot
+            })
+        foreach ($p in $procs) {
+            if ($p.ProcessId -gt 0) { [void] $ancestorTargets.Add([int]$p.ProcessId) }
+        }
+    } catch {}
+
+    if ($ancestorTargets.Count -eq 0) { return $false }
+
+    $visited = New-Object 'System.Collections.Generic.HashSet[int]'
+    $cur = $PID
+    for ($hop = 0; $hop -lt 16; $hop++) {
+        if ($cur -le 0 -or -not $visited.Add($cur)) { break }
+        if ($ancestorTargets.Contains($cur)) { return $true }
+        try {
+            $info = Get-CimInstance Win32_Process -Filter "ProcessId=$cur" -ErrorAction SilentlyContinue
+            if (-not $info) { break }
+            $cur = [int]$info.ParentProcessId
+        } catch {
+            break
+        }
+    }
+    return $false
+}
+
+function Start-DetachedRestartScript {
+    param([string] $ScriptPath, [string[]] $ScriptArgs)
+
+    $psExe = (Get-Process -Id $PID -ErrorAction SilentlyContinue).Path
+    if ([string]::IsNullOrWhiteSpace($psExe)) { $psExe = 'powershell.exe' }
+
+    $allArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', $ScriptPath) + $ScriptArgs
+    $cmdLine = (Quote-Arg $psExe) + ' ' + (($allArgs | ForEach-Object { Quote-Arg $_ }) -join ' ')
+
+    try {
+        $created = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+            CommandLine      = $cmdLine
+            CurrentDirectory = $script:RepoRoot
+        } -ErrorAction Stop
+        if ($null -ne $created -and $created.ReturnValue -eq 0) {
+            return [int]$created.ProcessId
+        }
+    } catch {
+        # Fallback la Start-Process mai jos
+    }
+
+    $proc = Start-Process -FilePath $psExe `
+        -ArgumentList $allArgs `
+        -WorkingDirectory $script:RepoRoot `
+        -WindowStyle Hidden `
+        -PassThru
+    return [int]$proc.Id
+}
+
 # ------------------------------------------------------------------ pre-verificari
 
 Write-Log ''
-Write-Log '=== AutoTrade-v5 sync repo ===' 'Cyan'
+Write-Log '=== AutoTrade-v5 sync repo (mod dev) ===' 'Cyan'
 Write-Log ("repo   : {0}" -f $script:RepoRoot)
 Write-Log ("branch : {0}" -f $Branch)
-Write-Log ("mod    : {0}" -f $(if ($Status) { 'STATUS (nu modifica nimic)' } else { 'SYNC' }))
+Write-Log ("mod    : {0}" -f $(if ($Status) { 'STATUS (nu modifica nimic)' } else { 'SYNC -> npm run dev' }))
 
 if (-not (Test-Path (Join-Path $script:RepoRoot 'package.json'))) {
     Exit-With -Code 1 -Message "Nu gasesc package.json in $($script:RepoRoot) - ruleaza scriptul din radacina repo-ului." -Color Red
@@ -250,123 +402,117 @@ if ($ahead -gt 0) {
     Exit-With -Code 1 -Message ("Ai {0} commit(uri) locale nepublicate. Sync-ul doar trage, nu publica. Fa push explicit daca vrei." -f $ahead) -Color Yellow
 }
 
+$newRev = $headRev
+$changedFiles = @()
+$runtimeFiles = @()
+$serverHealthy = Test-ServerHealthy -P $Port
+$runningDistServer = Test-RunningDistServer
+
 if ($behind -eq 0) {
-    if ($Restart -and $ForceRestart) {
-        # "Cod nou pe disc, dar procesul ruleaza o versiune veche" (de ex. un pull al carui lint a
-        # picat, apoi reparat): nu e nimic de tras, dar arborele curent trebuie verificat si
-        # incarcat. Lint-ul de mai jos ramane poarta, deci un cod stricat tot nu ajunge live.
-        Write-Log ''
-        Write-Log 'Repo deja la zi, dar s-a cerut restart verificat (-ForceRestart): rulez lint pe arborele curent, apoi repornesc.' 'Yellow'
+    $needsRecovery = $ForceRestart -or ((-not $NoRestart) -and ((-not $serverHealthy) -or $runningDistServer))
+    if ($Status) {
+        $statusTail = if (-not $serverHealthy) { " (atentie: serverul nu raspunde pe portul $Port)" } elseif ($runningDistServer) { ' (atentie: ruleaza inca dist/server.cjs / PM2)' } else { '' }
+        Exit-With -Code 2 -Message ("Repo deja la zi cu origin/main{0}." -f $statusTail) -Color Green
     }
-    elseif ($Status) {
-        Exit-With -Code 2 -Message 'Repo deja la zi cu origin/main.' -Color Green
+    elseif ($needsRecovery) {
+        $reasons = New-Object System.Collections.Generic.List[string]
+        if ($ForceRestart) { [void] $reasons.Add('-ForceRestart') }
+        if (-not $NoRestart -and -not $serverHealthy) { [void] $reasons.Add("serverul nu raspunde pe portul $Port") }
+        if (-not $NoRestart -and $runningDistServer) { [void] $reasons.Add('ruleaza inca dist/server.cjs -> trec inapoi la npm run dev') }
+        Write-Log ''
+        Write-Log ("Repo la zi cu origin/main, dar continui pornirea/repornirea dev ({0})." -f ($reasons -join '; ')) 'Yellow'
     }
     else {
-        Exit-With -Code 2 -Message 'Repo deja la zi cu origin/main. Nimic de facut.' -Color Green
+        Exit-With -Code 2 -Message 'Repo deja la zi cu origin/main si serverul dev raspunde. Nimic de facut.' -Color Green
     }
-}
-
-# Ce vine, ca sa stim daca merita restart
-Write-Log ''
-Write-Log 'Commit-uri noi pe origin:' 'Cyan'
-$incoming = (Invoke-Git -GitArgs @('log', '--oneline', "--max-count=10", "HEAD..$remoteRef")).StdOut
-$incoming -split "`r?`n" | Where-Object { $_.Trim() } | ForEach-Object { Write-Log ("  {0}" -f $_.Trim()) }
-
-if ($Status) {
-    Exit-With -Code 0 -Message ("Ar fi de tras {0} commit(uri). Mod -Status: nu s-a modificat nimic." -f $behind) -Color Yellow
-}
-
-# ------------------------------------------------------------------ 3b. garda pe ce intra
-
-# Un `pull` nu poate atinge .data\ (e gitignored) si nu poate suprascrie fisiere netracked
-# fara sa refuze singur. Verificam totusi explicit: daca cineva a scos regula din .gitignore
-# sau a comis din greseala un secret / un fisier din .data, ne oprim INAINTE de a-l asterne
-# in working tree (si inainte de a-l expune la `git add -A`).
-# Probe a CHILD path, not `.data` itself: a directory-only rule (`.data/`) matches only once git
-# knows the path is a directory, so on a fresh clone probing `.data` would report "not ignored"
-# and block a sync that is actually safe.
-$ignoreCheck = Invoke-Git -GitArgs @('check-ignore', '-q', '.data/probe')
-if ($ignoreCheck.ExitCode -ne 0) {
-    Exit-With -Code 1 -Message '.data\ nu mai este ignorat de git. Nu fac pull pana nu revine regula .data/ in .gitignore - altfel urmatorul git add -A ar comite chei, pozitii si ordine.' -Color Red
-}
-
-$incomingPaths = @(
-    (Invoke-Git -GitArgs @('diff', '--name-only', $headRev, $remoteRef)).StdOut -split "`r?`n" |
-        Where-Object { $_.Trim() } | ForEach-Object { $_.Trim() }
-)
-$forbidden = @($incomingPaths | Where-Object {
-    ($_ -match '^\.data/') -or
-    (($_ -match '^\.env') -and ($_ -notmatch '\.example$')) -or
-    ($_ -match '\.(pem|key|zip|patch)$')
-})
-if ($forbidden.Count -gt 0) {
+} else {
+    # Ce vine, ca sa stim daca merita restart
     Write-Log ''
-    Write-Log 'Commit-urile de tras ating fisiere care nu au ce cauta in repo:' 'Red'
-    $forbidden | ForEach-Object { Write-Log ("  {0}" -f $_) 'Red' }
-    Exit-With -Code 1 -Message 'Nu fac pull peste .data/secrete. Curata-le pe origin (local nu se rescrie istoric) si ruleaza din nou.' -Color Red
+    Write-Log 'Commit-uri noi pe origin:' 'Cyan'
+    $incoming = (Invoke-Git -GitArgs @('log', '--oneline', "--max-count=10", "HEAD..$remoteRef")).StdOut
+    $incoming -split "`r?`n" | Where-Object { $_.Trim() } | ForEach-Object { Write-Log ("  {0}" -f $_.Trim()) }
+
+    if ($Status) {
+        Exit-With -Code 0 -Message ("Ar fi de tras {0} commit(uri). Mod -Status: nu s-a modificat nimic." -f $behind) -Color Yellow
+    }
+
+    # ------------------------------------------------------------------ 3b. garda pe ce intra
+
+    # Probe a CHILD path, not `.data` itself: a directory-only rule (`.data/`) matches only once git
+    # knows the path is a directory, so on a fresh clone probing `.data` would report "not ignored"
+    # and block a sync that is actually safe.
+    $ignoreCheck = Invoke-Git -GitArgs @('check-ignore', '-q', '.data/probe')
+    if ($ignoreCheck.ExitCode -ne 0) {
+        Exit-With -Code 1 -Message '.data\ nu mai este ignorat de git. Nu fac pull pana nu revine regula .data/ in .gitignore - altfel urmatorul git add -A ar comite chei, pozitii si ordine.' -Color Red
+    }
+
+    $incomingPaths = @(
+        (Invoke-Git -GitArgs @('diff', '--name-only', $headRev, $remoteRef)).StdOut -split "`r?`n" |
+            Where-Object { $_.Trim() } | ForEach-Object { $_.Trim() }
+    )
+    $forbidden = @($incomingPaths | Where-Object {
+        ($_ -match '^\.data/') -or
+        (($_ -match '^\.env') -and ($_ -notmatch '\.example$')) -or
+        ($_ -match '\.(pem|key|zip|patch)$')
+    })
+    if ($forbidden.Count -gt 0) {
+        Write-Log ''
+        Write-Log 'Commit-urile de tras ating fisiere care nu au ce cauta in repo:' 'Red'
+        $forbidden | ForEach-Object { Write-Log ("  {0}" -f $_) 'Red' }
+        Exit-With -Code 1 -Message 'Nu fac pull peste .data/secrete. Curata-le pe origin (local nu se rescrie istoric) si ruleaza din nou.' -Color Red
+    }
+    Write-Log ''
+    Write-Log ("garda: {0} fisiere de adus, niciunul .data/.env/secret   |   .data ignorat: da" -f $incomingPaths.Count) 'Green'
+
+    # ------------------------------------------------------------------ 4. pull ff-only
+
+    Write-Log ''
+    Write-Log ("2. git pull --ff-only origin {0}" -f $Branch) 'Cyan'
+    $pull = Invoke-Git -GitArgs @('pull', '--ff-only', 'origin', $Branch) -TimeoutSec ($GitTimeoutSec * 2)
+    if ($pull.TimedOut) {
+        Exit-With -Code 1 -Message ("git pull a depasit {0}s." -f ($GitTimeoutSec * 2)) -Color Red
+    }
+    if ($pull.ExitCode -ne 0) {
+        Write-Log ($pull.StdErr.Trim()) 'Red'
+        Write-Log ($pull.StdOut.Trim()) 'DarkGray'
+        Exit-With -Code 1 -Message 'git pull --ff-only a esuat (fisiere netracked ar fi suprascrise sau alta problema). Verifica mesajul de mai sus; nu am fortat nimic.' -Color Red
+    }
+    $newRev = (Invoke-Git -GitArgs @('rev-parse', 'HEAD')).StdOut.Trim()
+    Write-Log ("   ok -> {0}" -f $newRev.Substring(0, [Math]::Min(7, $newRev.Length))) 'Green'
+
+    # ------------------------------------------------------------------ 5. ce s-a schimbat
+
+    $changedFiles = @(
+        (Invoke-Git -GitArgs @('diff', '--name-only', $headRev, $newRev)).StdOut -split "`r?`n" |
+            Where-Object { $_.Trim() } | ForEach-Object { $_.Trim() }
+    )
+
+    # Runtime = ce afecteaza procesul care ruleaza. Docs/scripts/.github nu cer restart.
+    $runtimePattern = '^(src/|public/)' + '|' + '^(server\.ts|vite\.config\.ts|index\.html|electron\.cjs|package\.json|package-lock\.json|tsconfig\.json|capacitor\.config\.ts)'
+    $runtimeFiles = @($changedFiles | Where-Object { $_ -match $runtimePattern })
+
+    Write-Log ''
+    Write-Log ("Fisiere schimbate: {0} (runtime: {1})" -f $changedFiles.Count, $runtimeFiles.Count)
+    $changedFiles | ForEach-Object { Write-Log ("  {0}" -f $_) 'DarkGray' }
 }
-Write-Log ''
-Write-Log ("garda: {0} fisiere de adus, niciunul .data/.env/secret   |   .data ignorat: da" -f $incomingPaths.Count) 'Green'
-
-# ------------------------------------------------------------------ 4. pull ff-only
-
-Write-Log ''
-Write-Log ("2. git pull --ff-only origin {0}" -f $Branch) 'Cyan'
-$pull = Invoke-Git -GitArgs @('pull', '--ff-only', 'origin', $Branch) -TimeoutSec ($GitTimeoutSec * 2)
-if ($pull.TimedOut) {
-    Exit-With -Code 1 -Message ("git pull a depasit {0}s." -f ($GitTimeoutSec * 2)) -Color Red
-}
-if ($pull.ExitCode -ne 0) {
-    Write-Log ($pull.StdErr.Trim()) 'Red'
-    Write-Log ($pull.StdOut.Trim()) 'DarkGray'
-    Exit-With -Code 1 -Message 'git pull --ff-only a esuat (fisiere netracked ar fi suprascrise sau alta problema). Verifica mesajul de mai sus; nu am fortat nimic.' -Color Red
-}
-$newRev = (Invoke-Git -GitArgs @('rev-parse', 'HEAD')).StdOut.Trim()
-Write-Log ("   ok -> {0}" -f $newRev.Substring(0, [Math]::Min(7, $newRev.Length))) 'Green'
-
-# ------------------------------------------------------------------ 5. ce s-a schimbat
-
-$changedFiles = @(
-    (Invoke-Git -GitArgs @('diff', '--name-only', $headRev, $newRev)).StdOut -split "`r?`n" |
-        Where-Object { $_.Trim() } | ForEach-Object { $_.Trim() }
-)
-
-# Runtime = ce afecteaza procesul care ruleaza. Docs/scripts/.github nu cer restart.
-$runtimePattern = '^(src/|public/)' + '|' + '^(server\.ts|vite\.config\.ts|index\.html|electron\.cjs|package\.json|package-lock\.json|tsconfig\.json|capacitor\.config\.ts)'
-$runtimeFiles = @($changedFiles | Where-Object { $_ -match $runtimePattern })
-
-Write-Log ''
-Write-Log ("Fisiere schimbate: {0} (runtime: {1})" -f $changedFiles.Count, $runtimeFiles.Count)
-$changedFiles | ForEach-Object { Write-Log ("  {0}" -f $_) 'DarkGray' }
 
 # ------------------------------------------------------------------ 6. lint
 
 $lintOk = $true
 $lintRan = $false
+$needsLint = ($runtimeFiles.Count -gt 0) -or $ForceRestart
+$npmRunner = Resolve-NodeAndNpm
 
-# npm.cmd is a shim: it asks npm-prefix.js for the prefix and can end up looking for
-# <repo>\node_modules\npm\bin\npm-cli.js, which does not exist -> "Cannot find module" and the
-# lint NEVER runs (observed: the gate refused a restart for a code that was fine). Calling node.exe
-# with the global npm CLI by absolute path removes the guesswork; npm.cmd stays as a fallback.
-$nodeExe = (Get-Command node.exe -ErrorAction SilentlyContinue | Select-Object -First 1).Source
-$npmCli = if ($nodeExe) { Join-Path (Split-Path $nodeExe) 'node_modules\npm\bin\npm-cli.js' } else { $null }
-$npmUsable = [bool]($nodeExe -and $npmCli -and (Test-Path $npmCli))
-
-if (($runtimeFiles.Count -gt 0 -or $ForceRestart) -and -not $SkipLint) {
+if ($needsLint -and -not $SkipLint) {
     Write-Log ''
-    Write-Log $(if ($npmUsable) { '3. npm run lint (prin node + npm-cli.js)' } else { '3. npm run lint' }) 'Cyan'
-    $lint = if ($npmUsable) {
-        Invoke-Exe -FilePath $nodeExe -Arguments @($npmCli, 'run', 'lint') -TimeoutSec $LintTimeoutSec
-    } else {
-        Invoke-Exe -FilePath 'npm.cmd' -Arguments @('run', 'lint') -TimeoutSec $LintTimeoutSec
-    }
+    Write-Log $(if ($npmRunner.NodeExe -and $npmRunner.NpmCli) { '3. npm run lint (prin node + npm-cli.js)' } else { '3. npm run lint' }) 'Cyan'
+    $lint = Invoke-Npm -NpmRunner $npmRunner -Args @('run', 'lint') -TimeoutSec $LintTimeoutSec
     $lintRan = $true
     $lintOutput = ($lint.StdOut + "`n" + $lint.StdErr)
     if ($lint.TimedOut) {
         $lintOk = $false
         Write-Log ("   TIMEOUT dupa {0}s" -f $LintTimeoutSec) 'Red'
     } elseif ($lintOutput -match 'MODULE_NOT_FOUND|Cannot find module') {
-        # The lint tool itself did not start. Saying "codul nu trece tsc" here would be a lie.
         $lintOk = $false
         Write-Log '   LINT-UL NU A PUTUT PORNI (npm rupt in acest context):' 'Red'
         ($lintOutput -split "`r?`n") | Where-Object { $_.Trim() } | Select-Object -First 6 | ForEach-Object { Write-Log ("  {0}" -f $_) 'Red' }
@@ -393,38 +539,49 @@ if (-not $lintOk) {
     Exit-With -Code 1 -Message 'Codul nou nu trece tsc. NU repornesc serverul: instanta veche ramane sus si functionala. Rezolva lint-ul (sau revino cu git revert) si ruleaza din nou.' -Color Red
 }
 
-# ------------------------------------------------------------------ 7. restart
+# ------------------------------------------------------------------ 7. restart / start (npm run dev)
 
-$shouldRestart = $false
-if ($Restart) {
-    if ($runtimeFiles.Count -gt 0) { $shouldRestart = $true }
-    elseif ($ForceRestart) { $shouldRestart = $true }
-}
+$shouldRestart = (-not $NoRestart) -and ($runtimeFiles.Count -gt 0 -or $ForceRestart -or (-not $serverHealthy) -or $runningDistServer)
+$restartOutcome = 'nu'
 
 Write-Log ''
-if (-not $Restart) {
-    Write-Log '4. restart sarit (nu s-a cerut -Restart)' 'DarkGray'
+if ($NoRestart) {
+    Write-Log '4. restart sarit (-NoRestart)' 'DarkGray'
 } elseif (-not $shouldRestart) {
-    Write-Log '4. restart sarit: s-au schimbat doar fisiere non-runtime (docs/scripts/config repo).' 'DarkGray'
+    Write-Log '4. restart sarit: s-au schimbat doar fisiere non-runtime (docs/scripts/config repo) si serverul dev raspunde.' 'DarkGray'
     Write-Log '   Foloseste -ForceRestart daca vrei repornire oricum.' 'DarkGray'
 } else {
     $restartScript = Join-Path $PSScriptRoot 'restart-app.ps1'
     if (-not (Test-Path $restartScript)) {
-        Exit-With -Code 1 -Message ("Nu gasesc {0}. Codul e actualizat, dar serverul NU a fost repornit." -f $restartScript) -Color Red
+        Exit-With -Code 1 -Message ("Nu gasesc {0}. Codul e tras, dar serverul NU a fost repornit." -f $restartScript) -Color Red
     }
 
-    Write-Log ("4. restart: lansez restart-app.ps1 -Port {0} (detasat)" -f $Port) 'Cyan'
+    $restartArgs = @('-Port', [string]$Port, '-NoPm2')
+    $insideServerTree = Test-InsideServerTree -P $Port
+    if ($insideServerTree) {
+        Write-Log ("4. restart: lansez restart-app.ps1 -Port {0} (detasat, mod dev)" -f $Port) 'Cyan'
+        try {
+            $workerPid = Start-DetachedRestartScript -ScriptPath $restartScript -ScriptArgs $restartArgs
+            Write-Log ("   lansat worker detasat PID {0} (verifica /api/health)" -f $workerPid) 'Green'
+            $restartOutcome = 'lansat-detasat'
+        } catch {
+            Exit-With -Code 1 -Message ("Codul este tras, dar lansarea detasata a restart-app.ps1 a esuat: {0}" -f $_.Exception.Message) -Color Red
+        }
+    } else {
+        Write-Log ("4. restart: rulez restart-app.ps1 -Port {0} (sincron, mod dev cu verificare /api/health)" -f $Port) 'Cyan'
+        $psExe = (Get-Process -Id $PID -ErrorAction SilentlyContinue).Path
+        if ([string]::IsNullOrWhiteSpace($psExe)) { $psExe = 'powershell.exe' }
 
-    # Detasat intentionat: daca sync-ul a fost lansat din serverul insusi, serverul
-    # moare in timpul restartului, iar scriptul de restart trebuie sa supravietuiasca.
-    try {
-        Start-Process -FilePath 'powershell.exe' `
-            -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $restartScript, '-Port', [string] $Port) `
-            -WorkingDirectory $script:RepoRoot `
-            -WindowStyle Hidden | Out-Null
-        Write-Log '   lansat (health-ul nu se asteapta aici; verifica /api/health)' 'Green'
-    } catch {
-        Exit-With -Code 1 -Message ("Codul e actualizat, dar lansarea restart-app.ps1 a esuat: {0}" -f $_.Exception.Message) -Color Red
+        $execArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $restartScript) + $restartArgs
+        $restartRes = Invoke-Exe -FilePath $psExe -Arguments $execArgs -TimeoutSec 180
+        ($restartRes.StdOut -split "`r?`n") | Where-Object { $_.Trim() } | ForEach-Object { Write-Log ("   {0}" -f $_) 'DarkGray' }
+        ($restartRes.StdErr -split "`r?`n") | Where-Object { $_.Trim() } | ForEach-Object { Write-Log ("   {0}" -f $_) 'Yellow' }
+
+        if ($restartRes.TimedOut -or $restartRes.ExitCode -ne 0) {
+            Exit-With -Code 1 -Message ("restart-app.ps1 a esuat (exit={0}, timeout={1}). Verifica log-ul %TEMP%\\autotrade-restart.log." -f $restartRes.ExitCode, $restartRes.TimedOut) -Color Red
+        }
+        Write-Log '   server dev pornit/repornit si /api/health OK' 'Green'
+        $restartOutcome = 'ok'
     }
 }
 
@@ -436,8 +593,8 @@ Write-Log ("  {0} -> {1}   |   {2} fisiere   |   lint: {3}   |   restart: {4}" -
     $headRev.Substring(0, [Math]::Min(7, $headRev.Length)), `
     $newRev.Substring(0, [Math]::Min(7, $newRev.Length)), `
     $changedFiles.Count, `
-    $(if ($lintRan) { 'ok' } else { 'sariti' }), `
-    $(if ($shouldRestart) { 'lansat' } else { 'nu' })) 'Green'
+    $(if ($lintRan) { 'ok' } else { 'sarit' }), `
+    $restartOutcome) 'Green'
 
 exit 0
 

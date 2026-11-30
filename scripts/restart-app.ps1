@@ -1,16 +1,14 @@
-# restart-app.ps1 - salveaza .data\, opreste instanta AutoTrade-v5 (prin PM2 cand
-#                   este gestionata de PM2, altfel prin netstat + Stop-Process),
-#                   reconstruieste dist/ daca PM2 ruleaza dist/server.cjs, porneste
-#                   instanta noua si verifica /api/health.
+# restart-app.ps1 - salveaza .data\, opreste instanta AutoTrade-v5 (curat prin prepare-shutdown,
+#                   apoi netstat + Stop-Process), porneste instanta noua prin `npm run dev`
+#                   (`tsx server.ts`) si verifica /api/health.
 #
 # Rulare (din radacina repo-ului):
 #   powershell -ExecutionPolicy Bypass -File scripts\restart-app.ps1
 #   powershell -ExecutionPolicy Bypass -File scripts\restart-app.ps1 -Status      # doar raporteaza
 #   powershell -ExecutionPolicy Bypass -File scripts\restart-app.ps1 -Port 3001   # alt port
-#   powershell -ExecutionPolicy Bypass -File scripts\restart-app.ps1 -NoBuild     # sari npm run build in modul PM2
 #   powershell -ExecutionPolicy Bypass -File scripts\restart-app.ps1 -NoWait      # nu astepta health
 #   powershell -ExecutionPolicy Bypass -File scripts\restart-app.ps1 -NoBackup    # fara copie .data\
-#   powershell -ExecutionPolicy Bypass -File scripts\restart-app.ps1 -UsePm2      # porneste prin PM2 + ecosystem.config.cjs
+#   powershell -ExecutionPolicy Bypass -File scripts\restart-app.ps1 -UsePm2      # mod optional PM2 + dist/server.cjs (dezactivat implicit)
 #
 # De ce PM2 + fallback pe port:
 #   - Cand aplicatia ruleaza sub PM2 (`ecosystem.config.cjs` -> `tradebot`, `autorestart: true`),
@@ -36,6 +34,7 @@ param(
     [switch] $NoBackup,
     [switch] $NoBuild,
     [switch] $UsePm2,
+    [switch] $NoPm2,
     [switch] $DetachedWorker,
     [int]    $HealthTimeoutSec = 30,
     [int]    $GracefulTimeoutSec = 12,
@@ -612,6 +611,7 @@ function Start-DetachedRestartWorker {
     if ($NoBackup) { [void] $argParts.Add('-NoBackup') }
     if ($NoBuild) { [void] $argParts.Add('-NoBuild') }
     if ($UsePm2) { [void] $argParts.Add('-UsePm2') }
+    if ($NoPm2) { [void] $argParts.Add('-NoPm2') }
     [void] $argParts.Add('-DetachedWorker')
 
     $cmdLine = (Quote-Arg $psExe) + ' ' + ($argParts -join ' ')
@@ -632,7 +632,11 @@ $script:EffectivePm2Home = Resolve-Pm2HomeFromDaemon -ExplicitPm2Home $Pm2Home
 $npmRunner = Resolve-NodeAndNpm
 $pm2Runner = Resolve-Pm2Runner -NodeExe $npmRunner.NodeExe
 $pm2App = Get-Pm2AppInfo -Pm2Runner $pm2Runner -AppName $Pm2AppName -RepoRoot $root
-$usePm2Mode = ($null -ne $pm2App) -or ($UsePm2 -and $null -ne $pm2Runner)
+$ecosystemCjs = Join-Path $root 'ecosystem.config.cjs'
+$ecosystemJs = Join-Path $root 'ecosystem.config.js'
+$ecosystemPath = if (Test-Path $ecosystemCjs) { $ecosystemCjs } elseif (Test-Path $ecosystemJs) { $ecosystemJs } else { $null }
+$hasEcosystem = ($null -ne $ecosystemPath)
+$usePm2Mode = (-not $NoPm2) -and [bool]$UsePm2
 
 if ($UsePm2 -and -not $pm2Runner) {
     throw "Ai cerut -UsePm2, dar PM2 nu a fost gasit in sistem."
@@ -645,8 +649,8 @@ Write-Host ""
 Write-RestartLog "=== AutoTrade-v5 restart ===" 'Cyan'
 Write-RestartLog ("repo      : {0}" -f $root)
 Write-RestartLog ("port      : {0}" -f $Port)
-Write-RestartLog ("mod       : {0}" -f $(if ($usePm2Mode) { "PM2 ($Pm2AppName)" } else { 'fallback netstat/dev' }))
-Write-RestartLog ("pm2       : {0}" -f $(if (-not $pm2Runner) { 'indisponibil' } elseif ($pm2App) { "$($pm2App.Name) [$($pm2App.Status)] pid=$($pm2App.Pid) restarts=$($pm2App.Restarts)" } else { "disponibil, dar '$Pm2AppName' nu e inregistrat pentru acest repo" }))
+Write-RestartLog ("mod       : {0}" -f $(if ($usePm2Mode) { "PM2 ($Pm2AppName)" } else { 'dev direct (npm run dev / tsx server.ts)' }))
+Write-RestartLog ("pm2       : {0}" -f $(if (-not $pm2Runner) { 'indisponibil' } elseif ($pm2App) { "$($pm2App.Name) [$($pm2App.Status)] pid=$($pm2App.Pid) restarts=$($pm2App.Restarts)" } else { 'nefolosit (mod dev)' }))
 if ($script:EffectivePm2Home) {
     Write-RestartLog ("pm2 home  : {0}" -f $script:EffectivePm2Home)
 }
@@ -754,27 +758,43 @@ if ($usePm2Mode) {
     }
     Write-Host "   port $Port liber" -ForegroundColor Green
 } else {
-    if ($listeners.Count -eq 0 -and $repoProcs.Count -eq 0) {
+    if ($listeners.Count -eq 0 -and $repoProcs.Count -eq 0 -and (-not $pm2App)) {
         Write-Host ''
-        Write-Host '1. nimic de oprit - pornesc direct (fallback netstat/dev).' -ForegroundColor DarkGray
+        Write-Host '1. nimic de oprit - pornesc direct (npm run dev).' -ForegroundColor DarkGray
     } else {
         Write-Host ''
-        Write-Host "1. opresc procesul care asculta pe portul $Port (fallback netstat, fara PM2)" -ForegroundColor Cyan
+        Write-Host "1. opresc procesul curent pe portul $Port (mod dev, fara PM2)" -ForegroundColor Cyan
 
-        # Intai shutdown curat (flush pe disc), abia apoi forta. Stop-Process -Force nu ruleaza
-        # handlerele de semnal, deci fara pasul asta se pierd scrierile inca in memorie.
+        # Intai shutdown curat (flush pe disc), abia apoi oprire PM2 rezidual / Stop-Process.
         if ($listeners.Count -gt 0) {
-            $graceful = $false
-            try {
-                $graceful = Request-GracefulShutdown -P $Port -TimeoutSec $GracefulTimeoutSec
-            } catch {
-                $graceful = $false
-            }
-            if ($graceful) {
-                Write-Host '   shutdown curat: store-urile sunt pe disc, procesul a iesit singur' -ForegroundColor Green
+            if ($pm2App) {
+                $flushState = Invoke-PrepareShutdown -P $Port
+                if ($flushState -eq 'ok') {
+                    Write-Host '   flush store-uri pe disc: ok' -ForegroundColor Green
+                } elseif ($flushState -eq 'already-restarting') {
+                    Write-Host '   flush store-uri deja declansat de server' -ForegroundColor DarkGray
+                }
             } else {
-                Write-Host ('   fara shutdown curat in {0}s - trec la oprire fortata (datele sunt in backup)' -f $GracefulTimeoutSec) -ForegroundColor Yellow
+                $graceful = $false
+                try {
+                    $graceful = Request-GracefulShutdown -P $Port -TimeoutSec $GracefulTimeoutSec
+                } catch {
+                    $graceful = $false
+                }
+                if ($graceful) {
+                    Write-Host '   shutdown curat: store-urile sunt pe disc, procesul a iesit singur' -ForegroundColor Green
+                } else {
+                    Write-Host ('   fara shutdown curat in {0}s - trec la oprire fortata (datele sunt in backup)' -f $GracefulTimeoutSec) -ForegroundColor Yellow
+                }
             }
+        }
+
+        # Daca a ramas o intrare PM2 ('tradebot') din configurarea anterioara, o scoatem ca sa nu
+        # reporneasca automat dist/server.cjs peste portul 3000 cand oprim procesul.
+        if ($pm2App) {
+            Write-Host ("   elimin intrarea PM2 ramasa ({0}) ca sa revenim curat la npm run dev" -f $Pm2AppName) -ForegroundColor Yellow
+            [void](Invoke-Pm2 -Pm2Runner $pm2Runner -Args @('delete', $Pm2AppName) -TimeoutSec $Pm2TimeoutSec)
+            [void](Invoke-Pm2 -Pm2Runner $pm2Runner -Args @('save') -TimeoutSec 15)
         }
 
         Stop-StrayProcesses -P $Port -RepoRoot $root
@@ -790,24 +810,32 @@ if ($usePm2Mode) {
 }
 
 # ------------------------------------------------------------------ 2. build (PM2 dist/server.cjs)
-$ecosystemCjs = Join-Path $root 'ecosystem.config.cjs'
-$ecosystemJs = Join-Path $root 'ecosystem.config.js'
-$ecosystemPath = if (Test-Path $ecosystemCjs) { $ecosystemCjs } else { $ecosystemJs }
-$needsBuild = $false
-if ($usePm2Mode -and -not $NoBuild) {
+$distServerFile = Join-Path $root 'dist\server.cjs'
+$distIndexFile = Join-Path $root 'dist\index.html'
+$expectDist = $false
+if ($usePm2Mode) {
     if ($pm2App -and $pm2App.RunsDistServer) {
-        $needsBuild = $true
-    } elseif (-not $pm2App -and (Test-Path $ecosystemPath)) {
+        $expectDist = $true
+    } elseif ($ecosystemPath) {
         $ecoText = Get-Content -LiteralPath $ecosystemPath -Raw -ErrorAction SilentlyContinue
-        if ($ecoText -match 'dist[/\\]server\.cjs') { $needsBuild = $true }
+        if ($ecoText -match 'dist[/\\]server\.cjs') { $expectDist = $true }
+    } elseif (-not $pm2App) {
+        $expectDist = $true
     }
 }
 
+$distMissing = (-not (Test-Path $distServerFile)) -or (-not (Test-Path $distIndexFile))
+$needsBuild = $expectDist -and ((-not $NoBuild) -or $distMissing)
+
 if ($needsBuild) {
     Write-Host ''
-    Write-Host '2. construiesc bundle-ul de productie (npm run build)' -ForegroundColor Cyan
+    if ($NoBuild -and $distMissing) {
+        Write-Host '2. dist/server.cjs lipseste chiar daca s-a cerut -NoBuild -> rulez npm run build' -ForegroundColor Yellow
+    } else {
+        Write-Host '2. construiesc bundle-ul de productie (npm run build)' -ForegroundColor Cyan
+    }
     $buildRes = Invoke-Npm -NpmRunner $npmRunner -Args @('run', 'build') -TimeoutSec $BuildTimeoutSec
-    if ($buildRes.TimedOut -or $buildRes.ExitCode -ne 0) {
+    if ($buildRes.TimedOut -or $buildRes.ExitCode -ne 0 -or -not (Test-Path $distServerFile)) {
         Write-Host ("   ESEC npm run build (exit={0}, timeout={1}). Nu repornesc PM2 peste un build stricat." -f $buildRes.ExitCode, $buildRes.TimedOut) -ForegroundColor Red
         Show-LinesTail -Text $buildRes.StdOut -Lines 20 -Color 'DarkGray'
         Show-LinesTail -Text $buildRes.StdErr -Lines 20 -Color 'DarkRed'
@@ -816,7 +844,7 @@ if ($needsBuild) {
     Write-Host '   npm run build: ok' -ForegroundColor Green
 } elseif ($usePm2Mode -and $NoBuild) {
     Write-Host ''
-    Write-Host '2. npm run build sarit (-NoBuild)' -ForegroundColor Yellow
+    Write-Host '2. npm run build sarit (-NoBuild; dist/server.cjs prezent)' -ForegroundColor DarkGray
 }
 
 # ------------------------------------------------------------------ 3. pornire
@@ -829,16 +857,25 @@ if ($usePm2Mode) {
 
     $pm2StartRes = $null
     if ($pm2App) {
-        $pm2StartRes = Invoke-Pm2 -Pm2Runner $pm2Runner -Args @('restart', $Pm2AppName, '--update-env') -TimeoutSec $Pm2TimeoutSec
-        if ($pm2StartRes.ExitCode -ne 0 -or $pm2StartRes.TimedOut) {
-            Write-Host '   pm2 restart a esuat, incerc pm2 start...' -ForegroundColor Yellow
-            $pm2StartRes = Invoke-Pm2 -Pm2Runner $pm2Runner -Args @('start', $Pm2AppName, '--update-env') -TimeoutSec $Pm2TimeoutSec
+        if (-not $pm2App.RunsDistServer -and $ecosystemPath) {
+            Write-Host '   proces PM2 anterior nu rula dist/server.cjs -> reincarc din ecosystem.config.cjs' -ForegroundColor Yellow
+            [void](Invoke-Pm2 -Pm2Runner $pm2Runner -Args @('delete', $Pm2AppName) -TimeoutSec $Pm2TimeoutSec)
+            $pm2StartRes = Invoke-Pm2 -Pm2Runner $pm2Runner -Args @('start', $ecosystemPath, '--only', $Pm2AppName, '--update-env') -TimeoutSec $Pm2TimeoutSec
+        } else {
+            $pm2StartRes = Invoke-Pm2 -Pm2Runner $pm2Runner -Args @('restart', $Pm2AppName, '--update-env') -TimeoutSec $Pm2TimeoutSec
+            if ($pm2StartRes.ExitCode -ne 0 -or $pm2StartRes.TimedOut) {
+                Write-Host '   pm2 restart a esuat, incerc pm2 start...' -ForegroundColor Yellow
+                if ($ecosystemPath) {
+                    $pm2StartRes = Invoke-Pm2 -Pm2Runner $pm2Runner -Args @('start', $ecosystemPath, '--only', $Pm2AppName, '--update-env') -TimeoutSec $Pm2TimeoutSec
+                } else {
+                    $pm2StartRes = Invoke-Pm2 -Pm2Runner $pm2Runner -Args @('start', $Pm2AppName, '--update-env') -TimeoutSec $Pm2TimeoutSec
+                }
+            }
         }
-    } elseif (Test-Path $ecosystemPath) {
+    } elseif ($ecosystemPath) {
         $pm2StartRes = Invoke-Pm2 -Pm2Runner $pm2Runner -Args @('start', $ecosystemPath, '--only', $Pm2AppName, '--update-env') -TimeoutSec $Pm2TimeoutSec
     } else {
-        $distServer = Join-Path $root 'dist\server.cjs'
-        $pm2StartRes = Invoke-Pm2 -Pm2Runner $pm2Runner -Args @('start', $distServer, '--name', $Pm2AppName, '--update-env') -TimeoutSec $Pm2TimeoutSec
+        $pm2StartRes = Invoke-Pm2 -Pm2Runner $pm2Runner -Args @('start', $distServerFile, '--name', $Pm2AppName, '--update-env') -TimeoutSec $Pm2TimeoutSec
     }
 
     if ($pm2StartRes.TimedOut -or $pm2StartRes.ExitCode -ne 0) {
@@ -848,7 +885,17 @@ if ($usePm2Mode) {
         exit 1
     }
 
+    Start-Sleep -Milliseconds 500
     $pm2AppAfter = Get-Pm2AppInfo -Pm2Runner $pm2Runner -AppName $Pm2AppName -RepoRoot $root
+    if ($pm2AppAfter -and ($pm2AppAfter.Status -eq 'stopped' -or $pm2AppAfter.Status -eq 'errored') -and $ecosystemPath) {
+        Write-Host ("   PM2 status={0}, incerc start curat din ecosystem.config.cjs..." -f $pm2AppAfter.Status) -ForegroundColor Yellow
+        $pm2StartRes = Invoke-Pm2 -Pm2Runner $pm2Runner -Args @('start', $ecosystemPath, '--only', $Pm2AppName, '--update-env') -TimeoutSec $Pm2TimeoutSec
+        Start-Sleep -Milliseconds 500
+        $pm2AppAfter = Get-Pm2AppInfo -Pm2Runner $pm2Runner -AppName $Pm2AppName -RepoRoot $root
+    }
+
+    [void](Invoke-Pm2 -Pm2Runner $pm2Runner -Args @('save') -TimeoutSec 15)
+
     if ($pm2AppAfter) {
         if ($pm2AppAfter.OutLog) { $outLog = $pm2AppAfter.OutLog }
         if ($pm2AppAfter.ErrLog) { $errLog = $pm2AppAfter.ErrLog }
