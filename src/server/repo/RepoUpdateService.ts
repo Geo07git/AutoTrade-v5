@@ -1,7 +1,7 @@
 import { spawn } from 'child_process';
 import fs from 'fs';
 import path from 'path';
-import { deriveRepoUpdateDecision, isRuntimePath, RepoUpdateDecision } from './repoUpdateLogic';
+import { deriveRepoUpdateDecision, isRuntimePath, RepoUpdateDecision, shouldReleaseSync } from './repoUpdateLogic';
 
 /**
  * "Did origin move?" - answered on a schedule, by the server itself.
@@ -253,16 +253,7 @@ export class RepoUpdateService {
         return fallback as RepoUpdateStatus;
       })
       .then((next) => {
-        // Clear the in-flight flag as soon as the evidence says the sync is over: nothing left to
-        // pull (a docs-only pull never restarts the process) or the backstop elapsed (a failed
-        // launch must not lock the feature out forever).
-        if (
-          this.syncing &&
-          ((next.ok && next.behind === 0 && !next.stale) || Date.now() - this.syncingSince > SYNC_BACKSTOP_MS)
-        ) {
-          this.syncing = false;
-          this.syncingSince = 0;
-        }
+        this.releaseSyncIfFinished(next);
         this.status = { ...next, checking: false, nextCheckAt: Date.now() + this.intervalMs };
         this.inFlight = undefined;
         return this.getStatus();
@@ -279,6 +270,28 @@ export class RepoUpdateService {
   markSyncing(value: boolean): void {
     this.syncing = value;
     this.syncingSince = value ? Date.now() : 0;
+  }
+
+  /**
+   * Releases the "a sync is running" latch once the sync can no longer be running.
+   *
+   * THE BUG THIS FIXES
+   *   The flag used to be cleared only on a SUCCESSFUL check that found nothing left to pull. A
+   *   failed `git fetch` (offline, DNS, a stray host-key warning, a locked `.git`) is exactly the
+   *   case where the script did NOT run - and it left the latch set, so every later click got
+   *   `409 O sincronizare este deja in curs` for the full 10-minute backstop while nothing was
+   *   running. The operator saw a desk that refused to sync because of a sync that never existed.
+   *
+   * A check that could not read origin is therefore terminal for the flag: we have no evidence a
+   * sync is in flight, and refusing to retry is strictly worse than allowing one.
+   */
+  private releaseSyncIfFinished(next: RepoUpdateStatus): void {
+    if (!this.syncing) return;
+    const backstopElapsed = Date.now() - this.syncingSince > SYNC_BACKSTOP_MS;
+    if (shouldReleaseSync({ ok: next.ok, behind: next.behind, stale: next.stale, backstopElapsed })) {
+      this.syncing = false;
+      this.syncingSince = 0;
+    }
   }
 
   getRepoRoot(): string {
@@ -339,7 +352,14 @@ export class RepoUpdateService {
     const fetchRes = await runGit(['fetch', 'origin', '--prune'], this.repoRoot, GIT_TIMEOUT_MS);
     if (fetchRes.code !== 0) {
       const rawErr = (fetchRes.stderr || fetchRes.stdout || 'git fetch a esuat.').trim().slice(0, 400);
-      const isHostKeyErr = /Host key verification failed/i.test(rawErr);
+      // `Host key verification failed` only means something for an SSH remote. This repo's origin
+      // is HTTPS, so git can print that text on stderr while failing for an unrelated reason (a
+      // stale GIT_SSH_COMMAND in the environment, a global core.sshCommand, a proxy). Blaming
+      // known_hosts there sends the operator hunting the wrong thing, so ask the remote first.
+      const urlRes = await runGit(['remote', 'get-url', 'origin'], this.repoRoot, 8_000);
+      const originUrl = urlRes.code === 0 ? urlRes.stdout.trim() : '';
+      const isSshRemote = /^(ssh:\/\/|[\w.-]+@)/.test(originUrl);
+      const isHostKeyErr = isSshRemote && /Host key verification failed/i.test(rawErr);
       return {
         ...base,
         isRepo: true,

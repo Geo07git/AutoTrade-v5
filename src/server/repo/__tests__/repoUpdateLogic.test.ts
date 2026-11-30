@@ -9,7 +9,12 @@
 
 import fs from 'fs';
 import path from 'path';
-import { deriveRepoUpdateDecision, isRuntimePath, RepoUpdateInputs } from '../repoUpdateLogic';
+import {
+  deriveRepoUpdateDecision,
+  isRuntimePath,
+  RepoUpdateInputs,
+  shouldReleaseSync,
+} from '../repoUpdateLogic';
 
 const eq = (actual: unknown, expected: unknown, msg: string): void => {
   if (actual !== expected) {
@@ -126,6 +131,50 @@ test('runtime path detection matches scripts/sync-repo.ps1', () => {
   eq(isRuntimePath('README.md'), false, 'docs are not runtime');
   eq(isRuntimePath('scripts/restart-app.ps1'), false, 'repo tooling is not runtime');
   eq(isRuntimePath('.github/workflows/deploy.yml'), false, 'workflow config is not runtime');
+});
+
+test('a FAILED check releases the sync latch (the "sync in curs" lockout)', () => {
+  // The reported bug: sync clicked, `git fetch` could not reach origin, the script never ran -
+  // and the latch stayed set, so every retry got 409 for the whole 10-minute backstop while
+  // nothing was running. No evidence of a running sync must never block a retry.
+  eq(
+    shouldReleaseSync({ ok: false, behind: 0, stale: false, backstopElapsed: false }),
+    true,
+    'a check that cannot read origin is terminal for the latch'
+  );
+  eq(
+    shouldReleaseSync({ ok: false, behind: 5, stale: true, backstopElapsed: false }),
+    true,
+    'even with a known-behind answer, a failed check means no sync is running'
+  );
+});
+
+test('the sync latch stays set while a sync could still be running', () => {
+  // Sanity in the other direction: a healthy check that still has work to pull must NOT free the
+  // latch, otherwise a second click could start a second sync over the first one.
+  eq(
+    shouldReleaseSync({ ok: true, behind: 2, stale: false, backstopElapsed: false }),
+    false,
+    'origin still has commits: the first sync may still be working on them'
+  );
+  eq(
+    shouldReleaseSync({ ok: true, behind: 0, stale: true, backstopElapsed: false }),
+    false,
+    'disk is newer than the process: the restart half of the sync is still pending'
+  );
+});
+
+test('the sync latch is released when there is nothing left to do', () => {
+  eq(
+    shouldReleaseSync({ ok: true, behind: 0, stale: false, backstopElapsed: false }),
+    true,
+    'caught up and not stale: the sync finished (a docs-only pull never restarts)'
+  );
+  eq(
+    shouldReleaseSync({ ok: true, behind: 3, stale: true, backstopElapsed: true }),
+    true,
+    'the backstop must always win: a stuck flag cannot lock the feature out forever'
+  );
 });
 
 test('PowerShell scripts do not shadow reserved automatic variable $args', () => {

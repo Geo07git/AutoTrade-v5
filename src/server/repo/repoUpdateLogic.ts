@@ -52,6 +52,39 @@ export function isRuntimePath(filePath: string): boolean {
   return RUNTIME_PATTERNS.some((re) => re.test(filePath));
 }
 
+/**
+ * Facts available AFTER a check, used to decide whether the "sync in progress" latch may be
+ * released. Nothing here is about what to pull - it is about whether a sync can still be running.
+ */
+export interface SyncLatchInputs {
+  /** The check itself succeeded (git answered about origin). */
+  ok: boolean;
+  /** Commits on origin that HEAD does not have. */
+  behind: number;
+  /** Disk has runtime code the running process never loaded. */
+  stale: boolean;
+  /** The hard backstop since the click elapsed. */
+  backstopElapsed: boolean;
+}
+
+/**
+ * True when the "a sync is running" flag must be released.
+ *
+ * The flag is set on a click and cleared only here. It used to be cleared solely on a SUCCESSFUL
+ * check with nothing left to pull, which is wrong in the failure case that matters most: when
+ * `git fetch` cannot reach origin (offline, DNS, a stray host-key warning), the sync script never
+ * ran - yet the latch stayed set and every retry got "O sincronizare este deja in curs" for the
+ * whole backstop window while nothing was actually running.
+ *
+ * A check that cannot read origin is therefore terminal: there is no evidence of a sync in
+ * flight, and refusing to retry is strictly worse than allowing one.
+ */
+export function shouldReleaseSync(inputs: SyncLatchInputs): boolean {
+  if (!inputs.ok) return true;
+  if (inputs.backstopElapsed) return true;
+  return inputs.behind === 0 && !inputs.stale;
+}
+
 export function deriveRepoUpdateDecision(inputs: RepoUpdateInputs): RepoUpdateDecision {
   const restartRequired = inputs.incomingFiles.some(isRuntimePath);
 
