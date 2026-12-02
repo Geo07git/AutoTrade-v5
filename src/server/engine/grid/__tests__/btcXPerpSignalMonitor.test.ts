@@ -34,7 +34,17 @@ import {
   isXPerpInstrumentForAsset,
   resolveRecommendedDirection,
 } from '../BtcXPerpSignalMonitor';
-import type { Kline } from '../../../../shared/types';
+import {
+  classifyMarketRegimeWithHysteresis,
+  computeAttributionSummary,
+  computeBotUnitEconomics,
+  computePortfolioCorrelationAndExposure,
+  computePreTradeUnitEconomics,
+  computeSlStressTest,
+  detectUtcMarketSession,
+  evaluateVolatilityRegime,
+} from '../xPerpAnalytics';
+import type { BtcMonitoredBot, Kline, XPerpActiveBotEntry } from '../../../../shared/types';
 
 const tests: { name: string; fn: () => void | Promise<void> }[] = [];
 const test = (name: string, fn: () => void | Promise<void>): void => {
@@ -1751,6 +1761,470 @@ test('trailingTp fallbacks: survives amend failure on _UM_XPERP and falls back t
     const s2 = await monitor.syncMonitoredBots();
     eq(closePosCalls, 1, 'falls back to closeNativeContractGridPosition when stop-order-algo fails');
     eq(s2.activeBots[0].trailingTp?.status, 'CLOSED', 'marks trailingTp CLOSED after fallback');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 14. Volatility Regime & UTC Session Analysis
+// ---------------------------------------------------------------------------
+test('volatility regime: computes 10d ATR percentile, 15m flash spike UNFAVORABLE, and same-hour sessionVolRatio', () => {
+  const baseTs = Date.UTC(2026, 10, 10, 14, 0, 0); // Tuesday 14:00 UTC -> US_OPEN
+  const { sessionLabel, sessionUtcHour } = detectUtcMarketSession(baseTs);
+  eq(sessionLabel, 'US_OPEN', 'detects US_OPEN at 14:00 UTC weekday');
+  eq(sessionUtcHour, 14, 'returns UTC hour 14');
+
+  const klines1h: Kline[] = [];
+  for (let i = 0; i < 240; i++) {
+    const close = 90000 + Math.sin(i / 8) * 200;
+    const spread = 160 + (i % 5) * 85; // TR% spans ~0.35% .. ~1.11% -> median ~0.60%
+    klines1h.push({
+      timestamp: baseTs - (239 - i) * 3600_000,
+      open: close,
+      high: close + spread,
+      low: close - spread,
+      close,
+      volume: 1000,
+    });
+  }
+  const klines15m: Kline[] = [];
+  for (let i = 0; i < 60; i++) {
+    const close = 90000 + Math.sin(i / 4) * 80;
+    const isLast = i === 59;
+    klines15m.push({
+      timestamp: baseTs - (59 - i) * 900_000,
+      open: close,
+      high: isLast ? close * 1.022 : close + 90,
+      low: isLast ? close * 0.985 : close - 90,
+      close,
+      volume: 400,
+    });
+  }
+
+  const normalAssess = evaluateVolatilityRegime({
+    klines1h,
+    klines15m: klines15m.slice(0, -1), // without flash spike
+    atr1hPct: 0.49,
+    atr15mPct: 0.22,
+    highVolAtrPct: 1.6,
+    nowMs: baseTs,
+  });
+  ok(normalAssess.atr1hPercentile !== null, 'computes 10d ATR percentile');
+  ok(normalAssess.sessionVolRatio !== null && normalAssess.sessionSampleCount >= 6, 'computes same-hour UTC sessionVolRatio');
+  eq(normalAssess.gridSuitability, 'OPTIMAL', 'balanced volatility is OPTIMAL for Grid');
+
+  const spikeAssess = evaluateVolatilityRegime({
+    klines1h,
+    klines15m, // includes huge 3.7% 15m spike bar
+    atr1hPct: 2.1,
+    atr15mPct: 0.55,
+    highVolAtrPct: 1.6,
+    nowMs: baseTs,
+  });
+  eq(spikeAssess.regime, 'EXTREME', 'detects EXTREME volatility on 15m flash spike + elevated ATR');
+  eq(spikeAssess.abnormalVolatility, true, 'flags abnormalVolatility on flash spike');
+  eq(spikeAssess.gridSuitability, 'UNFAVORABLE', 'marks EXTREME flash spike UNFAVORABLE for Grid');
+});
+
+// ---------------------------------------------------------------------------
+// 15. Market Regime MTF, Hysteresis & Contradiction Resolution
+// ---------------------------------------------------------------------------
+test('market regime: applies 2-cycle hysteresis and resolves directional contradiction in SIDEWAYS', () => {
+  const klines4h = makeOscillatingBtcKlines(60, 90000);
+  const normalVol = evaluateVolatilityRegime({
+    klines1h: makeOscillatingBtcKlines(180, 90000),
+    klines15m: makeOscillatingBtcKlines(60, 90000),
+    atr1hPct: 0.65,
+    atr15mPct: 0.3,
+    highVolAtrPct: 1.8,
+  });
+
+  // 1) SIDEWAYS market should resolve Long Grid contradiction -> Neutral Grid
+  const sidewaysRes = classifyMarketRegimeWithHysteresis({
+    klines4h,
+    ema20_1h: 90000,
+    ema50_1h: 90020,
+    ema20_4h: 90000,
+    ema50_4h: 90010,
+    structure1h: 'RANGE',
+    structure4h: 'RANGE',
+    adx1h: 15,
+    choppiness1h: 61,
+    efficiencyRatio1h: 0.16,
+    liveDirectionalBias: 1.2,
+    recommendedBotType: 'Long Grid',
+    direction: 'LONG',
+    volatility: normalVol,
+  });
+  eq(sidewaysRes.assessment.regime, 'SIDEWAYS', 'classifies choppy low-ADX market as SIDEWAYS');
+  eq(sidewaysRes.assessment.contradictionResolved, true, 'flags contradiction between SIDEWAYS and Long Grid');
+  eq(sidewaysRes.resolvedBotType, 'Neutral Grid', 'overrides Long Grid to Neutral Grid in SIDEWAYS');
+
+  // 2) Marginal BULLISH_TREND bar 1 -> held at SIDEWAYS by hysteresis
+  const bar1 = classifyMarketRegimeWithHysteresis({
+    klines4h,
+    ema20_1h: 90600,
+    ema50_1h: 90000,
+    ema20_4h: 90500,
+    ema50_4h: 90000,
+    structure1h: 'BULLISH_HH_HL',
+    structure4h: 'BULLISH_HH_HL',
+    adx1h: 24,
+    choppiness1h: 44,
+    efficiencyRatio1h: 0.42,
+    liveDirectionalBias: 2.3,
+    recommendedBotType: 'Short Grid',
+    direction: 'LONG',
+    volatility: normalVol,
+    prevHysteresis: sidewaysRes.nextHysteresis,
+  });
+  eq(bar1.assessment.rawRegime, 'BULLISH_TREND', 'rawRegime sees BULLISH_TREND');
+  eq(bar1.assessment.regime, 'SIDEWAYS', 'hysteresis holds SIDEWAYS on 1st marginal shift');
+  eq(bar1.assessment.hysteresisApplied, true, 'sets hysteresisApplied=true on 1st confirmation bar');
+
+  // 3) Marginal BULLISH_TREND bar 2 -> switches cleanly and resolves Short Grid contradiction -> Long Grid
+  const bar2 = classifyMarketRegimeWithHysteresis({
+    klines4h,
+    ema20_1h: 90700,
+    ema50_1h: 90000,
+    ema20_4h: 90600,
+    ema50_4h: 90000,
+    structure1h: 'BULLISH_HH_HL',
+    structure4h: 'BULLISH_HH_HL',
+    adx1h: 24,
+    choppiness1h: 43,
+    efficiencyRatio1h: 0.45,
+    liveDirectionalBias: 2.4,
+    recommendedBotType: 'Short Grid',
+    direction: 'LONG',
+    volatility: normalVol,
+    prevHysteresis: bar1.nextHysteresis,
+  });
+  eq(bar2.assessment.regime, 'BULLISH_TREND', 'switches to BULLISH_TREND on 2nd consecutive bar');
+  eq(bar2.assessment.contradictionResolved, true, 'resolves Short Grid contradiction in BULLISH_TREND');
+  eq(bar2.resolvedBotType, 'Long Grid', 'aligns contradictory Short Grid to Long Grid');
+});
+
+// ---------------------------------------------------------------------------
+// 16. Pre-Trade SL + ATR Stress Test & Unit Economics
+// ---------------------------------------------------------------------------
+test('stress test & pre-trade unit economics: estimates worst-case loss, liq distance, 15m ATR SL noise, and break-even cycles', () => {
+  const stress = computeSlStressTest({
+    asset: 'BTC',
+    currentPrice: 90000,
+    minPx: 89500,
+    maxPx: 90500,
+    gridNum: 10,
+    botType: 'Long Grid',
+    openPositionOnCreation: true,
+    marginUSD: 100,
+    leverage: 10,
+    atr1hPct: 0.85,
+    atr15mPct: 0.42,
+  });
+  eq(stress.simulatedNotionalUSD, 1000, 'computes simulated notional = margin * leverage');
+  eq(stress.worstCaseDirection, 'DOWN_TO_MIN', 'worst-case for Long Grid is DOWN_TO_MIN');
+  ok(stress.lossAtMinPxUSD > 0 && stress.worstCaseLossPct > 0, 'simulates positive boundary loss USD/%');
+  ok(stress.estimatedLiqPx !== null && stress.estimatedLiqPx < 90000, 'estimates liquidation price below current for Long');
+  ok(stress.liqDistancePct !== null && stress.liqDistancePct > 5, 'estimates realistic ~9.9% liq distance at 10x');
+  eq(stress.fixedSl25MovePct, 0.25, '2.5% margin SL at 10x corresponds to 0.25% price move');
+  eq(stress.slInside15mAtrNoise, true, 'flags 0.25% move < 1.15 * 0.42% 15m ATR noise');
+  ok(stress.recommendedSlPct >= 7.5, 'calibrates ATR SL % above 2.5% noise threshold');
+  ok(stress.limitations.length >= 3, 'explicitly documents MMR tier, path-dependence, and 15m noise limitations');
+
+  const econ = computePreTradeUnitEconomics({
+    currentPrice: 90000,
+    gridStepUSD: 100,
+    gridNum: 10,
+    marginUSD: 100,
+    leverage: 10,
+    makerFeeRate: 0.0002,
+    takerFeeRate: 0.0005,
+    spreadBps: 1.5,
+    fundingRate8hPct: 0.01,
+    botType: 'Long Grid',
+  });
+  ok(econ.gridStepPct > 0.1, 'computes grid step % (~0.111%)');
+  eq(econ.roundTripMakerFeePct, 0.04, 'round-trip maker fee = 0.04%');
+  ok(econ.netCapturePerCyclePct > 0.05 && econ.netCapturePerCycleUSD > 0, 'positive net capture per grid cycle');
+  ok(econ.breakEvenCyclesForTp5 !== null && econ.breakEvenCyclesForTp5 > 10, 'calculates cycles needed for +5% TP');
+  ok(econ.projectedDailyFundingUSD < 0, 'Long Grid pays positive funding rate');
+});
+
+// ---------------------------------------------------------------------------
+// 17. Active Bot Unit Economics, Realized vs Floating & Stagnation
+// ---------------------------------------------------------------------------
+test('bot unit economics: separates realized vs floating PnL, funding drag %, and 120m stagnation', () => {
+  const now = Date.now();
+  const bot: BtcMonitoredBot = {
+    algoId: 'unit-econ-bot-1',
+    instId: 'ETH-USD_UM_XPERP-310530',
+    direction: 'long',
+    state: 'running',
+    currentPx: 3000,
+    minPx: 2900,
+    maxPx: 3100,
+    gridNum: 10,
+    lever: 5,
+    actualLever: 5,
+    investedMarginUSD: 100,
+    tpMarginPct: 5,
+    slMarginPct: 2.5,
+    totalPnlUSD: 3.1,
+    totalPnlPct: 3.1,
+    gridProfitUSD: 4.0,
+    floatProfitUSD: -0.9,
+    feeUSD: -0.4,
+    fundingFeeUSD: -0.8,
+    arbitrageNum: 12,
+    bandPositionPct: 50,
+    tpProgressPct: 62,
+    slProgressPct: 0,
+    cTime: now - 6 * 3600_000, // 6h running
+    uTime: now,
+  };
+
+  const ue = computeBotUnitEconomics({
+    bot,
+    stagnantSinceMs: now - 150 * 60_000, // 150 min without arb
+    fundingRate8hPct: 0.015,
+    nowMs: now,
+  });
+  eq(ue.realizedGridProfitUSD, 4, 'separates realized grid profit');
+  eq(ue.floatingUnpairedUSD, -0.9, 'separates floating unpaired PnL');
+  eq(ue.feesAndFundingUSD, -1.2, 'combines trading fee + funding fee');
+  eq(ue.fundingDragPctOfGridProfit, 20, 'funding drag = 0.8 / 4.0 = 20% of grid profit');
+  eq(ue.feeDragPctOfGridProfit, 10, 'fee drag = 0.4 / 4.0 = 10% of grid profit');
+  eq(ue.arbitragePerHour, 2, '12 arbitrages / 6h = 2.0 arb/h');
+  eq(ue.stagnantMinutes, 150, 'tracks 150 stagnant minutes');
+  eq(ue.isStagnant, true, 'marks bot stagnant when >= 120 min without arbitrage');
+});
+
+// ---------------------------------------------------------------------------
+// 18. Portfolio Correlation (4H / 24H / 7D) & Cumulative Exposure
+// ---------------------------------------------------------------------------
+test('portfolio risk: computes synchronized 4H/24H/7D Pearson correlations and same-direction exposure alerts', () => {
+  const now = Date.UTC(2026, 10, 20, 12, 0, 0);
+  const btc15m: Kline[] = [];
+  const eth15m: Kline[] = [];
+  const zec15m: Kline[] = [];
+  for (let i = 0; i < 120; i++) {
+    const ts = now - (119 - i) * 900_000;
+    const r = Math.sin(i / 5) * 0.01 + (i % 7 === 0 ? 0.008 : -0.002);
+    const prevBtc = i === 0 ? 90000 : btc15m[i - 1].close;
+    const prevEth = i === 0 ? 3000 : eth15m[i - 1].close;
+    const prevZec = i === 0 ? 45 : zec15m[i - 1].close;
+    btc15m.push({ timestamp: ts, open: prevBtc, high: prevBtc, low: prevBtc, close: prevBtc * (1 + r), volume: 100 });
+    eth15m.push({ timestamp: ts, open: prevEth, high: prevEth, low: prevEth, close: prevEth * (1 + r * 0.98 + 0.0001 * ((i % 3) - 1)), volume: 100 });
+    // Decoupled/inverse series for ZEC
+    zec15m.push({ timestamp: ts, open: prevZec, high: prevZec, low: prevZec, close: prevZec * (1 - r * 0.7 + Math.cos(i) * 0.004), volume: 100 });
+  }
+
+  const btc1h: Kline[] = [];
+  const eth1h: Kline[] = [];
+  const zec1h: Kline[] = [];
+  for (let i = 0; i < 200; i++) {
+    const ts = now - (199 - i) * 3600_000;
+    const r = Math.sin(i / 6) * 0.015 + (i % 5 === 0 ? 0.006 : -0.001);
+    const prevBtc = i === 0 ? 88000 : btc1h[i - 1].close;
+    const prevEth = i === 0 ? 2900 : eth1h[i - 1].close;
+    const prevZec = i === 0 ? 44 : zec1h[i - 1].close;
+    btc1h.push({ timestamp: ts, open: prevBtc, high: prevBtc, low: prevBtc, close: prevBtc * (1 + r), volume: 200 });
+    eth1h.push({ timestamp: ts, open: prevEth, high: prevEth, low: prevEth, close: prevEth * (1 + r * 0.95), volume: 200 });
+    zec1h.push({ timestamp: ts, open: prevZec, high: prevZec, low: prevZec, close: prevZec * (1 - r * 0.5 + Math.cos(i) * 0.005), volume: 200 });
+  }
+
+  const activeBots: XPerpActiveBotEntry[] = [
+    {
+      asset: 'BTC',
+      displayInstrument: 'BTC-USD UM X-PERP',
+      instId: 'BTC-USD_UM_XPERP-310530',
+      algoId: 'b1',
+      direction: 'long',
+      state: 'running',
+      currentPx: 89500,
+      minPx: 89000,
+      maxPx: 90000,
+      gridNum: 10,
+      lever: 5,
+      investedMarginUSD: 100,
+      tpMarginPct: 5,
+      slMarginPct: 2.5,
+      totalPnlUSD: 1,
+      totalPnlPct: 1,
+      gridProfitUSD: 1,
+      floatProfitUSD: 0,
+      arbitrageNum: 2,
+      bandPositionPct: 50,
+      tpProgressPct: 20,
+      slProgressPct: 0,
+      cTime: now - 3600_000,
+      uTime: now,
+    },
+    {
+      asset: 'ETH',
+      displayInstrument: 'ETH-USD UM X-PERP',
+      instId: 'ETH-USD_UM_XPERP-310530',
+      algoId: 'b2',
+      direction: 'long',
+      state: 'running',
+      currentPx: 3000,
+      minPx: 2950,
+      maxPx: 3050,
+      gridNum: 10,
+      lever: 5,
+      investedMarginUSD: 80,
+      tpMarginPct: 5,
+      slMarginPct: 2.5,
+      totalPnlUSD: 0.5,
+      totalPnlPct: 0.6,
+      gridProfitUSD: 0.5,
+      floatProfitUSD: 0,
+      arbitrageNum: 1,
+      bandPositionPct: 50,
+      tpProgressPct: 12,
+      slProgressPct: 0,
+      cTime: now - 3600_000,
+      uTime: now,
+    },
+  ];
+
+  const risk = computePortfolioCorrelationAndExposure({
+    klinesByAsset: {
+      BTC: { klines15m: btc15m, klines1h: btc1h },
+      ETH: { klines15m: eth15m, klines1h: eth1h },
+      ZEC: { klines15m: zec15m, klines1h: zec1h },
+    },
+    activeBots,
+    nowMs: now,
+  });
+
+  const btcEth = risk.pairs.find((p) => p.pair === 'BTC-ETH')!;
+  const btcZec = risk.pairs.find((p) => p.pair === 'BTC-ZEC')!;
+  ok((btcEth.corr4h ?? 0) > 0.9 && (btcEth.corr24h ?? 0) > 0.9 && (btcEth.corr7d ?? 0) > 0.9, 'detects high BTC-ETH correlation across 4H, 24H, and 7D');
+  eq(btcEth.riskFlag, 'HIGH_CORR', 'flags BTC-ETH as HIGH_CORR');
+  ok((btcZec.corr24h ?? 1) < 0.2, 'detects low/negative correlation for decoupled ZEC');
+  eq(risk.exposure.longNotionalUSD, 900, 'accumulates $500 BTC + $400 ETH long notional = $900');
+  eq(risk.exposure.netDeltaPctOfGross, 100, '100% directional LONG concentration');
+  ok(risk.concentrationWarnings.length >= 1, 'emits directional concentration warning');
+  ok(risk.diversificationAlerts.some((a) => a.includes('BTC-ETH') && a.includes('insuficientă')), 'flags insufficient diversification for concurrent same-direction BTC+ETH bots');
+});
+
+// ---------------------------------------------------------------------------
+// 19. Post-Trade Attribution (>40 archive retention + Entry Context + Summary)
+// ---------------------------------------------------------------------------
+test('post-trade attribution: captures MATCHED_AT_OPEN context, retains >40 records in archive, and aggregates Win Rate / Profit Factor', async () => {
+  const dir = makeTempDir();
+  try {
+    const klines1h = makeOscillatingBtcKlines(200, 90000);
+    const klines15m = makeOscillatingBtcKlines(120, 90000);
+    const klines4h = makeOscillatingBtcKlines(80, 90000);
+    const currentPx = klines15m[klines15m.length - 1].close;
+
+    let pendingBots: any[] = [];
+    let historyBots: any[] = [];
+
+    const okxPort: BtcReadOnlyOkxPort = {
+      hasCredentials: () => true,
+      isCredentialsPermanentlyFailed: () => false,
+      resolveLiveInstrumentId: async () => 'BTC-USD_UM_XPERP-310530',
+      getKlines: async (_sym, interval) =>
+        interval === '15m' ? klines15m : interval === '4H' ? klines4h : klines1h,
+      getTickerPrice: async () => currentPx,
+      fetchMarketIntelligenceExtras: async () => ({
+        openInterestUSD: 400_000_000,
+        fundingRatePct: 0.01,
+        nextFundingRatePct: 0.01,
+        orderBookImbalance: 0.05,
+        orderBookDepthUSD: 2_000_000,
+        spreadBps: 1.2,
+      }),
+      getNativeContractGridBots: async (mode) => (mode === 'pending' ? pendingBots : historyBots),
+      getNativeContractGridDetails: async (algoId) =>
+        [...pendingBots, ...historyBots].find((b) => b.algoId === algoId) || null,
+      getFeeRates: () => ({ makerFeeRate: 0.0002, takerFeeRate: 0.0005 }),
+    };
+
+    const monitor = new BtcXPerpSignalMonitor(okxPort, {
+      asset: 'BTC',
+      dataDir: dir,
+    });
+
+    // Run market analysis first so currentSignalSnapshot & marketRegime exist
+    const analysis = await monitor.runMarketAnalysis();
+    ok(analysis.preTradeUnitEconomics !== undefined, 'attaches preTradeUnitEconomics on signal');
+    ok(analysis.slStressTest !== undefined, 'attaches slStressTest on signal');
+    ok(analysis.marketRegime !== undefined, 'attaches marketRegime on signal recommendation');
+    ok(analysis.volatilityRegime !== undefined, 'attaches volatilityRegime on signal recommendation');
+
+    // Open 1 live bot while monitor is watching -> captures MATCHED_AT_OPEN entryContext
+    const openTs = Date.now() - 120_000;
+    const liveBot = {
+      algoId: 'attr-bot-1',
+      instId: 'BTC-USD_UM_XPERP-310530',
+      direction: 'neutral',
+      state: 'running',
+      minPx: String(analysis.minPx),
+      maxPx: String(analysis.maxPx),
+      gridNum: '10',
+      lever: '3',
+      actualLever: '3',
+      investment: '100',
+      tpRatio: '0.05',
+      slRatio: '0.025',
+      totalPnl: '2.5',
+      gridProfit: '3.0',
+      floatProfit: '-0.5',
+      fee: '-0.2',
+      fundingFee: '-0.1',
+      arbitrageNum: '5',
+      cTime: String(openTs),
+      uTime: String(Date.now()),
+    };
+    pendingBots = [liveBot];
+    const sOpen = await monitor.syncMonitoredBots();
+    eq(sOpen.activeBots[0].entryContext?.attributionQuality, 'MATCHED_AT_OPEN', 'captures MATCHED_AT_OPEN entryContext when bot opens');
+
+    // Close attr-bot-1 + populate 44 additional closed bots (45 total > 40 cap of recentClosedBots)
+    pendingBots = [];
+    historyBots = [
+      { ...liveBot, state: 'stopped', totalPnl: '5.1', gridProfit: '5.3', floatProfit: '0', uTime: String(Date.now()) },
+    ];
+    for (let i = 2; i <= 45; i++) {
+      const isWin = i % 3 !== 0;
+      historyBots.push({
+        algoId: `attr-bot-${i}`,
+        instId: 'BTC-USD_UM_XPERP-310530',
+        direction: i % 2 === 0 ? 'long' : 'neutral',
+        state: 'stopped',
+        minPx: '89000',
+        maxPx: '90000',
+        gridNum: '10',
+        lever: '3',
+        investment: '100',
+        totalPnl: isWin ? '4.0' : '-2.5',
+        gridProfit: isWin ? '4.2' : '0.4',
+        floatProfit: '0',
+        fee: '-0.2',
+        fundingFee: '-0.05',
+        arbitrageNum: '8',
+        cTime: String(Date.now() - (i + 2) * 3600_000),
+        uTime: String(Date.now() - i * 3600_000),
+      });
+    }
+
+    await monitor.syncMonitoredBots();
+    const full = monitor.getFullStatus();
+    eq(full.recentClosedBots.length, 40, 'keeps UI recentClosedBots capped at 40');
+    eq(full.attributionRecords.length, 45, 'persists all 45 records (>40) in attributionArchive');
+    eq(full.attributionSummary.totalClosedBots, 45, 'summary covers all 45 closed bots');
+    eq(full.attributionSummary.attributedBotsCount, 1, 'identifies MATCHED_AT_OPEN attributed bot vs historical OKX bots');
+    ok(full.attributionSummary.profitFactor !== null && full.attributionSummary.profitFactor > 1, 'computes Profit Factor > 1');
+
+    // Also validate direct summary aggregation across attributed buckets
+    const synthSummary = computeAttributionSummary(full.attributionRecords);
+    eq(synthSummary.totalClosedBots, 45, 'computeAttributionSummary matches full status total');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

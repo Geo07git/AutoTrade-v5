@@ -20,6 +20,8 @@ import {
   RpiDataState,
   RpiSnapshot,
   XPerpAssetKey,
+  XPerpAttributionRecord,
+  XPerpBotEntryContext,
   XPerpBotLimitStatus,
   XPerpBotTypeRecommendation,
   XPerpLiveEligibilityStatus,
@@ -37,6 +39,15 @@ import {
   efficiencyRatioFromKlines,
   wilderAdx,
 } from './gridRegime';
+import {
+  MarketRegimeHysteresisState,
+  classifyMarketRegimeWithHysteresis,
+  computeAttributionSummary,
+  computeBotUnitEconomics,
+  computePreTradeUnitEconomics,
+  computeSlStressTest,
+  evaluateVolatilityRegime,
+} from './xPerpAnalytics';
 
 export interface BtcReadOnlyOkxPort {
   hasCredentials(): boolean;
@@ -74,6 +85,7 @@ export interface BtcReadOnlyOkxPort {
     requiredMarginUSD: number,
     forceRefresh?: boolean
   ) => Promise<XPerpCapitalAvailability>;
+  getFeeRates?: () => { makerFeeRate: number; takerFeeRate: number };
 }
 
 export interface XPerpCapitalAvailability {
@@ -111,6 +123,7 @@ export interface XPerpTrailingControlPort {
     isDemo?: boolean;
   }): Promise<boolean>;
   getTakerFeeRate?: () => number;
+  getFeeRates?: () => { makerFeeRate: number; takerFeeRate: number };
 }
 
 export const DEFAULT_RPI_CONFIG: RpiConfig = {
@@ -277,6 +290,10 @@ interface PersistedBtcSignalsState {
   botProfitAlerts?: Record<string, { recommended: boolean; estimatedSafeUSD: number; alertedAt: number }>;
   botTrailingAlerts?: Record<string, { shiftCount: number; alertedAt: number }>;
   botTrailingTpStates?: Record<string, XPerpTrailingTpState>;
+  marketRegimeState?: MarketRegimeHysteresisState;
+  botArbitrageTracking?: Record<string, { lastArbitrageNum: number; lastArbitrageAt: number }>;
+  botEntryContexts?: Record<string, XPerpBotEntryContext>;
+  attributionArchive?: XPerpAttributionRecord[];
 }
 
 export function isXPerpInstrumentForAsset(
@@ -1516,6 +1533,9 @@ export function rankXPerpCandidates(params: {
       finalScore: rec.finalScore ?? 0,
       recommendedDirection: rec.direction,
       recommendedBotType: rec.recommendedBotType || 'Neutral Grid',
+      marketRegime: rec.marketRegime?.regime,
+      volatilityRegime: rec.volatilityRegime?.regime,
+      gridSuitability: rec.volatilityRegime?.gridSuitability,
       openPositionOnCreation: Boolean(rec.openPositionOnCreation),
       openPositionOnCreationReason: rec.openPositionOnCreationReason,
       trailingRecommendation: rec.trailingRecommendation,
@@ -1574,6 +1594,10 @@ export class BtcXPerpSignalMonitor {
   private trailingFastTimer?: NodeJS.Timeout;
   private lastLoggedRpiState?: RpiDataState;
   private lastLoggedRapidWithdrawal: boolean = false;
+  private cachedKlinesForCorrelation: {
+    klines15m: Array<{ timestamp: number; close: number }>;
+    klines1h: Array<{ timestamp: number; close: number }>;
+  } = { klines15m: [], klines1h: [] };
 
   constructor(
     okxPort: BtcReadOnlyOkxPort,
@@ -1633,6 +1657,9 @@ export class BtcXPerpSignalMonitor {
       botProfitAlerts: {},
       botTrailingAlerts: {},
       botTrailingTpStates: {},
+      botArbitrageTracking: {},
+      botEntryContexts: {},
+      attributionArchive: [],
     };
 
     try {
@@ -1724,6 +1751,17 @@ export class BtcXPerpSignalMonitor {
             ? parsed.botTrailingAlerts
             : {},
         botTrailingTpStates: loadedTrailingTpStates,
+        botArbitrageTracking:
+          parsed.botArbitrageTracking && typeof parsed.botArbitrageTracking === 'object'
+            ? parsed.botArbitrageTracking
+            : {},
+        botEntryContexts:
+          parsed.botEntryContexts && typeof parsed.botEntryContexts === 'object'
+            ? parsed.botEntryContexts
+            : {},
+        attributionArchive: Array.isArray(parsed.attributionArchive)
+          ? parsed.attributionArchive
+          : [],
       };
     } catch {
       return defaults;
@@ -1874,6 +1912,17 @@ export class BtcXPerpSignalMonitor {
     return this.getConfig();
   }
 
+  public getCachedKlinesForCorrelation(): {
+    klines15m: Array<{ timestamp: number; close: number }>;
+    klines1h: Array<{ timestamp: number; close: number }>;
+  } {
+    return this.cachedKlinesForCorrelation;
+  }
+
+  public getAttributionArchive(): XPerpAttributionRecord[] {
+    return Array.isArray(this.state.attributionArchive) ? this.state.attributionArchive : [];
+  }
+
   public getStatusSummary(): BtcSignalsStatusSummary {
     const rec = this.state.activeRecommendation;
     return {
@@ -1884,6 +1933,8 @@ export class BtcXPerpSignalMonitor {
       currentPrice: this.state.currentPrice,
       recommendedDirection: rec ? rec.direction : null,
       recommendedBotType: rec?.recommendedBotType,
+      marketRegime: rec?.marketRegime?.regime,
+      volatilityRegime: rec?.volatilityRegime?.regime,
       initialScore: rec?.initialScore,
       rpiAdjustment: rec?.rpiAdjustment,
       finalScore: rec?.finalScore,
@@ -1900,6 +1951,7 @@ export class BtcXPerpSignalMonitor {
   }
 
   public getFullStatus(): BtcSignalsFullStatus {
+    const archive = this.getAttributionArchive();
     return {
       asset: this.assetSpec.asset,
       displayInstrument: this.assetSpec.displayInstrument,
@@ -1918,6 +1970,8 @@ export class BtcXPerpSignalMonitor {
       activeBots: this.state.activeBots,
       recentClosedBots: this.state.recentClosedBots,
       signalHistory: this.state.signalHistory,
+      attributionSummary: computeAttributionSummary(archive),
+      attributionRecords: archive.slice(0, 100),
       telegramConfigured: this.telegramPort.isConfigured(),
       telegramNotificationsEnabled: this.telegramPort.isNotificationsEnabled(),
     };
@@ -2299,7 +2353,7 @@ export class BtcXPerpSignalMonitor {
       for (const cb of newlyClosedBots) {
         closedMap.set(cb.algoId, cb);
       }
-      for (const h of [...btcHistoryRaw.slice(0, 25), ...extraClosedFromTracked]) {
+      for (const h of [...btcHistoryRaw, ...extraClosedFromTracked]) {
         const mapped = this.mapRawBot({ ...h, state: h.state || 'stopped' }, this.state.currentPrice);
         if (!closedMap.has(mapped.algoId)) {
           closedMap.set(mapped.algoId, mapped);
@@ -2314,15 +2368,19 @@ export class BtcXPerpSignalMonitor {
       for (const bot of activeBots) {
         this.applyBotLimitAdvisory(bot);
         this.trackBotRangeShiftAndWithdraw(bot);
+        this.enrichBotEconomicsAndContext(bot);
         await this.evaluateTrailingTpForBot(bot, freshTelemetryIds.has(bot.algoId));
+      }
+
+      const mergedClosedBots = Array.from(closedMap.values()).sort((a, b) => b.uTime - a.uTime);
+      for (const cb of mergedClosedBots) {
+        this.recordClosedBotAttribution(cb);
       }
 
       this.pruneStaleBotTrackingMaps(activeBots);
 
       this.state.activeBots = activeBots;
-      this.state.recentClosedBots = Array.from(closedMap.values())
-        .sort((a, b) => b.uTime - a.uTime)
-        .slice(0, 40);
+      this.state.recentClosedBots = mergedClosedBots.slice(0, 40);
       this.state.lastBotSyncAt = Date.now();
       this.syncTrailingFastTimer();
 
@@ -2669,6 +2727,145 @@ export class BtcXPerpSignalMonitor {
     bot.withdrawAdvisory = evaluateWithdrawProfitAdvisory(bot);
   }
 
+  private enrichBotEconomicsAndContext(bot: BtcMonitoredBot): void {
+    if (!this.state.botArbitrageTracking || typeof this.state.botArbitrageTracking !== 'object') {
+      this.state.botArbitrageTracking = {};
+    }
+    if (!this.state.botEntryContexts || typeof this.state.botEntryContexts !== 'object') {
+      this.state.botEntryContexts = {};
+    }
+
+    const now = Date.now();
+    // 1. Capture entryContext when bot is newly discovered near its creation time or recent signal
+    let entryCtx = this.state.botEntryContexts[bot.algoId];
+    if (!entryCtx) {
+      const rec = this.state.activeRecommendation;
+      const recentSignal = (this.state.signalHistory || []).find(
+        (h) => h.issuedAt <= bot.cTime + 5 * 60_000 && bot.cTime - h.issuedAt <= 30 * 60_000
+      );
+      if (
+        rec &&
+        Math.abs(bot.cTime - rec.issuedAt) <= 30 * 60_000 &&
+        bot.cTime >= rec.issuedAt - 5 * 60_000
+      ) {
+        entryCtx = {
+          algoId: bot.algoId,
+          asset: this.assetSpec.asset,
+          capturedAt: now,
+          attributionQuality: 'MATCHED_AT_OPEN',
+          matchedSignalId: rec.id,
+          recommendedBotType: rec.recommendedBotType,
+          marketRegime: rec.marketRegime?.regime,
+          volatilityRegime: rec.volatilityRegime?.regime,
+          adx1h: rec.indicators?.adx1h ?? null,
+          choppiness1h: rec.indicators?.choppiness1h ?? null,
+          efficiencyRatio1h: rec.indicators?.efficiencyRatio1h ?? null,
+          atr1hPct: rec.indicators?.atr1hPct ?? null,
+          rpiSharePct:
+            rec.rpiSnapshot?.dataState === 'VALID' ? rec.rpiSnapshot.rpiSharePct : null,
+          finalScore: rec.finalScore ?? null,
+        };
+      } else if (recentSignal) {
+        entryCtx = {
+          algoId: bot.algoId,
+          asset: this.assetSpec.asset,
+          capturedAt: now,
+          attributionQuality: 'RECENT_SIGNAL',
+          matchedSignalId: recentSignal.id,
+          recommendedBotType: recentSignal.recommendedBotType,
+          marketRegime: recentSignal.marketRegime,
+          volatilityRegime: recentSignal.volatilityRegime,
+          finalScore: recentSignal.finalScore ?? null,
+        };
+      } else {
+        entryCtx = {
+          algoId: bot.algoId,
+          asset: this.assetSpec.asset,
+          capturedAt: now,
+          attributionQuality: 'UNATTRIBUTED',
+        };
+      }
+      this.state.botEntryContexts[bot.algoId] = entryCtx;
+    }
+    bot.entryContext = entryCtx;
+
+    // 2. Arbitrage stagnation tracking
+    const prevTrack = this.state.botArbitrageTracking[bot.algoId];
+    if (!prevTrack) {
+      const initialRef =
+        bot.arbitrageNum === 0 && bot.cTime > 0 && now - bot.cTime < 24 * 3600_000
+          ? bot.cTime
+          : now;
+      this.state.botArbitrageTracking[bot.algoId] = {
+        lastArbitrageNum: bot.arbitrageNum,
+        lastArbitrageAt: initialRef,
+      };
+    } else if (bot.arbitrageNum > prevTrack.lastArbitrageNum) {
+      prevTrack.lastArbitrageNum = bot.arbitrageNum;
+      prevTrack.lastArbitrageAt = now;
+    }
+
+    const funding8h = this.state.activeRecommendation?.indicators?.fundingRatePct ?? null;
+    bot.unitEconomics = computeBotUnitEconomics({
+      bot,
+      stagnantSinceMs: this.state.botArbitrageTracking[bot.algoId]?.lastArbitrageAt,
+      fundingRate8hPct: funding8h,
+      nowMs: now,
+    });
+  }
+
+  private recordClosedBotAttribution(bot: BtcMonitoredBot): void {
+    if (!Array.isArray(this.state.attributionArchive)) {
+      this.state.attributionArchive = [];
+    }
+    const existingCtx = this.state.botEntryContexts?.[bot.algoId] || bot.entryContext;
+    if (!bot.entryContext && existingCtx) {
+      bot.entryContext = existingCtx;
+    }
+    if (!bot.unitEconomics) {
+      bot.unitEconomics = computeBotUnitEconomics({ bot, nowMs: bot.uTime || Date.now() });
+    }
+
+    const holdHours = parseFloat(
+      Math.max(0.01, ((bot.uTime || Date.now()) - (bot.cTime || bot.uTime || Date.now())) / 3_600_000).toFixed(2)
+    );
+    const record: XPerpAttributionRecord = {
+      algoId: bot.algoId,
+      asset: this.assetSpec.asset,
+      instId: bot.instId,
+      direction: bot.direction,
+      cTime: bot.cTime,
+      uTime: bot.uTime,
+      holdHours,
+      investedMarginUSD: bot.investedMarginUSD,
+      totalPnlUSD: bot.totalPnlUSD,
+      totalPnlPct: bot.totalPnlPct,
+      gridProfitUSD: bot.gridProfitUSD,
+      floatProfitUSD: bot.floatProfitUSD,
+      feeUSD: bot.feeUSD ?? 0,
+      fundingFeeUSD: bot.fundingFeeUSD ?? 0,
+      arbitrageNum: bot.arbitrageNum,
+      closeReasonLabel: bot.closeReasonLabel,
+      entryContext: existingCtx,
+    };
+
+    const idx = this.state.attributionArchive.findIndex((r) => r.algoId === bot.algoId);
+    if (idx >= 0) {
+      this.state.attributionArchive[idx] = {
+        ...this.state.attributionArchive[idx],
+        ...record,
+        entryContext: this.state.attributionArchive[idx].entryContext || record.entryContext,
+      };
+    } else {
+      this.state.attributionArchive.push(record);
+    }
+
+    this.state.attributionArchive.sort((a, b) => b.uTime - a.uTime);
+    if (this.state.attributionArchive.length > 300) {
+      this.state.attributionArchive = this.state.attributionArchive.slice(0, 300);
+    }
+  }
+
   private pruneStaleBotTrackingMaps(activeBots: BtcMonitoredBot[]): void {
     const activeIds = new Set(activeBots.map((b) => b.algoId));
     if (this.state.botRangeHistory) {
@@ -2689,6 +2886,19 @@ export class BtcXPerpSignalMonitor {
     if (this.state.botTrailingTpStates) {
       for (const id of Object.keys(this.state.botTrailingTpStates)) {
         if (!activeIds.has(id)) delete this.state.botTrailingTpStates[id];
+      }
+    }
+    if (this.state.botArbitrageTracking) {
+      for (const id of Object.keys(this.state.botArbitrageTracking)) {
+        if (!activeIds.has(id)) delete this.state.botArbitrageTracking[id];
+      }
+    }
+    if (this.state.botEntryContexts) {
+      const archivedIds = new Set((this.state.attributionArchive || []).map((r) => r.algoId));
+      for (const id of Object.keys(this.state.botEntryContexts)) {
+        if (!activeIds.has(id) && !archivedIds.has(id)) {
+          delete this.state.botEntryContexts[id];
+        }
       }
     }
   }
@@ -3421,6 +3631,10 @@ export class BtcXPerpSignalMonitor {
       const closes1h = klines1h.map((k) => k.close);
       const closes4h = klines4h.map((k) => k.close);
       const closes15m = klines15m.map((k) => k.close);
+      this.cachedKlinesForCorrelation = {
+        klines15m: klines15m.map((k) => ({ timestamp: k.timestamp, close: k.close })),
+        klines1h: klines1h.map((k) => ({ timestamp: k.timestamp, close: k.close })),
+      };
 
       const ema20_1hSeries = computeEmaSeries(closes1h, 20);
       const ema50_1hSeries = computeEmaSeries(closes1h, 50);
@@ -3756,6 +3970,15 @@ export class BtcXPerpSignalMonitor {
       const issuedAt = Date.now();
       const validUntil = issuedAt + this.state.config.signalValidityMinutes * 60_000;
 
+      const volatilityRegime = evaluateVolatilityRegime({
+        klines1h,
+        klines15m,
+        atr1hPct: atr1h.atrPct,
+        atr15mPct: atr15m.atrPct,
+        highVolAtrPct: this.assetSpec.highVolAtrPct,
+        nowMs: issuedAt,
+      });
+
       // Preserve existing initial scoring + apply deterministic RPI adjustment & bot-type decision
       const initialScore = computeInitialSignalScore({
         liveDirectionalBias,
@@ -3770,7 +3993,7 @@ export class BtcXPerpSignalMonitor {
         riskStatus,
       });
 
-      const botTypeEval = evaluateRecommendedBotType({
+      const rawBotTypeEval = evaluateRecommendedBotType({
         direction,
         liveDirectionalBias,
         adx1h: di1h.adx,
@@ -3778,6 +4001,34 @@ export class BtcXPerpSignalMonitor {
         efficiencyRatio1h,
         rpiSnapshot,
       });
+
+      const regimeResult = classifyMarketRegimeWithHysteresis({
+        klines4h,
+        ema20_1h,
+        ema50_1h,
+        ema20_4h,
+        ema50_4h,
+        structure1h,
+        structure4h,
+        adx1h: di1h.adx,
+        choppiness1h,
+        efficiencyRatio1h,
+        liveDirectionalBias,
+        recommendedBotType: rawBotTypeEval.botType,
+        direction,
+        volatility: volatilityRegime,
+        prevHysteresis: this.state.marketRegimeState,
+        nowMs: issuedAt,
+      });
+      this.state.marketRegimeState = regimeResult.nextHysteresis;
+      indicators.adx4h = regimeResult.assessment.adx4h;
+
+      const botTypeEval = {
+        botType: regimeResult.resolvedBotType,
+        reason: regimeResult.resolvedBotTypeReasonAppend
+          ? `${rawBotTypeEval.reason} ${regimeResult.resolvedBotTypeReasonAppend}`
+          : rawBotTypeEval.reason,
+      };
 
       const rpiEval = evaluateRpiFactor({
         snapshot: rpiSnapshot,
@@ -3858,6 +4109,38 @@ export class BtcXPerpSignalMonitor {
         finalScore,
       });
 
+      const slStressTest = computeSlStressTest({
+        asset: this.assetSpec.asset,
+        currentPrice,
+        minPx: effMinPx,
+        maxPx: effMaxPx,
+        gridNum: BTC_GRID_COUNT,
+        botType: botTypeEval.botType,
+        openPositionOnCreation: openPosEval.openPositionOnCreation,
+        marginUSD: rpiCfg.liveMarginUSDT,
+        leverage: rpiCfg.liveLeverage,
+        atr1hPct: atr1h.atrPct,
+        atr15mPct: atr15m.atrPct,
+      });
+
+      const feeRates = this.okxPort.getFeeRates?.() ??
+        this.trailingControlPort?.getFeeRates?.() ?? {
+          makerFeeRate: 0.0002,
+          takerFeeRate: this.trailingControlPort?.getTakerFeeRate?.() ?? 0.0005,
+        };
+      const preTradeUnitEconomics = computePreTradeUnitEconomics({
+        currentPrice,
+        gridStepUSD: effGridStepUSD,
+        gridNum: BTC_GRID_COUNT,
+        marginUSD: rpiCfg.liveMarginUSDT,
+        leverage: rpiCfg.liveLeverage,
+        makerFeeRate: feeRates.makerFeeRate,
+        takerFeeRate: feeRates.takerFeeRate,
+        spreadBps: extras.spreadBps,
+        fundingRate8hPct: extras.fundingRatePct,
+        botType: botTypeEval.botType,
+      });
+
       const recommendation: BtcSignalRecommendation = {
         id: proposalId,
         asset: this.assetSpec.asset,
@@ -3899,6 +4182,10 @@ export class BtcXPerpSignalMonitor {
         contributions,
         calibration,
         indicators,
+        marketRegime: regimeResult.assessment,
+        volatilityRegime,
+        slStressTest,
+        preTradeUnitEconomics,
         issuedAt: proposalIssuedAt,
         validUntil: proposalValidUntil,
       };
@@ -3934,13 +4221,14 @@ export class BtcXPerpSignalMonitor {
         ) {
           this.onAuditEvent(
             'SCAN_COMPLETED',
-            `[X-PERP ${this.assetSpec.asset}] Scor ${initialScore} ${rpiEval.adjustment >= 0 ? '+' : ''}${rpiEval.adjustment} RPI = ${finalScore} | Bot: ${botTypeEval.botType} | Status: ${eligibilityEval.status}`,
+            `[X-PERP ${this.assetSpec.asset}] Scor ${initialScore} ${rpiEval.adjustment >= 0 ? '+' : ''}${rpiEval.adjustment} RPI = ${finalScore} | Bot: ${botTypeEval.botType} | Regim: ${regimeResult.assessment.regime} | Status: ${eligibilityEval.status}`,
             {
               instId,
               initialScore,
               rpiAdjustment: rpiEval.adjustment,
               finalScore,
               recommendedBotType: botTypeEval.botType,
+              marketRegime: regimeResult.assessment.regime,
               liveEligibility: eligibilityEval.status,
             }
           );
@@ -3971,6 +4259,8 @@ export class BtcXPerpSignalMonitor {
           existingHist.rpiAdjustment = rpiEval.adjustment;
           existingHist.finalScore = finalScore;
           existingHist.recommendedBotType = botTypeEval.botType;
+          existingHist.marketRegime = regimeResult.assessment.regime;
+          existingHist.volatilityRegime = volatilityRegime.regime;
           existingHist.liveEligibility = eligibilityEval.status;
           existingHist.rpiDataState = rpiSnapshot?.dataState || 'UNAVAILABLE';
           existingHist.riskStatus = riskStatus;
@@ -4011,6 +4301,8 @@ export class BtcXPerpSignalMonitor {
         rpiAdjustment: rpiEval.adjustment,
         finalScore,
         recommendedBotType: botTypeEval.botType,
+        marketRegime: regimeResult.assessment.regime,
+        volatilityRegime: volatilityRegime.regime,
         liveEligibility: eligibilityEval.status,
         rpiDataState: rpiSnapshot?.dataState || 'UNAVAILABLE',
         riskStatus,

@@ -11,7 +11,12 @@ import {
   RpiSnapshot,
   XPerpActiveBotEntry,
   XPerpAssetKey,
+  XPerpAttributionRecord,
+  XPerpAttributionSummary,
   XPerpLiveExecutionRecord,
+  XPerpMarketRegime,
+  XPerpPortfolioRiskSnapshot,
+  XPerpVolatilityRegime,
 } from '../shared/types';
 import {
   Activity,
@@ -91,6 +96,27 @@ const rpiStateBadgeClass = (state?: RpiSnapshot['dataState']): string => {
   return 'bg-zinc-800 border-zinc-600 text-zinc-300';
 };
 
+const marketRegimeBadgeClass = (regime?: XPerpMarketRegime): string => {
+  if (regime === 'BULLISH_TREND') return 'bg-emerald-500/15 border-emerald-500/50 text-emerald-300';
+  if (regime === 'BEARISH_TREND') return 'bg-rose-500/15 border-rose-500/50 text-rose-300';
+  if (regime === 'HIGH_VOLATILITY') return 'bg-amber-500/20 border-amber-500/50 text-amber-300';
+  return 'bg-cyan-500/15 border-cyan-500/40 text-cyan-300';
+};
+
+const volatilityRegimeBadgeClass = (regime?: XPerpVolatilityRegime): string => {
+  if (regime === 'EXTREME') return 'bg-rose-500/20 border-rose-500/50 text-rose-300';
+  if (regime === 'HIGH') return 'bg-amber-500/20 border-amber-500/50 text-amber-300';
+  if (regime === 'LOW') return 'bg-zinc-900 border-zinc-700 text-zinc-300';
+  return 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300';
+};
+
+const corrCellClass = (corr: number | null): string => {
+  if (corr === null) return 'text-zinc-500';
+  if (corr >= 0.8) return 'text-rose-400 font-bold';
+  if (corr >= 0.55) return 'text-amber-300 font-semibold';
+  return 'text-emerald-400 font-semibold';
+};
+
 export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
   controlToken,
   onNotify,
@@ -104,6 +130,13 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
   const [summaries, setSummaries] = useState<Partial<Record<XPerpAssetKey, BtcSignalsStatusSummary>>>({});
   const [ranking, setRanking] = useState<RpiAssetRankingEntry[]>([]);
   const [allActiveBots, setAllActiveBots] = useState<XPerpActiveBotEntry[]>([]);
+  const [portfolioRisk, setPortfolioRisk] = useState<XPerpPortfolioRiskSnapshot | null>(null);
+  const [combinedAttributionSummary, setCombinedAttributionSummary] =
+    useState<XPerpAttributionSummary | null>(null);
+  const [combinedAttributionRecords, setCombinedAttributionRecords] = useState<
+    XPerpAttributionRecord[]
+  >([]);
+  const [attributionScope, setAttributionScope] = useState<'ALL' | 'ASSET'>('ALL');
   const [botsFilter, setBotsFilter] = useState<'ALL' | 'SELECTED'>('ALL');
   const [rpiConfig, setRpiConfig] = useState<RpiConfig | null>(null);
   const [lastLiveDecision, setLastLiveDecision] = useState<XPerpLiveExecutionRecord | null>(null);
@@ -120,7 +153,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
   const [isSyncingBots, setIsSyncingBots] = useState<boolean>(false);
   const [isSavingConfig, setIsSavingConfig] = useState<boolean>(false);
   const [isSendingTelegram, setIsSendingTelegram] = useState<boolean>(false);
-  const [historyTab, setHistoryTab] = useState<'SIGNALS' | 'BOTS'>('SIGNALS');
+  const [historyTab, setHistoryTab] = useState<'SIGNALS' | 'BOTS' | 'ATTRIBUTION'>('SIGNALS');
   const [copiedParams, setCopiedParams] = useState<boolean>(false);
   const [manualAlgoIdInput, setManualAlgoIdInput] = useState<string>('');
   const [trailingDrafts, setTrailingDrafts] = useState<
@@ -144,6 +177,15 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
     }
     if (Array.isArray(data?.allActiveBots)) {
       setAllActiveBots(data.allActiveBots);
+    }
+    if (data?.portfolioRisk) {
+      setPortfolioRisk(data.portfolioRisk);
+    }
+    if (data?.combinedAttributionSummary) {
+      setCombinedAttributionSummary(data.combinedAttributionSummary);
+    }
+    if (Array.isArray(data?.combinedAttributionRecords)) {
+      setCombinedAttributionRecords(data.combinedAttributionRecords);
     }
     if (data?.rpiConfig) {
       setRpiConfig(data.rpiConfig);
@@ -647,7 +689,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
               )}
             </h2>
 
-            <div className="text-[11px] text-zinc-400 flex flex-wrap items-center gap-3 tabular-nums">
+            <div className="text-[11px] text-zinc-400 flex flex-wrap items-center gap-2.5 tabular-nums">
               <span>
                 Contract activ:{' '}
                 <strong className="text-zinc-200 font-mono">
@@ -658,6 +700,21 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
               <span>Ultima analiză: <strong className="text-zinc-200">{formatRoTime(status?.lastAnalysisAt)}</strong></span>
               <span aria-hidden="true">·</span>
               <span>Sync boți (30s): <strong className="text-zinc-200">{formatRoTime(status?.lastBotSyncAt)}</strong></span>
+              {rec?.marketRegime && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className={`px-1.5 py-0.5 rounded border font-mono text-[10px] font-bold ${marketRegimeBadgeClass(rec.marketRegime.regime)}`}>
+                    Regim: {rec.marketRegime.regime}
+                    {rec.marketRegime.hysteresisApplied ? ' (Hyst)' : ''}
+                  </span>
+                </>
+              )}
+              {rec?.volatilityRegime && (
+                <span className={`px-1.5 py-0.5 rounded border font-mono text-[10px] font-bold ${volatilityRegimeBadgeClass(rec.volatilityRegime.regime)}`}>
+                  Vol: {rec.volatilityRegime.regime}
+                  {rec.volatilityRegime.atr1hPercentile !== null ? ` (P${rec.volatilityRegime.atr1hPercentile})` : ''}
+                </span>
+              )}
             </div>
           </div>
 
@@ -853,6 +910,11 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                         <div className={`text-[10px] font-bold ${directionTextClass(row.recommendedDirection)}`}>
                           {row.recommendedDirection || '—'}
                         </div>
+                        {row.marketRegime && (
+                          <div className="text-[10px] font-mono text-zinc-400">
+                            {row.marketRegime} · {row.volatilityRegime || '—'}
+                          </div>
+                        )}
                         <div
                           className={`text-[10px] font-mono ${
                             row.openPositionOnCreation ? 'text-emerald-300' : 'text-zinc-400'
@@ -1048,6 +1110,131 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
           </div>
         )}
       </section>
+
+      {/* =================================================================== */}
+      {/* 1D. CORELAȚIE 4H / 24H / 7D & EXPUNERE CUMULATĂ PORTOFOLIU          */}
+      {/* =================================================================== */}
+      {portfolioRisk && (
+        <section className="bg-zinc-950 border border-zinc-800 rounded p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 pb-2">
+            <h3 className="font-bold text-sm text-white">
+              Corelație BTC / ETH / ZEC (4H · 24H · 7D) &amp; Expunere Cumulată
+            </h3>
+            <span className="text-[11px] font-mono text-zinc-400 tabular-nums">
+              Randamente logaritmice sincronizate (0 apeluri API extra)
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+            <div className="lg:col-span-7 overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs tabular-nums">
+                <thead>
+                  <tr className="border-b border-zinc-800 text-zinc-400 text-[11px]">
+                    <th className="py-1.5 px-2">Pereche</th>
+                    <th className="py-1.5 px-2 text-right">Corr 4H (15m)</th>
+                    <th className="py-1.5 px-2 text-right">Corr 24H (15m)</th>
+                    <th className="py-1.5 px-2 text-right">Corr 7D (1H)</th>
+                    <th className="py-1.5 px-2">Diversificare</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-zinc-900 font-mono">
+                  {portfolioRisk.pairs.map((p) => (
+                    <tr key={p.pair} className="hover:bg-zinc-900/40">
+                      <td className="py-1.5 px-2 font-bold text-white">{p.pair}</td>
+                      <td className={`py-1.5 px-2 text-right ${corrCellClass(p.corr4h)}`}>
+                        {p.corr4h !== null ? p.corr4h.toFixed(2) : `Insuf (${p.bars4h})`}
+                      </td>
+                      <td className={`py-1.5 px-2 text-right ${corrCellClass(p.corr24h)}`}>
+                        {p.corr24h !== null ? p.corr24h.toFixed(2) : `Insuf (${p.bars24h})`}
+                      </td>
+                      <td className={`py-1.5 px-2 text-right ${corrCellClass(p.corr7d)}`}>
+                        {p.corr7d !== null ? p.corr7d.toFixed(2) : `Insuf (${p.bars7d})`}
+                      </td>
+                      <td className="py-1.5 px-2">
+                        <span
+                          className={`px-1.5 py-0.5 rounded border text-[10px] font-bold ${
+                            p.riskFlag === 'HIGH_CORR'
+                              ? 'bg-rose-500/20 border-rose-500/50 text-rose-300'
+                              : p.riskFlag === 'MODERATE'
+                              ? 'bg-amber-500/20 border-amber-500/50 text-amber-300'
+                              : p.riskFlag === 'DIVERSIFIED'
+                              ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                              : 'bg-zinc-900 border-zinc-700 text-zinc-400'
+                          }`}
+                        >
+                          {p.riskFlag === 'HIGH_CORR'
+                            ? 'CORELAT (>=0.80)'
+                            : p.riskFlag === 'MODERATE'
+                            ? 'MODERAT'
+                            : p.riskFlag === 'DIVERSIFIED'
+                            ? 'DIVERSIFICAT'
+                            : 'DATE INSUF.'}
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="lg:col-span-5 bg-black border border-zinc-800 rounded p-3 space-y-2 text-xs tabular-nums">
+              <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                <span>Expunere Activă Portofoliu ({portfolioRisk.exposure.activeBotsCount} boți)</span>
+                <span className="font-mono text-white font-bold">
+                  Marjă: ${portfolioRisk.exposure.totalMarginUSD.toFixed(2)}
+                </span>
+              </div>
+              <div className="grid grid-cols-3 gap-2 font-mono text-[11px]">
+                <div className="bg-zinc-950 border border-zinc-800 rounded p-2">
+                  <div className="text-[10px] text-zinc-400">LONG Notional</div>
+                  <div className="text-emerald-400 font-bold">${portfolioRisk.exposure.longNotionalUSD.toFixed(0)}</div>
+                </div>
+                <div className="bg-zinc-950 border border-zinc-800 rounded p-2">
+                  <div className="text-[10px] text-zinc-400">SHORT Notional</div>
+                  <div className="text-rose-400 font-bold">${portfolioRisk.exposure.shortNotionalUSD.toFixed(0)}</div>
+                </div>
+                <div className="bg-zinc-950 border border-zinc-800 rounded p-2">
+                  <div className="text-[10px] text-zinc-400">Delta Net</div>
+                  <div
+                    className={`font-bold ${
+                      portfolioRisk.exposure.netDeltaUSD > 0
+                        ? 'text-emerald-300'
+                        : portfolioRisk.exposure.netDeltaUSD < 0
+                        ? 'text-rose-300'
+                        : 'text-cyan-300'
+                    }`}
+                  >
+                    {portfolioRisk.exposure.netDeltaUSD >= 0 ? '+' : ''}$
+                    {portfolioRisk.exposure.netDeltaUSD.toFixed(0)} ({portfolioRisk.exposure.netDeltaPctOfGross}%)
+                  </div>
+                </div>
+              </div>
+              <div className="text-[10px] font-mono text-zinc-400 flex flex-wrap gap-3">
+                {(['BTC', 'ETH', 'ZEC'] as XPerpAssetKey[]).map((a) => {
+                  const ab = portfolioRisk.exposure.byAsset[a];
+                  return (
+                    <span key={a}>
+                      {a}: {ab.botsCount}b (${ab.marginUSD.toFixed(0)})
+                    </span>
+                  );
+                })}
+                <span>Neutral: ${portfolioRisk.exposure.neutralNotionalUSD.toFixed(0)}</span>
+              </div>
+            </div>
+          </div>
+
+          {(portfolioRisk.concentrationWarnings.length > 0 || portfolioRisk.diversificationAlerts.length > 0) && (
+            <div className="bg-amber-950/30 border border-amber-500/40 rounded p-2.5 text-[11px] text-amber-200 space-y-1">
+              {[...portfolioRisk.concentrationWarnings, ...portfolioRisk.diversificationAlerts].map((w, i) => (
+                <div key={i} className="flex items-start gap-1.5">
+                  <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+                  <span>{w}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
 
       {/* =================================================================== */}
       {/* 1C. MONITOR LICHIDITATE RPI (OKX books-rpi & bbo-rpi-tbt)           */}
@@ -1343,6 +1530,48 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                 </div>
               )}
 
+              {/* Market Regime Detection + Volatility & Session Regime */}
+              {(rec.marketRegime || rec.volatilityRegime) && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs tabular-nums">
+                  {rec.marketRegime && (
+                    <div className="bg-black border border-zinc-800 rounded p-3 space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-bold text-zinc-300">Market Regime (1H / 4H)</span>
+                        <span className={`px-1.5 py-0.5 rounded border font-mono text-[10px] font-bold ${marketRegimeBadgeClass(rec.marketRegime.regime)}`}>
+                          {rec.marketRegime.regime}
+                        </span>
+                      </div>
+                      <div className="text-[11px] font-mono text-zinc-400">
+                        1H: <strong className="text-zinc-200">{rec.marketRegime.trend1h}</strong> · 4H:{' '}
+                        <strong className="text-zinc-200">{rec.marketRegime.trend4h}</strong> ·{' '}
+                        <span className={rec.marketRegime.mtfAligned ? 'text-emerald-400' : 'text-amber-300'}>
+                          {rec.marketRegime.mtfAligned ? 'MTF Aliniat' : 'Conflict MTF'}
+                        </span>
+                        {rec.marketRegime.hysteresisApplied ? ` · Hyst #${rec.marketRegime.holdCount}` : ''}
+                      </div>
+                      <div className="text-[11px] text-zinc-300 leading-snug">{rec.marketRegime.reason}</div>
+                    </div>
+                  )}
+
+                  {rec.volatilityRegime && (
+                    <div className="bg-black border border-zinc-800 rounded p-3 space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-bold text-zinc-300">Regim Volatilitate &amp; Sesiune</span>
+                        <span className={`px-1.5 py-0.5 rounded border font-mono text-[10px] font-bold ${volatilityRegimeBadgeClass(rec.volatilityRegime.regime)}`}>
+                          {rec.volatilityRegime.regime} · {rec.volatilityRegime.gridSuitability}
+                        </span>
+                      </div>
+                      <div className="text-[11px] font-mono text-zinc-400">
+                        Percentila ATR 10z: <strong className="text-white">{rec.volatilityRegime.atr1hPercentile ?? '—'}%</strong> ·{' '}
+                        Sesiune: <strong className="text-cyan-300">{rec.volatilityRegime.sessionLabel}</strong>{' '}
+                        ({rec.volatilityRegime.sessionVolRatio !== null ? `${rec.volatilityRegime.sessionVolRatio.toFixed(2)}x` : '—'})
+                      </div>
+                      <div className="text-[11px] text-zinc-300 leading-snug">{rec.volatilityRegime.advisory}</div>
+                    </div>
+                  )}
+                </div>
+              )}
+
               {/* Argumente principale */}
               <div className="bg-black border border-zinc-800 rounded p-3 space-y-1.5">
                 <div className="text-[11px] font-bold text-zinc-300">Argumentele Principale ale Analizei</div>
@@ -1512,6 +1741,86 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
               </div>
             </div>
           </div>
+
+          {(rec?.slStressTest || rec?.preTradeUnitEconomics) && (
+            <div className="bg-black border border-zinc-800 rounded p-3 space-y-2.5 text-xs tabular-nums">
+              <div className="flex items-center justify-between border-b border-zinc-800 pb-1.5">
+                <span className="font-bold text-amber-300">Stress Test SL+ATR &amp; Unit Economics Pre-Trade</span>
+                {rec.slStressTest && (
+                  <span className="text-[10px] font-mono text-zinc-400">
+                    Simulare: ${rec.slStressTest.simulatedMarginUSD} @ {rec.slStressTest.simulatedLeverage}x (${rec.slStressTest.simulatedNotionalUSD})
+                  </span>
+                )}
+              </div>
+
+              {rec.slStressTest && (
+                <div className="grid grid-cols-2 gap-2 font-mono text-[11px]">
+                  <div className="bg-zinc-950 border border-zinc-800 rounded p-2">
+                    <div className="text-[10px] text-zinc-400">Pierdere max. la limite (min/max)</div>
+                    <div className="text-rose-400 font-bold">
+                      -${rec.slStressTest.worstCaseLossUSD.toFixed(2)} (-{rec.slStressTest.worstCaseLossPct.toFixed(1)}%)
+                    </div>
+                    <div className="text-[10px] text-zinc-500">
+                      minPx: -${rec.slStressTest.lossAtMinPxUSD.toFixed(2)} · maxPx: -${rec.slStressTest.lossAtMaxPxUSD.toFixed(2)}
+                    </div>
+                  </div>
+                  <div className="bg-zinc-950 border border-zinc-800 rounded p-2">
+                    <div className="text-[10px] text-zinc-400">Lichidare est. &amp; SL ATR</div>
+                    <div className="text-amber-300 font-bold">
+                      {rec.slStressTest.estimatedLiqPx ? formatUsd(rec.slStressTest.estimatedLiqPx, gridBoundDecimals) : '—'} (
+                      {rec.slStressTest.liqDistancePct !== null ? `${rec.slStressTest.liqDistancePct}%` : '—'})
+                    </div>
+                    <div className={`text-[10px] ${rec.slStressTest.slInside15mAtrNoise ? 'text-rose-300 font-bold' : 'text-zinc-400'}`}>
+                      SL ATR rec: {rec.slStressTest.recommendedSlPct}% vs fix 2.5% ({rec.slStressTest.fixedSl25MovePct}% preț)
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {rec.preTradeUnitEconomics && (
+                <div className="grid grid-cols-3 gap-2 font-mono text-[11px]">
+                  <div className="bg-zinc-950 border border-zinc-800 rounded p-2">
+                    <div className="text-[10px] text-zinc-400">Capture Net / Ciclu</div>
+                    <div className={rec.preTradeUnitEconomics.netCapturePerCyclePct > 0 ? 'text-emerald-400 font-bold' : 'text-rose-400 font-bold'}>
+                      {rec.preTradeUnitEconomics.netCapturePerCyclePct.toFixed(3)}% (${rec.preTradeUnitEconomics.netCapturePerCycleUSD.toFixed(3)})
+                    </div>
+                    <div className="text-[10px] text-zinc-500">Pas {rec.preTradeUnitEconomics.gridStepPct.toFixed(2)}%</div>
+                  </div>
+                  <div className="bg-zinc-950 border border-zinc-800 rounded p-2">
+                    <div className="text-[10px] text-zinc-400">Break-Even Cicluri</div>
+                    <div className="text-white font-bold">
+                      Fee: {rec.preTradeUnitEconomics.breakEvenFeeCoverCycles ?? '—'} · TP5%: {rec.preTradeUnitEconomics.breakEvenCyclesForTp5 ?? '—'}
+                    </div>
+                    <div className="text-[10px] text-zinc-500">Maker {rec.preTradeUnitEconomics.makerFeeRatePct.toFixed(3)}%</div>
+                  </div>
+                  <div className="bg-zinc-950 border border-zinc-800 rounded p-2">
+                    <div className="text-[10px] text-zinc-400">Impact Funding 24h</div>
+                    <div
+                      className={`font-bold ${
+                        rec.preTradeUnitEconomics.fundingImpactLabel === 'FAVORABLE'
+                          ? 'text-emerald-400'
+                          : rec.preTradeUnitEconomics.fundingImpactLabel === 'DRAG'
+                          ? 'text-rose-400'
+                          : 'text-zinc-300'
+                      }`}
+                    >
+                      {rec.preTradeUnitEconomics.projectedDailyFundingUSD >= 0 ? '+' : ''}
+                      ${rec.preTradeUnitEconomics.projectedDailyFundingUSD.toFixed(3)}/zi
+                    </div>
+                    <div className="text-[10px] text-zinc-500">{rec.preTradeUnitEconomics.fundingImpactLabel}</div>
+                  </div>
+                </div>
+              )}
+
+              {rec.slStressTest?.limitations && rec.slStressTest.limitations.length > 0 && (
+                <ul className="text-[10px] text-zinc-400 list-disc list-inside space-y-0.5 leading-snug">
+                  {rec.slStressTest.limitations.map((lim, i) => (
+                    <li key={i}>{lim}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
 
           <div className="text-[11px] text-zinc-400 bg-black border border-zinc-800 rounded p-2.5 leading-relaxed">
             În OKX Native Futures Grid, <strong className="text-zinc-200">TP 5%</strong> și{' '}
@@ -1882,6 +2191,26 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                         {(bot.feeUSD !== undefined || bot.fundingFeeUSD !== undefined) && (
                           <div className="text-[9px] text-zinc-500">
                             Fee: {(bot.feeUSD ?? 0).toFixed(3)} · Fund: {(bot.fundingFeeUSD ?? 0).toFixed(3)}
+                          </div>
+                        )}
+                        {bot.unitEconomics && (
+                          <div className="text-[9px] font-mono text-zinc-400 space-y-0.5 mt-0.5">
+                            <div>
+                              {bot.unitEconomics.roiPerDayPct !== null
+                                ? `ROI/zi: ${bot.unitEconomics.roiPerDayPct >= 0 ? '+' : ''}${bot.unitEconomics.roiPerDayPct.toFixed(1)}% · `
+                                : ''}
+                              {bot.unitEconomics.arbitragePerHour.toFixed(2)} arb/h ({bot.unitEconomics.holdHours.toFixed(1)}h)
+                            </div>
+                            {bot.unitEconomics.isStagnant && (
+                              <div className="text-amber-300 font-bold">
+                                Stagnant: {bot.unitEconomics.stagnantMinutes}m fără arbitraj
+                              </div>
+                            )}
+                            {bot.unitEconomics.fundingDragPctOfGridProfit !== null && (
+                              <div className="text-rose-300">
+                                Funding drag: {bot.unitEconomics.fundingDragPctOfGridProfit.toFixed(1)}% din Grid
+                              </div>
+                            )}
                           </div>
                         )}
                         {bot.withdrawAdvisory && (
@@ -2344,7 +2673,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
               <History className="w-4 h-4 text-cyan-400" />
               <span>Istoric {displayInstrument}</span>
             </h3>
-            <div className="flex items-center gap-1.5 text-xs">
+            <div className="flex flex-wrap items-center gap-1.5 text-xs">
               <button
                 type="button"
                 onClick={() => setHistoryTab('SIGNALS')}
@@ -2367,6 +2696,21 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
               >
                 Boți Închiși OKX ({closedBots.length})
               </button>
+              <button
+                type="button"
+                onClick={() => setHistoryTab('ATTRIBUTION')}
+                className={`px-3 py-1.5 rounded font-bold cursor-pointer border whitespace-nowrap ${
+                  historyTab === 'ATTRIBUTION'
+                    ? 'bg-emerald-500 text-black border-emerald-400'
+                    : 'bg-black text-zinc-300 border-zinc-700 hover:text-white'
+                }`}
+              >
+                Atribuire Post-Trade (
+                {attributionScope === 'ALL'
+                  ? combinedAttributionSummary?.totalClosedBots ?? status?.attributionSummary?.totalClosedBots ?? closedBots.length
+                  : status?.attributionSummary?.totalClosedBots ?? closedBots.length}
+                )
+              </button>
             </div>
           </div>
 
@@ -2387,7 +2731,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                         {selectedAsset === 'BTC' ? 'Interval Grid ($1k)' : 'Interval Grid (ATR)'}
                       </th>
                       <th className="py-2 px-2 text-right">Probabilitate</th>
-                      <th className="py-2 px-2">Trigger / Status</th>
+                      <th className="py-2 px-2">Trigger / Regim</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-zinc-900">
@@ -2413,6 +2757,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                         <td className="py-2 px-2 text-[11px]">
                           <div className="text-zinc-300">
                             {s.trigger} · {s.invalidatedAt ? 'Invalidat' : s.riskStatus}
+                            {s.marketRegime ? ` · ${s.marketRegime}` : ''}
                             {s.telegramSent ? ' · TG ✓' : ''}
                           </div>
                           {s.invalidatedReason && (
@@ -2425,54 +2770,240 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                 </table>
               </div>
             )
-          ) : closedBots.length === 0 ? (
-            <div className="bg-black border border-zinc-800 rounded p-6 text-center text-xs text-zinc-400">
-              Niciun bot {displayInstrument} închis în istoric.
-            </div>
-          ) : (
-            <div className="overflow-x-auto max-h-80 overflow-y-auto">
-              <table className="w-full text-left border-collapse text-xs tabular-nums">
-                <thead>
-                  <tr className="border-b border-zinc-800 text-zinc-400 text-[11px] sticky top-0 bg-zinc-950">
-                    <th className="py-2 px-2">Închis la</th>
-                    <th className="py-2 px-2">Direcție</th>
-                    <th className="py-2 px-2">Interval Grid</th>
-                    <th className="py-2 px-2 text-right">Margin</th>
-                    <th className="py-2 px-2 text-right">PnL Total</th>
-                    <th className="py-2 px-2">Motiv Detectat</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-zinc-900">
-                  {closedBots.map((b: BtcMonitoredBot) => (
-                    <tr key={b.algoId} className="hover:bg-zinc-900/50">
-                      <td className="py-2 px-2 font-mono text-[11px] text-zinc-300 whitespace-nowrap">
-                        <span className="inline-flex items-center gap-1">
-                          <Clock className="w-3 h-3 text-zinc-500" />
-                          {formatRoTime(b.uTime)}
-                        </span>
-                      </td>
-                      <td className={`py-2 px-2 font-black uppercase ${directionTextClass(b.direction)}`}>
-                        {b.direction}
-                      </td>
-                      <td className="py-2 px-2 font-mono text-zinc-300 whitespace-nowrap">
-                        {formatUsd(b.minPx, gridBoundDecimals)} – {formatUsd(b.maxPx, gridBoundDecimals)} ({b.gridNum}g)
-                      </td>
-                      <td className="py-2 px-2 text-right font-mono text-zinc-200">
-                        ${b.investedMarginUSD.toFixed(2)}
-                      </td>
-                      <td className={`py-2 px-2 text-right font-mono font-bold ${b.totalPnlUSD >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                        {b.totalPnlUSD >= 0 ? '+' : ''}${b.totalPnlUSD.toFixed(2)} ({b.totalPnlPct >= 0 ? '+' : ''}
-                        {b.totalPnlPct.toFixed(2)}%)
-                      </td>
-                      <td className="py-2 px-2 text-[11px] text-zinc-300">
-                        {b.closeReasonLabel || b.state}
-                      </td>
+          ) : historyTab === 'BOTS' ? (
+            closedBots.length === 0 ? (
+              <div className="bg-black border border-zinc-800 rounded p-6 text-center text-xs text-zinc-400">
+                Niciun bot {displayInstrument} închis în istoric.
+              </div>
+            ) : (
+              <div className="overflow-x-auto max-h-80 overflow-y-auto">
+                <table className="w-full text-left border-collapse text-xs tabular-nums">
+                  <thead>
+                    <tr className="border-b border-zinc-800 text-zinc-400 text-[11px] sticky top-0 bg-zinc-950">
+                      <th className="py-2 px-2">Închis la</th>
+                      <th className="py-2 px-2">Direcție</th>
+                      <th className="py-2 px-2">Interval Grid</th>
+                      <th className="py-2 px-2 text-right">Margin</th>
+                      <th className="py-2 px-2 text-right">PnL Total</th>
+                      <th className="py-2 px-2">Motiv Detectat</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
+                  </thead>
+                  <tbody className="divide-y divide-zinc-900">
+                    {closedBots.map((b: BtcMonitoredBot) => (
+                      <tr key={b.algoId} className="hover:bg-zinc-900/50">
+                        <td className="py-2 px-2 font-mono text-[11px] text-zinc-300 whitespace-nowrap">
+                          <span className="inline-flex items-center gap-1">
+                            <Clock className="w-3 h-3 text-zinc-500" />
+                            {formatRoTime(b.uTime)}
+                          </span>
+                        </td>
+                        <td className={`py-2 px-2 font-black uppercase ${directionTextClass(b.direction)}`}>
+                          {b.direction}
+                        </td>
+                        <td className="py-2 px-2 font-mono text-zinc-300 whitespace-nowrap">
+                          {formatUsd(b.minPx, gridBoundDecimals)} – {formatUsd(b.maxPx, gridBoundDecimals)} ({b.gridNum}g)
+                        </td>
+                        <td className="py-2 px-2 text-right font-mono text-zinc-200">
+                          ${b.investedMarginUSD.toFixed(2)}
+                        </td>
+                        <td className={`py-2 px-2 text-right font-mono font-bold ${b.totalPnlUSD >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                          {b.totalPnlUSD >= 0 ? '+' : ''}${b.totalPnlUSD.toFixed(2)} ({b.totalPnlPct >= 0 ? '+' : ''}
+                          {b.totalPnlPct.toFixed(2)}%)
+                        </td>
+                        <td className="py-2 px-2 text-[11px] text-zinc-300">
+                          {b.closeReasonLabel || b.state}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )
+          ) : (() => {
+            const summary =
+              attributionScope === 'ALL'
+                ? combinedAttributionSummary || status?.attributionSummary || null
+                : status?.attributionSummary || null;
+            const records =
+              attributionScope === 'ALL'
+                ? combinedAttributionRecords.length > 0
+                  ? combinedAttributionRecords
+                  : status?.attributionRecords || []
+                : status?.attributionRecords || [];
+            if (!summary || summary.totalClosedBots === 0) {
+              return (
+                <div className="bg-black border border-zinc-800 rounded p-6 text-center text-xs text-zinc-400">
+                  Arhiva de atribuire post-trade este goală momentan. După închiderea boților BTC/ETH/ZEC, aici vor apărea statistici corelate cu regimul, ATR, ADX, Chop, ER și RPI de la intrare.
+                </div>
+              );
+            }
+            return (
+              <div className="space-y-3 text-xs tabular-nums">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="inline-flex bg-black border border-zinc-800 rounded p-0.5 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => setAttributionScope('ALL')}
+                      className={`px-2 py-1 rounded font-bold cursor-pointer ${
+                        attributionScope === 'ALL' ? 'bg-emerald-500 text-black' : 'text-zinc-300 hover:text-white'
+                      }`}
+                    >
+                      Toate (BTC/ETH/ZEC)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAttributionScope('ASSET')}
+                      className={`px-2 py-1 rounded font-bold cursor-pointer ${
+                        attributionScope === 'ASSET' ? 'bg-amber-400 text-black' : 'text-zinc-300 hover:text-white'
+                      }`}
+                    >
+                      Doar {selectedAsset}
+                    </button>
+                  </div>
+                  <div className="font-mono text-[11px] text-zinc-400">
+                    Atribuiți la intrare: {summary.attributedBotsCount}/{summary.totalClosedBots} · Grid: $
+                    {summary.totalGridProfitUSD.toFixed(2)} · Fees/Fund: ${(summary.totalFeesUSD + summary.totalFundingUSD).toFixed(2)}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 font-mono">
+                  <div className="bg-black border border-zinc-800 rounded p-2">
+                    <div className="text-[10px] text-zinc-400">Boți Închiși</div>
+                    <div className="font-bold text-white">{summary.totalClosedBots} ({summary.wins}W / {summary.losses}L)</div>
+                  </div>
+                  <div className="bg-black border border-zinc-800 rounded p-2">
+                    <div className="text-[10px] text-zinc-400">Win Rate</div>
+                    <div className="font-bold text-cyan-300">{summary.winRatePct.toFixed(1)}%</div>
+                  </div>
+                  <div className="bg-black border border-zinc-800 rounded p-2">
+                    <div className="text-[10px] text-zinc-400">Profit Factor</div>
+                    <div className="font-bold text-white">{summary.profitFactor !== null ? summary.profitFactor.toFixed(2) : '—'}</div>
+                  </div>
+                  <div className="bg-black border border-zinc-800 rounded p-2">
+                    <div className="text-[10px] text-zinc-400">Expectancy / Bot</div>
+                    <div className={`font-bold ${summary.expectancyUSD >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                      {summary.expectancyUSD >= 0 ? '+' : ''}${summary.expectancyUSD.toFixed(2)}
+                    </div>
+                  </div>
+                  <div className="bg-black border border-zinc-800 rounded p-2">
+                    <div className="text-[10px] text-zinc-400">PnL Net Cumulat</div>
+                    <div className={`font-bold ${summary.totalNetPnlUSD >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                      {summary.totalNetPnlUSD >= 0 ? '+' : ''}${summary.totalNetPnlUSD.toFixed(2)}
+                    </div>
+                  </div>
+                  <div className="bg-black border border-zinc-800 rounded p-2">
+                    <div className="text-[10px] text-zinc-400">Durată Medie</div>
+                    <div className="font-bold text-zinc-200">{summary.avgHoldHours.toFixed(1)}h</div>
+                  </div>
+                </div>
+
+                {summary.insights.length > 0 && (
+                  <div className="bg-black border border-zinc-800 rounded p-2.5 text-[11px] text-zinc-300 space-y-0.5">
+                    {summary.insights.map((ins, i) => (
+                      <div key={i}>• {ins}</div>
+                    ))}
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="overflow-x-auto bg-black border border-zinc-800 rounded p-2">
+                    <div className="text-[10px] font-bold text-zinc-400 mb-1">După Regim Intrare</div>
+                    <table className="w-full text-left text-[11px] font-mono">
+                      <thead>
+                        <tr className="border-b border-zinc-800 text-zinc-500">
+                          <th className="py-1">Regim</th>
+                          <th className="py-1 text-right">Nr</th>
+                          <th className="py-1 text-right">Win%</th>
+                          <th className="py-1 text-right">PF</th>
+                          <th className="py-1 text-right">Net $</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-zinc-900">
+                        {summary.byMarketRegime.map((b) => (
+                          <tr key={b.key}>
+                            <td className="py-1 text-zinc-200">{b.key}</td>
+                            <td className="py-1 text-right">{b.count}</td>
+                            <td className="py-1 text-right">{b.winRatePct.toFixed(0)}%</td>
+                            <td className="py-1 text-right">{b.profitFactor ?? '—'}</td>
+                            <td className={`py-1 text-right font-bold ${b.netPnlUSD >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                              {b.netPnlUSD >= 0 ? '+' : ''}${b.netPnlUSD.toFixed(2)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  <div className="overflow-x-auto bg-black border border-zinc-800 rounded p-2">
+                    <div className="text-[10px] font-bold text-zinc-400 mb-1">După Direcție Grid</div>
+                    <table className="w-full text-left text-[11px] font-mono">
+                      <thead>
+                        <tr className="border-b border-zinc-800 text-zinc-500">
+                          <th className="py-1">Direcție</th>
+                          <th className="py-1 text-right">Nr</th>
+                          <th className="py-1 text-right">Win%</th>
+                          <th className="py-1 text-right">Exp $</th>
+                          <th className="py-1 text-right">Net $</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-zinc-900">
+                        {summary.byDirection.map((b) => (
+                          <tr key={b.key}>
+                            <td className={`py-1 font-bold ${directionTextClass(b.key)}`}>{b.key}</td>
+                            <td className="py-1 text-right">{b.count}</td>
+                            <td className="py-1 text-right">{b.winRatePct.toFixed(0)}%</td>
+                            <td className="py-1 text-right">${b.expectancyUSD.toFixed(2)}</td>
+                            <td className={`py-1 text-right font-bold ${b.netPnlUSD >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                              {b.netPnlUSD >= 0 ? '+' : ''}${b.netPnlUSD.toFixed(2)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
+                <div className="overflow-x-auto max-h-56 overflow-y-auto">
+                  <table className="w-full text-left border-collapse text-[11px] tabular-nums font-mono">
+                    <thead>
+                      <tr className="border-b border-zinc-800 text-zinc-400 sticky top-0 bg-zinc-950">
+                        <th className="py-1.5 px-2">Închis</th>
+                        <th className="py-1.5 px-2">Monedă / Dir</th>
+                        <th className="py-1.5 px-2">Context Intrare</th>
+                        <th className="py-1.5 px-2 text-right">Hold</th>
+                        <th className="py-1.5 px-2 text-right">Grid / Fee+Fund</th>
+                        <th className="py-1.5 px-2 text-right">Net PnL</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-zinc-900">
+                      {records.slice(0, 40).map((r) => (
+                        <tr key={`${r.asset}-${r.algoId}`} className="hover:bg-zinc-900/50">
+                          <td className="py-1.5 px-2 text-zinc-300 whitespace-nowrap">{formatRoTime(r.uTime)}</td>
+                          <td className="py-1.5 px-2">
+                            <span className="font-bold text-white">{r.asset}</span>{' '}
+                            <span className={directionTextClass(r.direction)}>{r.direction.toUpperCase()}</span>
+                          </td>
+                          <td className="py-1.5 px-2 text-zinc-300">
+                            {r.entryContext?.attributionQuality === 'UNATTRIBUTED' || !r.entryContext
+                              ? 'Neatribuit (istoric vechi)'
+                              : `${r.entryContext.marketRegime || '—'} · ${r.entryContext.volatilityRegime || '—'} · Sc ${r.entryContext.finalScore ?? '—'}${r.entryContext.adx1h != null ? ` · ADX ${r.entryContext.adx1h}` : ''}`}
+                          </td>
+                          <td className="py-1.5 px-2 text-right text-zinc-400">{r.holdHours.toFixed(1)}h</td>
+                          <td className="py-1.5 px-2 text-right text-zinc-300">
+                            +${r.gridProfitUSD.toFixed(2)} / ${(r.feeUSD + r.fundingFeeUSD).toFixed(2)}
+                          </td>
+                          <td className={`py-1.5 px-2 text-right font-bold ${r.totalPnlUSD >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                            {r.totalPnlUSD >= 0 ? '+' : ''}${r.totalPnlUSD.toFixed(2)} ({r.totalPnlPct >= 0 ? '+' : ''}
+                            {r.totalPnlPct.toFixed(1)}%)
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            );
+          })()}
         </section>
       </div>
     </div>

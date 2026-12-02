@@ -25,7 +25,10 @@ import {
   RpiSnapshot,
   XPerpActiveBotEntry,
   XPerpAssetKey,
+  XPerpAttributionRecord,
+  XPerpAttributionSummary,
   XPerpLiveExecutionRecord,
+  XPerpPortfolioRiskSnapshot,
   XPerpTrailingTpState,
 } from '../../shared/types';
 import { IExecutionAdapter } from '../exchange/IExecutionAdapter';
@@ -43,6 +46,10 @@ import {
   type XPerpCapitalAvailability,
   type XPerpTrailingControlPort,
 } from '../engine/grid/BtcXPerpSignalMonitor';
+import {
+  computeAttributionSummary,
+  computePortfolioCorrelationAndExposure,
+} from '../engine/grid/xPerpAnalytics';
 import { NeutralGridAnalyzer } from '../engine/grid/NeutralGridAnalyzer';
 import { GridOptimizer } from '../engine/grid/GridOptimizer';
 import { GridJournal } from '../engine/grid/GridJournal';
@@ -402,6 +409,10 @@ export class TradeBot {
         this.okxAdapter.getNativeContractGridDetails(algoId, isDemo),
       getCapitalAvailability: (requiredMarginUSD: number, forceRefresh?: boolean) =>
         this.getXPerpCapitalAvailability(requiredMarginUSD, forceRefresh),
+      getFeeRates: () => {
+        const info = this.okxAdapter.getCachedFeeTierInfo();
+        return { makerFeeRate: info.makerFeeRate, takerFeeRate: info.takerFeeRate };
+      },
     };
     const xPerpAuditHook = (
       type: 'CONFIG_UPDATED' | 'GRID_RISK_TRIGGERED' | 'RISK_REJECTED' | 'SCAN_COMPLETED',
@@ -426,6 +437,10 @@ export class TradeBot {
       stopNativeContractGrid: (p) => this.okxAdapter.stopNativeContractGrid(p),
       closeNativeContractGridPosition: (p) => this.okxAdapter.closeNativeContractGridPosition(p),
       getTakerFeeRate: () => this.okxAdapter.getCachedFeeTierInfo().takerFeeRate,
+      getFeeRates: () => {
+        const info = this.okxAdapter.getCachedFeeTierInfo();
+        return { makerFeeRate: info.makerFeeRate, takerFeeRate: info.takerFeeRate };
+      },
     };
 
     this.btcSignalMonitor = new BtcXPerpSignalMonitor(xPerpReadOnlyPort, {
@@ -2873,6 +2888,9 @@ export class TradeBot {
     rpiConfig: RpiConfig;
     lastLiveDecision: XPerpLiveExecutionRecord | null;
     allActiveBots: XPerpActiveBotEntry[];
+    portfolioRisk: XPerpPortfolioRiskSnapshot;
+    combinedAttributionSummary: XPerpAttributionSummary;
+    combinedAttributionRecords: XPerpAttributionRecord[];
   } {
     const summaries = this.getXPerpSummaries();
     const ranking = rankXPerpCandidates({
@@ -2901,11 +2919,31 @@ export class TradeBot {
       }
     }
     this.lastXPerpRankingChangeKey = rankingKey;
+
+    const allActiveBots = this.getAllActiveXPerpBots();
+    const portfolioRisk = computePortfolioCorrelationAndExposure({
+      klinesByAsset: {
+        BTC: this.btcSignalMonitor.getCachedKlinesForCorrelation(),
+        ETH: this.ethSignalMonitor.getCachedKlinesForCorrelation(),
+        ZEC: this.zecSignalMonitor.getCachedKlinesForCorrelation(),
+      },
+      activeBots: allActiveBots,
+    });
+
+    const combinedArchive = [
+      ...this.btcSignalMonitor.getAttributionArchive(),
+      ...this.ethSignalMonitor.getAttributionArchive(),
+      ...this.zecSignalMonitor.getAttributionArchive(),
+    ].sort((a, b) => b.uTime - a.uTime);
+
     return {
       ranking,
       rpiConfig: sanitizeRpiConfig(this.btcSignalMonitor.getConfig().rpi),
       lastLiveDecision: this.lastXPerpLiveDecision || null,
-      allActiveBots: this.getAllActiveXPerpBots(),
+      allActiveBots,
+      portfolioRisk,
+      combinedAttributionSummary: computeAttributionSummary(combinedArchive),
+      combinedAttributionRecords: combinedArchive.slice(0, 120),
     };
   }
 

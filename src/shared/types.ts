@@ -1588,6 +1588,7 @@ export interface BtcMarketIndicatorsSnapshot {
   structure4h: 'BULLISH_HH_HL' | 'BEARISH_LH_LL' | 'RANGE';
   adx15m: number | null;
   adx1h: number | null;
+  adx4h?: number | null;
   plusDi1h: number | null;
   minusDi1h: number | null;
   choppiness1h: number | null;
@@ -1716,6 +1717,205 @@ export interface XPerpWithdrawAdvisory {
   reason: string;
 }
 
+export type XPerpMarketRegime =
+  | 'SIDEWAYS'
+  | 'BULLISH_TREND'
+  | 'BEARISH_TREND'
+  | 'HIGH_VOLATILITY';
+
+export interface XPerpMarketRegimeAssessment {
+  regime: XPerpMarketRegime;
+  rawRegime: XPerpMarketRegime;
+  hysteresisApplied: boolean;
+  holdCount: number;
+  mtfAligned: boolean;
+  trend1h: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+  trend4h: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+  mtfConflictDetail?: string;
+  contradictionResolved: boolean;
+  contradictionDetail?: string;
+  recommendedGridFit: XPerpBotTypeRecommendation;
+  adx4h: number | null;
+  reason: string;
+}
+
+export type XPerpVolatilityRegime = 'LOW' | 'NORMAL' | 'HIGH' | 'EXTREME';
+export type XPerpSessionLabel = 'ASIA' | 'EU_OPEN' | 'US_OPEN' | 'US_CLOSE' | 'WEEKEND';
+
+export interface XPerpVolatilityRegimeAssessment {
+  regime: XPerpVolatilityRegime;
+  atr1hPercentile: number | null;
+  atr1hHistoryBars: number;
+  atr15mExpansionRatio: number | null;
+  abnormalVolatility: boolean;
+  abnormalReason?: string;
+  sessionLabel: XPerpSessionLabel;
+  sessionUtcHour: number;
+  sessionVolRatio: number | null;
+  sessionSampleCount: number;
+  gridSuitability: 'OPTIMAL' | 'CAUTION' | 'UNFAVORABLE';
+  advisory: string;
+}
+
+export interface XPerpSlStressTestResult {
+  simulatedMarginUSD: number;
+  simulatedLeverage: number;
+  simulatedNotionalUSD: number;
+  lossAtMinPxUSD: number;
+  lossAtMinPxPct: number;
+  lossAtMaxPxUSD: number;
+  lossAtMaxPxPct: number;
+  worstCaseLossUSD: number;
+  worstCaseLossPct: number;
+  worstCaseDirection: 'DOWN_TO_MIN' | 'UP_TO_MAX';
+  estimatedLiqPx: number | null;
+  liqDistancePct: number | null;
+  recommendedSlPct: number;
+  recommendedSlTriggerMovePct: number;
+  fixedSl25MovePct: number;
+  slInside15mAtrNoise: boolean;
+  atr1hToBandRatioPct: number;
+  limitations: string[];
+}
+
+export interface XPerpPreTradeUnitEconomics {
+  gridStepPct: number;
+  makerFeeRatePct: number;
+  takerFeeRatePct: number;
+  spreadBps: number;
+  roundTripMakerFeePct: number;
+  netCapturePerCyclePct: number;
+  netCapturePerCycleUSD: number;
+  breakEvenCyclesForTp5: number | null;
+  breakEvenFeeCoverCycles: number | null;
+  fundingRate8hPct: number;
+  projectedDailyFundingUSD: number;
+  fundingImpactLabel: 'FAVORABLE' | 'NEUTRAL' | 'DRAG';
+}
+
+export interface XPerpBotUnitEconomics {
+  realizedGridProfitUSD: number;
+  floatingUnpairedUSD: number;
+  feesAndFundingUSD: number;
+  netPnlUSD: number;
+  netPnlPct: number;
+  roiPerDayPct: number | null;
+  arbitragePerHour: number;
+  holdHours: number;
+  stagnantMinutes: number;
+  isStagnant: boolean;
+  fundingDragPctOfGridProfit: number | null;
+  projectedDailyFundingUSD: number | null;
+  feeDragPctOfGridProfit: number | null;
+}
+
+export interface XPerpCorrelationPair {
+  pair: 'BTC-ETH' | 'BTC-ZEC' | 'ETH-ZEC';
+  assetA: XPerpAssetKey;
+  assetB: XPerpAssetKey;
+  corr4h: number | null;
+  corr24h: number | null;
+  corr7d: number | null;
+  bars4h: number;
+  bars24h: number;
+  bars7d: number;
+  riskFlag: 'HIGH_CORR' | 'MODERATE' | 'DIVERSIFIED' | 'INSUFFICIENT_DATA';
+}
+
+export interface XPerpPortfolioRiskSnapshot {
+  computedAt: number;
+  pairs: XPerpCorrelationPair[];
+  exposure: {
+    activeBotsCount: number;
+    totalMarginUSD: number;
+    longNotionalUSD: number;
+    shortNotionalUSD: number;
+    neutralNotionalUSD: number;
+    netDeltaUSD: number;
+    netDeltaPctOfGross: number;
+    grossNotionalUSD: number;
+    byAsset: Record<
+      XPerpAssetKey,
+      {
+        botsCount: number;
+        marginUSD: number;
+        netDeltaUSD: number;
+        grossNotionalUSD: number;
+      }
+    >;
+  };
+  concentrationWarnings: string[];
+  diversificationAlerts: string[];
+}
+
+export interface XPerpBotEntryContext {
+  algoId: string;
+  asset: XPerpAssetKey;
+  capturedAt: number;
+  attributionQuality: 'MATCHED_AT_OPEN' | 'RECENT_SIGNAL' | 'UNATTRIBUTED';
+  matchedSignalId?: string;
+  recommendedBotType?: XPerpBotTypeRecommendation;
+  marketRegime?: XPerpMarketRegime;
+  volatilityRegime?: XPerpVolatilityRegime;
+  adx1h?: number | null;
+  choppiness1h?: number | null;
+  efficiencyRatio1h?: number | null;
+  atr1hPct?: number | null;
+  rpiSharePct?: number | null;
+  finalScore?: number | null;
+}
+
+export interface XPerpAttributionRecord {
+  algoId: string;
+  asset: XPerpAssetKey;
+  instId: string;
+  direction: BtcMonitoredBotDirection;
+  cTime: number;
+  uTime: number;
+  holdHours: number;
+  investedMarginUSD: number;
+  totalPnlUSD: number;
+  totalPnlPct: number;
+  gridProfitUSD: number;
+  floatProfitUSD: number;
+  feeUSD: number;
+  fundingFeeUSD: number;
+  arbitrageNum: number;
+  closeReasonLabel?: string;
+  entryContext?: XPerpBotEntryContext;
+}
+
+export interface XPerpAttributionBucketStats {
+  key: string;
+  count: number;
+  wins: number;
+  winRatePct: number;
+  netPnlUSD: number;
+  profitFactor: number | null;
+  expectancyUSD: number;
+  avgHoldHours: number;
+}
+
+export interface XPerpAttributionSummary {
+  totalClosedBots: number;
+  attributedBotsCount: number;
+  wins: number;
+  losses: number;
+  winRatePct: number;
+  totalNetPnlUSD: number;
+  totalGridProfitUSD: number;
+  totalFeesUSD: number;
+  totalFundingUSD: number;
+  profitFactor: number | null;
+  expectancyUSD: number;
+  avgHoldHours: number;
+  byAsset: XPerpAttributionBucketStats[];
+  byDirection: XPerpAttributionBucketStats[];
+  byMarketRegime: XPerpAttributionBucketStats[];
+  byVolatilityRegime: XPerpAttributionBucketStats[];
+  insights: string[];
+}
+
 export interface RpiAssetRankingEntry {
   rank: number;
   asset: XPerpAssetKey;
@@ -1734,6 +1934,9 @@ export interface RpiAssetRankingEntry {
   finalScore: number;
   recommendedDirection: BtcGridDirection | null;
   recommendedBotType: XPerpBotTypeRecommendation;
+  marketRegime?: XPerpMarketRegime;
+  volatilityRegime?: XPerpVolatilityRegime;
+  gridSuitability?: 'OPTIMAL' | 'CAUTION' | 'UNFAVORABLE';
   openPositionOnCreation?: boolean;
   openPositionOnCreationReason?: string;
   trailingRecommendation?: XPerpTrailingRecommendation;
@@ -1803,6 +2006,10 @@ export interface BtcSignalRecommendation {
   contributions: BtcIndicatorContribution[];
   calibration: BtcHistoricalCalibrationResult;
   indicators: BtcMarketIndicatorsSnapshot;
+  marketRegime?: XPerpMarketRegimeAssessment;
+  volatilityRegime?: XPerpVolatilityRegimeAssessment;
+  slStressTest?: XPerpSlStressTestResult;
+  preTradeUnitEconomics?: XPerpPreTradeUnitEconomics;
   issuedAt: number;
   validUntil: number;
   invalidatedAt?: number;
@@ -1897,6 +2104,8 @@ export interface BtcMonitoredBot {
   isCounterTrendShift?: boolean;
   withdrawAdvisory?: XPerpWithdrawAdvisory;
   trailingTp?: XPerpTrailingTpState;
+  unitEconomics?: XPerpBotUnitEconomics;
+  entryContext?: XPerpBotEntryContext;
   cTime: number;
   uTime: number;
   confirmedClosedAt?: number;
@@ -1945,6 +2154,8 @@ export interface BtcSignalHistoryEntry {
   rpiAdjustment?: number;
   finalScore?: number;
   recommendedBotType?: XPerpBotTypeRecommendation;
+  marketRegime?: XPerpMarketRegime;
+  volatilityRegime?: XPerpVolatilityRegime;
   liveEligibility?: XPerpLiveEligibilityStatus;
   rpiDataState?: RpiDataState;
   riskStatus: BtcSignalRiskStatus;
@@ -1962,6 +2173,8 @@ export interface BtcSignalsStatusSummary {
   currentPrice: number;
   recommendedDirection: BtcGridDirection | null;
   recommendedBotType?: XPerpBotTypeRecommendation;
+  marketRegime?: XPerpMarketRegime;
+  volatilityRegime?: XPerpVolatilityRegime;
   initialScore?: number;
   rpiAdjustment?: number;
   finalScore?: number;
@@ -1994,7 +2207,10 @@ export interface BtcSignalsFullStatus {
   activeBots: BtcMonitoredBot[];
   recentClosedBots: BtcMonitoredBot[];
   signalHistory: BtcSignalHistoryEntry[];
+  attributionSummary?: XPerpAttributionSummary;
+  attributionRecords?: XPerpAttributionRecord[];
   telegramConfigured: boolean;
   telegramNotificationsEnabled: boolean;
 }
+
 

@@ -37,8 +37,10 @@ export class PaperExecutionAdapter implements IExecutionAdapter {
   private latestPrices: Map<string, number> = new Map();
   private isWsConnected: boolean = false;
   private subscribedSymbols: Set<string> = new Set();
+  private activeSubscribedSymbols: Set<string> = new Set();
+  private confirmedSubscribedSymbols: Set<string> = new Set();
   private okxBaseUrl = 'https://eea.okx.com';
-  private wsBaseUrl = 'wss://wseea.okx.com:8443/ws/v5/public';
+  private wsBaseUrl = 'wss://wseea.okx.com/ws/v5/public';
   private executionQueue: Promise<any> = Promise.resolve();
   private metadataResolver?: (symbol: string) => InstrumentLotFilter | undefined;
 
@@ -557,13 +559,28 @@ export class PaperExecutionAdapter implements IExecutionAdapter {
   }
 
   public initWebSocket(symbols: string[] = []): void {
-    if (this.wsClient) return;
+    for (const raw of symbols) {
+      const instId = this.normalizeSymbol(raw);
+      if (instId) this.subscribedSymbols.add(instId);
+    }
+
+    if (this.wsClient) {
+      if (this.wsClient.readyState === WebSocket.OPEN) {
+        this.subscribeSymbols(symbols);
+      }
+      return;
+    }
 
     try {
       this.wsClient = new WebSocket(this.wsBaseUrl);
 
       this.wsClient.on('open', () => {
         this.isWsConnected = true;
+        this.activeSubscribedSymbols.clear();
+        this.confirmedSubscribedSymbols.clear();
+        console.log(
+          `[PaperAdapter WS] Connected (${this.wsBaseUrl}). Queued symbols=${this.subscribedSymbols.size}.`
+        );
         this.onConnectionChange?.(true, 'OKX EEA Paper Market Data WebSocket connected');
 
         if (this.pingInterval) clearInterval(this.pingInterval);
@@ -573,7 +590,7 @@ export class PaperExecutionAdapter implements IExecutionAdapter {
           }
         }, 20000);
 
-        this.subscribeSymbols(symbols);
+        this.subscribeSymbols(Array.from(this.subscribedSymbols));
       });
 
       this.wsClient.on('message', (data: WebSocket.Data) => {
@@ -581,6 +598,27 @@ export class PaperExecutionAdapter implements IExecutionAdapter {
         if (text === 'pong') return;
         try {
           const parsed = JSON.parse(text);
+          if (parsed.event === 'subscribe') {
+            const instId = parsed.arg?.instId || '';
+            if (parsed.arg?.channel === 'tickers' && instId) {
+              this.confirmedSubscribedSymbols.add(instId);
+            }
+            console.log(
+              `[PaperAdapter WS] Subscription confirmed: channel=${parsed.arg?.channel || 'unknown'} instId=${instId || 'N/A'}`
+            );
+            return;
+          }
+          if (parsed.event === 'error') {
+            const errInstId = parsed.arg?.instId;
+            if (errInstId) {
+              this.activeSubscribedSymbols.delete(errInstId);
+              this.confirmedSubscribedSymbols.delete(errInstId);
+            }
+            console.warn(
+              `[PaperAdapter WS] Server error event (code=${parsed.code ?? '?'}): ${parsed.msg || 'Unknown error'}`
+            );
+            return;
+          }
           if (parsed.arg?.channel === 'tickers' && Array.isArray(parsed.data)) {
             for (const item of parsed.data) {
               const instId = item.instId;
@@ -594,13 +632,26 @@ export class PaperExecutionAdapter implements IExecutionAdapter {
         } catch {}
       });
 
-      this.wsClient.on('close', () => {
+      this.wsClient.on('close', (code: number, reason: Buffer) => {
+        const reasonStr = reason ? reason.toString() : '';
+        if (this.pingInterval) {
+          clearInterval(this.pingInterval);
+          this.pingInterval = undefined;
+        }
         this.isWsConnected = false;
-        this.onConnectionChange?.(false, 'OKX EEA Paper Market Data WebSocket disconnected');
+        this.activeSubscribedSymbols.clear();
+        this.confirmedSubscribedSymbols.clear();
+        this.wsClient = undefined;
+        console.warn(
+          `[PaperAdapter WS] Disconnected (code=${code}, reason="${reasonStr || 'none'}", url=${this.wsBaseUrl}).`
+        );
+        this.onConnectionChange?.(false, `OKX EEA Paper Market Data WebSocket disconnected (code=${code})`);
       });
 
-      this.wsClient.on('error', (err) => {
-        console.warn('[PaperAdapter] WebSocket notice:', err.message || err);
+      this.wsClient.on('error', (err: any) => {
+        console.warn(
+          `[PaperAdapter WS Error] (${this.wsBaseUrl}) code=${err?.code || 'N/A'}: ${err?.message || err}`
+        );
       });
     } catch (err) {
       console.warn('[PaperAdapter] WebSocket initialization error:', err);
@@ -608,27 +659,44 @@ export class PaperExecutionAdapter implements IExecutionAdapter {
   }
 
   public subscribeSymbols(symbols: string[]) {
+    for (const raw of symbols) {
+      const instId = this.normalizeSymbol(raw);
+      if (instId) this.subscribedSymbols.add(instId);
+    }
+
     if (!this.wsClient || this.wsClient.readyState !== WebSocket.OPEN) {
-      symbols.forEach((s) => this.subscribedSymbols.add(this.normalizeSymbol(s)));
+      if (symbols.length > 0) {
+        console.log(
+          `[PaperAdapter WS] Socket not OPEN (state=${this.wsClient?.readyState ?? 'NONE'}); queued symbols, total desired=${this.subscribedSymbols.size}.`
+        );
+      }
       return;
     }
 
-    const newArgs: any[] = [];
-    for (const raw of symbols) {
-      const instId = this.normalizeSymbol(raw);
-      if (!this.subscribedSymbols.has(instId)) {
-        this.subscribedSymbols.add(instId);
+    const newArgs: Array<{ channel: string; instId: string }> = [];
+    for (const instId of this.subscribedSymbols) {
+      if (!this.activeSubscribedSymbols.has(instId)) {
         newArgs.push({ channel: 'tickers', instId });
       }
     }
 
     if (newArgs.length > 0) {
-      this.wsClient.send(
-        JSON.stringify({
-          op: 'subscribe',
-          args: newArgs,
-        })
-      );
+      try {
+        console.log(
+          `[PaperAdapter WS] Sending subscribe for ${newArgs.length} ticker channel(s): ${newArgs.map((a) => a.instId).join(', ')}`
+        );
+        this.wsClient.send(
+          JSON.stringify({
+            op: 'subscribe',
+            args: newArgs,
+          })
+        );
+        for (const arg of newArgs) {
+          this.activeSubscribedSymbols.add(arg.instId);
+        }
+      } catch (err: any) {
+        console.warn('[PaperAdapter WS] Failed sending subscribe:', err?.message || err);
+      }
     }
   }
 
@@ -654,5 +722,7 @@ export class PaperExecutionAdapter implements IExecutionAdapter {
       this.wsClient = undefined;
     }
     this.isWsConnected = false;
+    this.activeSubscribedSymbols.clear();
+    this.confirmedSubscribedSymbols.clear();
   }
 }

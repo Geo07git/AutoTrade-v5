@@ -247,8 +247,8 @@ export class OKXAdapter implements IExecutionAdapter {
   private isDemo: boolean;
   private region: 'EEA' | 'GLOBAL' | 'AUTO' = 'AUTO';
   private restBaseUrl: string = 'https://eea.okx.com';
-  private wsBaseUrl: string = 'wss://wseea.okx.com:8443/ws/v5/public';
-  private wsPrivateUrl: string = 'wss://wseea.okx.com:8443/ws/v5/private';
+  private wsBaseUrl: string = 'wss://wseea.okx.com/ws/v5/public';
+  private wsPrivateUrl: string = 'wss://wseea.okx.com/ws/v5/private';
 
   private wsPublic?: WebSocket;
   private wsPrivate?: WebSocket;
@@ -258,6 +258,12 @@ export class OKXAdapter implements IExecutionAdapter {
   private configuredLeverageSymbols: Set<string> = new Set();
   private isWsConnected: boolean = false;
   private subscribedSymbols: Set<string> = new Set();
+  private activeSubscribedSymbols: Set<string> = new Set();
+  private confirmedSubscribedSymbols: Set<string> = new Set();
+  private wsPublicReconnectTimer?: NodeJS.Timeout;
+  private wsPrivateReconnectTimer?: NodeJS.Timeout;
+  private wsPublicReconnectAttempts: number = 0;
+  private wsPrivateReconnectAttempts: number = 0;
   private leverage: string = '1';
   private marginMode: 'cross' | 'isolated' = 'cross';
   private accountPosMode: 'long_short' | 'net' | null = null;
@@ -393,13 +399,13 @@ export class OKXAdapter implements IExecutionAdapter {
     this.region = region;
     if (region === 'GLOBAL') {
       this.restBaseUrl = 'https://www.okx.com';
-      this.wsBaseUrl = 'wss://ws.okx.com:8443/ws/v5/public';
-      this.wsPrivateUrl = 'wss://ws.okx.com:8443/ws/v5/private';
+      this.wsBaseUrl = 'wss://ws.okx.com/ws/v5/public';
+      this.wsPrivateUrl = 'wss://ws.okx.com/ws/v5/private';
     } else {
       // Default to EEA for European users (Romania)
       this.restBaseUrl = 'https://eea.okx.com';
-      this.wsBaseUrl = 'wss://wseea.okx.com:8443/ws/v5/public';
-      this.wsPrivateUrl = 'wss://wseea.okx.com:8443/ws/v5/private';
+      this.wsBaseUrl = 'wss://wseea.okx.com/ws/v5/public';
+      this.wsPrivateUrl = 'wss://wseea.okx.com/ws/v5/private';
     }
   }
 
@@ -2441,17 +2447,53 @@ export class OKXAdapter implements IExecutionAdapter {
     }
   }
 
+  private isTlsHandshakeError(err: any): boolean {
+    const code = String(err?.code || '').toUpperCase();
+    const msg = String(err?.message || err || '').toLowerCase();
+    return (
+      code.startsWith('ERR_TLS') ||
+      code === 'EPROTO' ||
+      msg.includes('secure tls') ||
+      msg.includes('tls') ||
+      msg.includes('ssl') ||
+      msg.includes('certificate') ||
+      msg.includes('handshake')
+    );
+  }
+
   /**
    * Initializes and maintains WebSocket connection to OKX EEA
    */
   public initWebSocket(watchlist: string[] = ['BTC-USDT-SWAP', 'ETH-USDT-SWAP', 'SOL-USDT-SWAP']) {
-    if (this.wsPublic) return;
+    for (const raw of watchlist) {
+      const instId = this.normalizeSymbol(raw);
+      if (instId) this.subscribedSymbols.add(instId);
+    }
+
+    if (this.isClosingAdapter) return;
+    if (this.wsPublic) {
+      if (this.wsPublic.readyState === WebSocket.OPEN) {
+        this.subscribeSymbols(watchlist);
+      }
+      return;
+    }
+
+    if (this.wsPublicReconnectTimer) {
+      clearTimeout(this.wsPublicReconnectTimer);
+      this.wsPublicReconnectTimer = undefined;
+    }
 
     try {
       this.wsPublic = new WebSocket(this.wsBaseUrl);
 
       this.wsPublic.on('open', () => {
         this.isWsConnected = true;
+        this.wsPublicReconnectAttempts = 0;
+        this.activeSubscribedSymbols.clear();
+        this.confirmedSubscribedSymbols.clear();
+        console.log(
+          `[OKXAdapter WS Public] Connected (${this.wsBaseUrl}). Queued symbols=${this.subscribedSymbols.size} (awaiting subscribe confirmations).`
+        );
         this.onConnectionChange?.(true, 'OKX EEA WebSocket connected');
 
         // Start ping heartbeat every 20s
@@ -2462,8 +2504,8 @@ export class OKXAdapter implements IExecutionAdapter {
           }
         }, 20000);
 
-        // Subscribe to initial watchlist
-        this.subscribeSymbols(watchlist);
+        // Flush all desired subscriptions (watchlist + any pre-OPEN queued symbols)
+        this.subscribeSymbols(Array.from(this.subscribedSymbols));
       });
 
       this.wsPublic.on('message', (data: WebSocket.Data) => {
@@ -2472,6 +2514,34 @@ export class OKXAdapter implements IExecutionAdapter {
 
         try {
           const parsed = JSON.parse(text);
+          if (parsed.event === 'subscribe') {
+            const ch = parsed.arg?.channel || 'unknown';
+            const instId = parsed.arg?.instId || '';
+            if (ch === 'tickers' && instId) {
+              this.confirmedSubscribedSymbols.add(instId);
+            }
+            console.log(
+              `[OKXAdapter WS Public] Subscription confirmed: channel=${ch} instId=${instId || 'N/A'} (confirmed=${this.confirmedSubscribedSymbols.size}/${this.subscribedSymbols.size})`
+            );
+            return;
+          }
+          if (parsed.event === 'notice') {
+            console.warn(
+              `[OKXAdapter WS Public] Notice (code=${parsed.code ?? '?'}): ${parsed.msg || 'Server notice'}`
+            );
+            return;
+          }
+          if (parsed.event === 'error') {
+            const errInstId = parsed.arg?.instId;
+            if (errInstId) {
+              this.activeSubscribedSymbols.delete(errInstId);
+              this.confirmedSubscribedSymbols.delete(errInstId);
+            }
+            console.warn(
+              `[OKXAdapter WS Public] Subscription/server error event (code=${parsed.code ?? '?'}): ${parsed.msg || 'Unknown error'}`
+            );
+            return;
+          }
           if (parsed.arg?.channel === 'tickers' && Array.isArray(parsed.data)) {
             for (const item of parsed.data) {
               const instId = item.instId;
@@ -2484,20 +2554,46 @@ export class OKXAdapter implements IExecutionAdapter {
         } catch {}
       });
 
-      this.wsPublic.on('close', () => {
+      this.wsPublic.on('close', (code: number, reason: Buffer) => {
+        const reasonStr = reason ? reason.toString() : '';
+        if (this.pingInterval) {
+          clearInterval(this.pingInterval);
+          this.pingInterval = undefined;
+        }
         this.isWsConnected = false;
-        this.onConnectionChange?.(false, 'OKX EEA WebSocket closed');
+        this.activeSubscribedSymbols.clear();
+        this.confirmedSubscribedSymbols.clear();
+        console.warn(
+          `[OKXAdapter WS Public] Disconnected (code=${code}, reason="${reasonStr || 'none'}", url=${this.wsBaseUrl}, preservedSymbols=${this.subscribedSymbols.size}).`
+        );
+        this.onConnectionChange?.(false, `OKX EEA WebSocket closed (code=${code})`);
         // Auto-reconnect after 3s
-        setTimeout(() => {
-          if (!this.wsPublic || this.wsPublic.readyState === WebSocket.CLOSED) {
-            this.wsPublic = undefined;
-            this.initWebSocket(Array.from(this.subscribedSymbols));
-          }
-        }, 3000);
+        if (!this.isClosingAdapter && !this.wsPublicReconnectTimer) {
+          this.wsPublicReconnectAttempts += 1;
+          const attempt = this.wsPublicReconnectAttempts;
+          console.log(
+            `[OKXAdapter WS Public] Scheduling reconnect attempt #${attempt} in 3000ms (${this.wsBaseUrl}, symbols=${this.subscribedSymbols.size}).`
+          );
+          this.wsPublicReconnectTimer = setTimeout(() => {
+            this.wsPublicReconnectTimer = undefined;
+            if (
+              !this.isClosingAdapter &&
+              (!this.wsPublic || this.wsPublic.readyState === WebSocket.CLOSED)
+            ) {
+              this.wsPublic = undefined;
+              this.initWebSocket(Array.from(this.subscribedSymbols));
+            }
+          }, 3000);
+          this.wsPublicReconnectTimer.unref?.();
+        }
       });
 
       this.wsPublic.on('error', (err: any) => {
-        console.warn('[OKXAdapter WS Error]:', err?.message || err);
+        const isTls = this.isTlsHandshakeError(err);
+        const prefix = isTls ? '[OKXAdapter WS Public TLS Error]' : '[OKXAdapter WS Public Error]';
+        console.warn(
+          `${prefix} (${this.wsBaseUrl}) code=${err?.code || 'N/A'}: ${err?.message || err}`
+        );
         this.onConnectionChange?.(false, `OKX WebSocket error: ${err?.message || 'Error'}`);
       });
 
@@ -2513,7 +2609,11 @@ export class OKXAdapter implements IExecutionAdapter {
   private wsPrivateLoggedIn: boolean = false;
 
   private initPrivateWebSocket() {
-    if (this.wsPrivate || !this.hasCredentials() || this.credentialsPermanentlyFailed) return;
+    if (this.wsPrivate || !this.hasCredentials() || this.credentialsPermanentlyFailed || this.isClosingAdapter) return;
+    if (this.wsPrivateReconnectTimer) {
+      clearTimeout(this.wsPrivateReconnectTimer);
+      this.wsPrivateReconnectTimer = undefined;
+    }
     this.wsPrivateLoggedIn = false;
     this.wsPrivateQueue = [];
 
@@ -2521,6 +2621,8 @@ export class OKXAdapter implements IExecutionAdapter {
       this.wsPrivate = new WebSocket(this.wsPrivateUrl);
 
       this.wsPrivate.on('open', () => {
+        this.wsPrivateReconnectAttempts = 0;
+        console.log(`[OKXAdapter WS Private] Connected (${this.wsPrivateUrl}), sending auth login.`);
         const timestamp = (Math.floor(Date.now() / 1000)).toString();
         const sign = crypto.createHmac('sha256', this.secretKey).update(timestamp + 'GET/users/self/verify').digest('base64');
 
@@ -2542,13 +2644,31 @@ export class OKXAdapter implements IExecutionAdapter {
         if (text === 'pong') return;
         try {
           const parsed = JSON.parse(text);
-          if (parsed.event === 'error' && (parsed.code === '60009' || parsed.code === '60001' || parsed.code === '50105')) {
-            this.credentialsPermanentlyFailed = true;
-            try { this.wsPrivate?.close(); } catch {}
+          if (parsed.event === 'notice') {
+            console.warn(
+              `[OKXAdapter WS Private] Notice (code=${parsed.code ?? '?'}): ${parsed.msg || 'Server notice'}`
+            );
+            return;
+          }
+          if (parsed.event === 'error') {
+            console.warn(
+              `[OKXAdapter WS Private] Server error event (code=${parsed.code ?? '?'}): ${parsed.msg || 'Unknown error'}`
+            );
+            if (parsed.code === '60009' || parsed.code === '60001' || parsed.code === '50105') {
+              this.credentialsPermanentlyFailed = true;
+              try { this.wsPrivate?.close(); } catch {}
+              return;
+            }
+          }
+          if (parsed.event === 'subscribe') {
+            console.log(
+              `[OKXAdapter WS Private] Subscription confirmed: channel=${parsed.arg?.channel || 'unknown'} instType=${parsed.arg?.instType || 'ALL'}`
+            );
             return;
           }
           if (parsed.event === 'login' && parsed.code === '0') {
             this.wsPrivateLoggedIn = true;
+            console.log('[OKXAdapter WS Private] Login confirmed (code=0), sending subscribe (orders, positions, account).');
             this.sendPrivate({
               op: 'subscribe',
               args: [
@@ -2623,12 +2743,31 @@ export class OKXAdapter implements IExecutionAdapter {
         } catch {}
       });
 
-      this.wsPrivate.on('error', (err) => console.warn('[OKX Private WS Warning]', err?.message || err));
-      this.wsPrivate.on('close', () => {
+      this.wsPrivate.on('error', (err: any) => {
+        const isTls = this.isTlsHandshakeError(err);
+        const prefix = isTls ? '[OKXAdapter WS Private TLS Error]' : '[OKXAdapter WS Private Error]';
+        console.warn(
+          `${prefix} (${this.wsPrivateUrl}) code=${err?.code || 'N/A'}: ${err?.message || err}`
+        );
+      });
+      this.wsPrivate.on('close', (code: number, reason: Buffer) => {
+        const reasonStr = reason ? reason.toString() : '';
         this.wsPrivate = undefined;
         this.wsPrivateLoggedIn = false;
-        if (!this.credentialsPermanentlyFailed) {
-          setTimeout(() => this.initPrivateWebSocket(), 5000); // Reconnect
+        console.warn(
+          `[OKXAdapter WS Private] Disconnected (code=${code}, reason="${reasonStr || 'none'}", url=${this.wsPrivateUrl}).`
+        );
+        if (!this.credentialsPermanentlyFailed && !this.isClosingAdapter && !this.wsPrivateReconnectTimer) {
+          this.wsPrivateReconnectAttempts += 1;
+          const attempt = this.wsPrivateReconnectAttempts;
+          console.log(
+            `[OKXAdapter WS Private] Scheduling reconnect attempt #${attempt} in 5000ms (${this.wsPrivateUrl}).`
+          );
+          this.wsPrivateReconnectTimer = setTimeout(() => {
+            this.wsPrivateReconnectTimer = undefined;
+            this.initPrivateWebSocket();
+          }, 5000); // Reconnect
+          this.wsPrivateReconnectTimer.unref?.();
         }
       });
     } catch (err: any) {
@@ -2651,27 +2790,46 @@ export class OKXAdapter implements IExecutionAdapter {
   }
 
   public subscribeSymbols(symbols: string[]) {
+    for (const raw of symbols) {
+      const instId = this.normalizeSymbol(raw);
+      if (instId) {
+        this.subscribedSymbols.add(instId);
+      }
+    }
+
     if (!this.wsPublic || this.wsPublic.readyState !== WebSocket.OPEN) {
-      symbols.forEach((s) => this.subscribedSymbols.add(this.normalizeSymbol(s)));
+      if (symbols.length > 0) {
+        console.log(
+          `[OKXAdapter WS Public] Socket not OPEN (state=${this.wsPublic?.readyState ?? 'NONE'}); queued symbols, total desired=${this.subscribedSymbols.size}.`
+        );
+      }
       return;
     }
 
-    const newArgs: any[] = [];
-    for (const raw of symbols) {
-      const instId = this.normalizeSymbol(raw);
-      if (!this.subscribedSymbols.has(instId)) {
-        this.subscribedSymbols.add(instId);
+    const newArgs: Array<{ channel: string; instId: string }> = [];
+    for (const instId of this.subscribedSymbols) {
+      if (!this.activeSubscribedSymbols.has(instId)) {
         newArgs.push({ channel: 'tickers', instId });
       }
     }
 
     if (newArgs.length > 0) {
-      this.wsPublic.send(
-        JSON.stringify({
-          op: 'subscribe',
-          args: newArgs,
-        })
-      );
+      try {
+        console.log(
+          `[OKXAdapter WS Public] Sending subscribe for ${newArgs.length} ticker channel(s): ${newArgs.map((a) => a.instId).join(', ')}`
+        );
+        this.wsPublic.send(
+          JSON.stringify({
+            op: 'subscribe',
+            args: newArgs,
+          })
+        );
+        for (const arg of newArgs) {
+          this.activeSubscribedSymbols.add(arg.instId);
+        }
+      } catch (err: any) {
+        console.warn('[OKXAdapter WS Public] Failed sending subscribe:', err?.message || err);
+      }
     }
   }
 
@@ -3627,6 +3785,14 @@ export class OKXAdapter implements IExecutionAdapter {
       clearInterval(this.pingInterval);
       this.pingInterval = undefined;
     }
+    if (this.wsPublicReconnectTimer) {
+      clearTimeout(this.wsPublicReconnectTimer);
+      this.wsPublicReconnectTimer = undefined;
+    }
+    if (this.wsPrivateReconnectTimer) {
+      clearTimeout(this.wsPrivateReconnectTimer);
+      this.wsPrivateReconnectTimer = undefined;
+    }
     if (this.rpiPingInterval) {
       clearInterval(this.rpiPingInterval);
       this.rpiPingInterval = undefined;
@@ -3655,5 +3821,7 @@ export class OKXAdapter implements IExecutionAdapter {
     }
     this.isWsConnected = false;
     this.isRpiWsConnected = false;
+    this.activeSubscribedSymbols.clear();
+    this.confirmedSubscribedSymbols.clear();
   }
 }
