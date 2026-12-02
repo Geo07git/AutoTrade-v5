@@ -20,7 +20,7 @@
 #   4. compara HEAD cu origin/main; verifica si daca serverul raspunde pe port
 #   5. garda pe ce intra: .data\ trebuie sa fie ignorat, iar commit-urile de tras nu au
 #      voie sa atinga .data/, .env*, *.pem, *.key, *.zip, *.patch -> stop INAINTE de pull
-#   6. git pull --ff-only origin main   - NUMAI fast-forward
+#   6. git merge --ff-only origin/main   - NUMAI fast-forward (imun la pull.rebase)
 #   7. npm run lint (tsc --noEmit) cand s-a schimbat cod runtime (sau -ForceRestart)
 #   8. scripts\restart-app.ps1 (porneste `npm run dev` / `tsx server.ts`, fara build si fara PM2),
 #      sincron din terminal sau detasat prin WMI cand este apelat din interiorul procesului serverului
@@ -468,18 +468,21 @@ if ($behind -eq 0) {
     Write-Log ''
     Write-Log ("garda: {0} fisiere de adus, niciunul .data/.env/secret   |   .data ignorat: da" -f $incomingPaths.Count) 'Green'
 
-    # ------------------------------------------------------------------ 4. pull ff-only
+    # ------------------------------------------------------------------ 4. fast-forward ff-only
 
+    # Folosim `git merge --ff-only origin/$Branch` direct pe referinta deja adusa la pasul 1:
+    # evita o a doua conexiune la origin si nu intra niciodata pe calea `pull.rebase` / `FETCH_HEAD`
+    # (care poate esua cu "fatal: Cannot rebase onto multiple branches.").
     Write-Log ''
-    Write-Log ("2. git pull --ff-only origin {0}" -f $Branch) 'Cyan'
-    $pull = Invoke-Git -GitArgs @('pull', '--ff-only', 'origin', $Branch) -TimeoutSec ($GitTimeoutSec * 2)
+    Write-Log ("2. git merge --ff-only {0}" -f $remoteRef) 'Cyan'
+    $pull = Invoke-Git -GitArgs @('merge', '--ff-only', $remoteRef) -TimeoutSec ($GitTimeoutSec * 2)
     if ($pull.TimedOut) {
-        Exit-With -Code 1 -Message ("git pull a depasit {0}s." -f ($GitTimeoutSec * 2)) -Color Red
+        Exit-With -Code 1 -Message ("git merge --ff-only a depasit {0}s." -f ($GitTimeoutSec * 2)) -Color Red
     }
     if ($pull.ExitCode -ne 0) {
         Write-Log ($pull.StdErr.Trim()) 'Red'
         Write-Log ($pull.StdOut.Trim()) 'DarkGray'
-        Exit-With -Code 1 -Message 'git pull --ff-only a esuat (fisiere netracked ar fi suprascrise sau alta problema). Verifica mesajul de mai sus; nu am fortat nimic.' -Color Red
+        Exit-With -Code 1 -Message 'git merge --ff-only a esuat (fisiere netracked ar fi suprascrise sau alta problema). Verifica mesajul de mai sus; nu am fortat nimic.' -Color Red
     }
     $newRev = (Invoke-Git -GitArgs @('rev-parse', 'HEAD')).StdOut.Trim()
     Write-Log ("   ok -> {0}" -f $newRev.Substring(0, [Math]::Min(7, $newRev.Length))) 'Green'
