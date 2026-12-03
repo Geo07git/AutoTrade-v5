@@ -10,6 +10,7 @@ import {
   XPerpBotTypeRecommendation,
   XPerpBotUnitEconomics,
   XPerpCorrelationPair,
+  XPerpDirectionalGridCalculation,
   XPerpMarketRegime,
   XPerpMarketRegimeAssessment,
   XPerpPortfolioRiskSnapshot,
@@ -631,6 +632,312 @@ export function computePreTradeUnitEconomics(params: {
     fundingRate8hPct: round4(fundingRate8hPct),
     projectedDailyFundingUSD,
     fundingImpactLabel,
+  };
+}
+
+export const DIRECTIONAL_ADVERSE_BAND_OFFSET_PCT = 1.0;
+export const DIRECTIONAL_ADVERSE_TRAILING_TRIGGER_PCT = 2.0;
+export const DIRECTIONAL_FAVORABLE_EXTENSION_GRIDS = 5;
+export const DIRECTIONAL_DEFAULT_SL_MARGIN_PCT = 2.5;
+export const DIRECTIONAL_DEFAULT_TP_MARGIN_PCT = 5.0;
+
+/**
+ * Directional Asymmetric Futures Grid Calculation Model (OKX semantics).
+ * Explicitly strictly scoped to `'Long Grid'` and `'Short Grid'`.
+ * Returns `undefined` when called with `'Neutral Grid'` so Neutral Grid logic remains 100% isolated.
+ */
+export function computeDirectionalGridModel(params: {
+  asset?: XPerpAssetKey;
+  botType: XPerpBotTypeRecommendation;
+  openPrice: number;
+  rangeSpanUSD: number;
+  gridNum?: number;
+  minPx?: number;
+  maxPx?: number;
+  marginUSD?: number;
+  leverage?: number;
+  slMarginPct?: number;
+  tpMarginPct?: number;
+  openPositionOnCreation?: boolean;
+  makerFeeRate?: number;
+  takerFeeRate?: number;
+  spreadBps?: number;
+  fundingRate8hPct?: number;
+  favorableExtensionGrids?: number;
+  adverseBandOffsetPct?: number;
+  adverseTrailingTriggerPct?: number;
+  priceDecimals?: number;
+  gridDecimals?: number;
+}): XPerpDirectionalGridCalculation | undefined {
+  const {
+    asset = 'BTC',
+    botType,
+    openPrice,
+    rangeSpanUSD,
+    gridNum = 10,
+    marginUSD = 25,
+    leverage = 3,
+    slMarginPct = DIRECTIONAL_DEFAULT_SL_MARGIN_PCT,
+    tpMarginPct = DIRECTIONAL_DEFAULT_TP_MARGIN_PCT,
+    openPositionOnCreation = false,
+    makerFeeRate = 0.0002,
+    takerFeeRate = 0.0005,
+    spreadBps = 1.5,
+    fundingRate8hPct = 0,
+    favorableExtensionGrids = DIRECTIONAL_FAVORABLE_EXTENSION_GRIDS,
+    adverseBandOffsetPct = DIRECTIONAL_ADVERSE_BAND_OFFSET_PCT,
+    adverseTrailingTriggerPct = DIRECTIONAL_ADVERSE_TRAILING_TRIGGER_PCT,
+  } = params;
+
+  if (botType === 'Neutral Grid') {
+    return undefined;
+  }
+
+  const direction: BtcGridDirection = botType === 'Long Grid' ? 'LONG' : 'SHORT';
+  const pxDec = params.priceDecimals ?? (asset === 'BTC' ? 1 : 2);
+  const gridDec = params.gridDecimals ?? (asset === 'BTC' ? 0 : asset === 'ZEC' && openPrice < 200 ? 2 : 1);
+  const roundPx = (v: number): number => parseFloat(v.toFixed(pxDec));
+  const roundGrid = (v: number): number => parseFloat(v.toFixed(gridDec));
+
+  const safeOpen = Math.max(1e-6, openPrice);
+  const safeGridNum = Math.max(2, Math.round(gridNum || 10));
+  const safeSpan = Math.max(1e-4, rangeSpanUSD);
+  const safeAdversePct = Math.max(0.05, adverseBandOffsetPct);
+  const safeTrailingPct = Math.max(safeAdversePct, adverseTrailingTriggerPct);
+  const extGrids = Math.max(1, Math.round(favorableExtensionGrids));
+
+  const nominalAdverseOffsetUSD = safeOpen * (safeAdversePct / 100);
+  const nominalAdverseLimitPx =
+    direction === 'SHORT'
+      ? roundGrid(safeOpen + nominalAdverseOffsetUSD)
+      : roundGrid(Math.max(safeOpen * 0.1, safeOpen - nominalAdverseOffsetUSD));
+
+  let minPx: number;
+  let maxPx: number;
+
+  if (
+    typeof params.minPx === 'number' &&
+    Number.isFinite(params.minPx) &&
+    typeof params.maxPx === 'number' &&
+    Number.isFinite(params.maxPx) &&
+    params.maxPx > params.minPx
+  ) {
+    minPx = roundGrid(params.minPx);
+    maxPx = roundGrid(params.maxPx);
+  } else {
+    // Preserve exact ±1% edge whenever it occupies <= 35% of total span (e.g. $9,800/$1,000, ETH, ZEC);
+    // on fixed-span high-price BTC ($90k+ with $1k width), cap adverse side to <=25% of span so openPrice stays strictly inside.
+    const minTickCushion = Math.max(Math.pow(10, -gridDec), safeSpan * 0.08);
+    const maxAdverseCap = Math.max(minTickCushion, safeSpan * 0.25);
+    const effectiveOffset =
+      nominalAdverseOffsetUSD > safeSpan * 0.35
+        ? Math.min(nominalAdverseOffsetUSD, maxAdverseCap)
+        : Math.max(minTickCushion, nominalAdverseOffsetUSD);
+
+    if (direction === 'SHORT') {
+      maxPx = roundGrid(safeOpen + effectiveOffset);
+      minPx = roundGrid(Math.max(safeOpen * 0.1, maxPx - safeSpan));
+      if (minPx >= safeOpen) {
+        minPx = roundGrid(Math.max(safeOpen * 0.1, safeOpen - minTickCushion));
+        maxPx = roundGrid(minPx + safeSpan);
+      }
+    } else {
+      minPx = roundGrid(Math.max(safeOpen * 0.1, safeOpen - effectiveOffset));
+      maxPx = roundGrid(minPx + safeSpan);
+      if (maxPx <= safeOpen) {
+        maxPx = roundGrid(safeOpen + minTickCushion);
+        minPx = roundGrid(Math.max(safeOpen * 0.1, maxPx - safeSpan));
+      }
+    }
+  }
+
+  const actualSpan = Math.max(1e-6, roundGrid(maxPx - minPx));
+  const stepDec = Math.max(2, gridDec);
+  const gridStepUSD = parseFloat((actualSpan / safeGridNum).toFixed(stepDec));
+  const gridStepPct = round4((gridStepUSD / safeOpen) * 100);
+
+  const adverseLimitPx = direction === 'SHORT' ? maxPx : minPx;
+  const adverseRoomUSD =
+    direction === 'SHORT'
+      ? round2(Math.max(0, maxPx - safeOpen))
+      : round2(Math.max(0, safeOpen - minPx));
+  const favorableRoomUSD =
+    direction === 'SHORT'
+      ? round2(Math.max(0, safeOpen - minPx))
+      : round2(Math.max(0, maxPx - safeOpen));
+  const adverseOffsetCapped =
+    Math.abs(adverseRoomUSD - nominalAdverseOffsetUSD) >
+    Math.max(Math.pow(10, -gridDec) * 1.5, actualSpan * 0.02);
+  const effectiveAdverseOffsetPct = round3((adverseRoomUSD / safeOpen) * 100);
+  const favorableRoomPctOfBand = round2((favorableRoomUSD / actualSpan) * 100);
+  const adverseRoomPctOfBand = round2((adverseRoomUSD / actualSpan) * 100);
+  const favorableGridsApprox = round2(favorableRoomUSD / Math.max(1e-6, gridStepUSD));
+  const adverseGridsApprox = round2(adverseRoomUSD / Math.max(1e-6, gridStepUSD));
+
+  const favorableExtensionUSD = parseFloat((gridStepUSD * extGrids).toFixed(stepDec));
+
+  const trailingUpTriggerPx =
+    direction === 'SHORT'
+      ? roundGrid(safeOpen * (1 + safeTrailingPct / 100))
+      : roundGrid(maxPx + favorableExtensionUSD);
+  const trailingDownTriggerPx =
+    direction === 'SHORT'
+      ? roundGrid(Math.max(minPx * 0.1, minPx - favorableExtensionUSD))
+      : roundGrid(Math.max(safeOpen * 0.1, safeOpen * (1 - safeTrailingPct / 100)));
+
+  const adverseTrailingThresholdPx =
+    direction === 'SHORT' ? trailingUpTriggerPx : trailingDownTriggerPx;
+  const favorableTrailingTargetPx =
+    direction === 'SHORT' ? trailingDownTriggerPx : trailingUpTriggerPx;
+
+  const shiftedBandAfterExtension =
+    direction === 'SHORT'
+      ? {
+          minPx: trailingDownTriggerPx,
+          maxPx: roundGrid(trailingDownTriggerPx + actualSpan),
+        }
+      : {
+          minPx: roundGrid(Math.max(0.01, trailingUpTriggerPx - actualSpan)),
+          maxPx: trailingUpTriggerPx,
+        };
+
+  const outOfRangeBehaviorNote =
+    direction === 'SHORT'
+      ? `Dacă piața crește peste limita superioară $${maxPx} (prag advers +${safeTrailingPct}% = $${trailingUpTriggerPx}), botul suspendă temporar tranzacționarea în afara benzii fără a închide forțat; SL (-${slMarginPct}% marjă) protejează poziția existentă. Dacă piața scade, Trailing Down extinde favorabil câte o grilă până la ${extGrids} grile ($${trailingDownTriggerPx}).`
+      : `Dacă piața scade sub limita inferioară $${minPx} (prag advers -${safeTrailingPct}% = $${trailingDownTriggerPx}), botul suspendă temporar tranzacționarea în afara benzii fără a închide forțat; SL (-${slMarginPct}% marjă) protejează poziția existentă. Dacă piața crește, Trailing Up extinde favorabil câte o grilă până la ${extGrids} grile ($${trailingUpTriggerPx}).`;
+
+  const safeMargin = Math.max(5, marginUSD || 25);
+  const safeLev = Math.max(1, Math.min(20, leverage || 3));
+  const allocatedNotionalUSD = round2(safeMargin * safeLev);
+  const effectiveExposureRatio = openPositionOnCreation ? 0.85 : 0.68;
+  const effectiveExposureUSD = round2(allocatedNotionalUSD * effectiveExposureRatio);
+
+  const safeSlPct = Math.max(0.1, slMarginPct);
+  const safeTpPct = Math.max(0.1, tpMarginPct);
+  const slLossUSD = round2(safeMargin * (safeSlPct / 100));
+  const tpGrossUSD = round2(safeMargin * (safeTpPct / 100));
+
+  const slMovePctFullNotional = round4(safeSlPct / safeLev);
+  const tpMovePctFullNotional = round4(safeTpPct / safeLev);
+
+  const orderNotionalUSD = allocatedNotionalUSD / safeGridNum;
+  const netCyclePct = Math.max(0.001, gridStepPct - makerFeeRate * 200);
+  const netCycleUSD = orderNotionalUSD * (netCyclePct / 100);
+  const cyclesForTp5 = netCycleUSD > 0 ? Math.max(1, Math.ceil(tpGrossUSD / netCycleUSD)) : null;
+
+  const spreadFrac = Math.max(0, spreadBps) / 10000;
+  const makerCycleFeesUSD =
+    cyclesForTp5 !== null ? Math.min(cyclesForTp5, 40) * orderNotionalUSD * (makerFeeRate * 2) : 0;
+  const closeTakerFeeUSD = effectiveExposureUSD * takerFeeRate;
+  const estimatedFeesUSD = round4(makerCycleFeesUSD + closeTakerFeeUSD);
+
+  // 1x 8h funding interval baseline: positive = net cost paid, negative = net funding earned
+  const dirSign = direction === 'LONG' ? 1 : -1;
+  const estimatedFundingUSD = round4(dirSign * effectiveExposureUSD * (fundingRate8hPct / 100));
+  const estimatedSlippageUSD = round4(effectiveExposureUSD * (spreadFrac * 0.5 + 0.0002));
+  const totalEstimatedFrictionUSD = round4(
+    estimatedFeesUSD + estimatedFundingUSD + estimatedSlippageUSD
+  );
+
+  const netEstimatedProfitUSD = round4(tpGrossUSD - totalEstimatedFrictionUSD);
+  const netEstimatedProfitMarginPct = round2((netEstimatedProfitUSD / safeMargin) * 100);
+
+  const exitFrictionAtSlUSD = effectiveExposureUSD * (takerFeeRate + spreadFrac * 0.5 + 0.0002);
+  const slMovePctEffectiveExposure = round4(
+    effectiveExposureUSD > 0
+      ? Math.max(
+          slMovePctFullNotional * 0.5,
+          ((slLossUSD - exitFrictionAtSlUSD) / effectiveExposureUSD) * 100
+        )
+      : slMovePctFullNotional
+  );
+  const tpMovePctEffectiveExposure = round4(
+    effectiveExposureUSD > 0
+      ? ((tpGrossUSD + Math.max(0, totalEstimatedFrictionUSD)) / effectiveExposureUSD) * 100
+      : tpMovePctFullNotional
+  );
+
+  const adverseDirMult = direction === 'SHORT' ? 1 : -1;
+  const favorableDirMult = direction === 'SHORT' ? -1 : 1;
+
+  const slPriceFullNotional = roundPx(
+    Math.max(1e-4, safeOpen * (1 + adverseDirMult * (slMovePctFullNotional / 100)))
+  );
+  const slPriceEffectiveExposure = roundPx(
+    Math.max(1e-4, safeOpen * (1 + adverseDirMult * (slMovePctEffectiveExposure / 100)))
+  );
+  const tpPriceFullNotional = roundPx(
+    Math.max(1e-4, safeOpen * (1 + favorableDirMult * (tpMovePctFullNotional / 100)))
+  );
+  const tpPriceEffectiveExposure = roundPx(
+    Math.max(1e-4, safeOpen * (1 + favorableDirMult * (tpMovePctEffectiveExposure / 100)))
+  );
+
+  const nominalRiskRewardRatio = round2(safeTpPct / safeSlPct);
+  const effectiveRiskAtSlUSD = Math.max(
+    0.01,
+    slLossUSD + Math.max(0, estimatedFundingUSD) + exitFrictionAtSlUSD
+  );
+  const netRiskRewardRatio = round2(Math.max(0, netEstimatedProfitUSD) / effectiveRiskAtSlUSD);
+
+  return {
+    strategyType: botType,
+    direction,
+    openPrice: roundPx(safeOpen),
+    gridNum: safeGridNum,
+    rangeSpanUSD: actualSpan,
+    gridStepUSD,
+    gridStepPct,
+    minPx,
+    maxPx,
+    adverseLimitPx,
+    nominalAdverseLimitPx,
+    adverseOffsetPct: safeAdversePct,
+    effectiveAdverseOffsetPct,
+    adverseOffsetCapped,
+    favorableRoomUSD,
+    favorableRoomPctOfBand,
+    adverseRoomUSD,
+    adverseRoomPctOfBand,
+    favorableGridsApprox,
+    adverseGridsApprox,
+    trailingUpTriggerPx,
+    trailingDownTriggerPx,
+    adverseTrailingThresholdPct: safeTrailingPct,
+    adverseTrailingThresholdPx,
+    favorableExtensionGrids: extGrids,
+    favorableExtensionUSD,
+    favorableTrailingTargetPx,
+    shiftedBandAfterExtension,
+    outOfRangeBehaviorNote,
+    investedMarginUSD: round2(safeMargin),
+    leverage: safeLev,
+    allocatedNotionalUSD,
+    effectiveExposureRatio,
+    effectiveExposureUSD,
+    slMarginPct: safeSlPct,
+    slLossUSD,
+    slMovePctFullNotional,
+    slPriceFullNotional,
+    slMovePctEffectiveExposure,
+    slPriceEffectiveExposure,
+    tpMarginPct: safeTpPct,
+    tpGrossUSD,
+    tpMovePctFullNotional,
+    tpPriceFullNotional,
+    tpMovePctEffectiveExposure,
+    tpPriceEffectiveExposure,
+    estimatedFeesUSD,
+    estimatedFundingUSD,
+    estimatedSlippageUSD,
+    totalEstimatedFrictionUSD,
+    netEstimatedProfitUSD,
+    netEstimatedProfitMarginPct,
+    nominalRiskRewardRatio,
+    netRiskRewardRatio,
+    cyclesForTp5,
+    trailingTpSeparateNote:
+      'Trailing TP este gestionat separat de TB5 (protecție dinamică la +5% net și retragere configurabilă).',
   };
 }
 

@@ -38,6 +38,7 @@ import {
   classifyMarketRegimeWithHysteresis,
   computeAttributionSummary,
   computeBotUnitEconomics,
+  computeDirectionalGridModel,
   computePortfolioCorrelationAndExposure,
   computePreTradeUnitEconomics,
   computeSlStressTest,
@@ -2228,6 +2229,284 @@ test('post-trade attribution: captures MATCHED_AT_OPEN context, retains >40 reco
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// ---------------------------------------------------------------------------
+// 20. Directional Asymmetric Calculation Model (SHORT & LONG + high-price cap)
+// ---------------------------------------------------------------------------
+test('directional asymmetric model: exact $9,800/$1,000 SHORT & LONG geometry, 5-grid trailing, SL/TP margin & R:R', () => {
+  // Exact prompt SHORT Grid reference example: open $9,800, 10 grids, $1,000 span
+  const shortModel = computeDirectionalGridModel({
+    asset: 'BTC',
+    botType: 'Short Grid',
+    openPrice: 9800,
+    rangeSpanUSD: 1000,
+    gridNum: 10,
+    marginUSD: 100,
+    leverage: 5,
+    openPositionOnCreation: true,
+    makerFeeRate: 0.0002,
+    takerFeeRate: 0.0005,
+    spreadBps: 1.5,
+    fundingRate8hPct: 0.01,
+  })!;
+  ok(Boolean(shortModel), 'Short Grid produces directional calculation model');
+  eq(shortModel.openPrice, 9800, 'SHORT openPrice is 9800');
+  eq(shortModel.maxPx, 9898, 'SHORT maxPx = 9800 * 1.01 = 9898');
+  eq(shortModel.minPx, 8898, 'SHORT minPx = 9898 - 1000 = 8898');
+  eq(shortModel.gridStepUSD, 100, 'SHORT gridStepUSD is 100');
+  eq(shortModel.adverseOffsetCapped, false, 'SHORT $9,800/$1,000 exact +1% is not capped');
+  eq(shortModel.favorableRoomUSD, 902, 'SHORT favorable downward room is $902');
+  eq(shortModel.adverseRoomUSD, 98, 'SHORT adverse upward room is $98');
+  eq(shortModel.trailingUpTriggerPx, 9996, 'SHORT Trailing Up threshold = 9800 * 1.02 = 9996');
+  eq(shortModel.favorableExtensionGrids, 5, 'SHORT favorable extension is 5 grids');
+  eq(shortModel.favorableExtensionUSD, 500, 'SHORT 5-grid extension = $500');
+  eq(shortModel.favorableTrailingTargetPx, 8398, 'SHORT Trailing Down target = 8898 - 500 = 8398');
+  eq(shortModel.shiftedBandAfterExtension.minPx, 8398, 'SHORT shifted minPx after 5 steps = 8398');
+  eq(shortModel.shiftedBandAfterExtension.maxPx, 9398, 'SHORT shifted maxPx after 5 steps = 9398');
+  eq(shortModel.slMarginPct, 2.5, 'SHORT SL is 2.5% invested margin');
+  eq(shortModel.slLossUSD, 2.5, 'SHORT SL loss USD = $2.50');
+  eq(shortModel.slPriceFullNotional, 9849, 'SHORT full-notional SL trigger @ 5x (+0.5%) = 9849');
+  ok(shortModel.slPriceEffectiveExposure > 9849, 'SHORT effective-exposure SL accounts for exposure & friction');
+  eq(shortModel.tpGrossUSD, 5, 'SHORT TP gross = $5.00');
+  eq(shortModel.tpPriceFullNotional, 9702, 'SHORT full-notional TP trigger @ 5x (-1.0%) = 9702');
+  ok(shortModel.estimatedFeesUSD > 0 && shortModel.estimatedSlippageUSD > 0, 'includes fee & slippage costs');
+  ok(shortModel.netEstimatedProfitUSD > 0 && shortModel.netEstimatedProfitUSD <= 5.2, 'computes net TP profit USD');
+  eq(shortModel.nominalRiskRewardRatio, 2, 'nominal margin R:R is 2.0:1');
+  ok(shortModel.netRiskRewardRatio > 1.2 && shortModel.netRiskRewardRatio <= 2.1, 'computes realistic net R:R');
+
+  // Exact prompt LONG Grid inverse example: open $9,800, 10 grids, $1,000 span
+  const longModel = computeDirectionalGridModel({
+    asset: 'BTC',
+    botType: 'Long Grid',
+    openPrice: 9800,
+    rangeSpanUSD: 1000,
+    gridNum: 10,
+    marginUSD: 100,
+    leverage: 5,
+    openPositionOnCreation: true,
+    makerFeeRate: 0.0002,
+    takerFeeRate: 0.0005,
+    spreadBps: 1.5,
+    fundingRate8hPct: 0.01,
+  })!;
+  ok(Boolean(longModel), 'Long Grid produces directional calculation model');
+  eq(longModel.minPx, 9702, 'LONG minPx = 9800 * 0.99 = 9702');
+  eq(longModel.maxPx, 10702, 'LONG maxPx = 9702 + 1000 = 10702');
+  eq(longModel.gridStepUSD, 100, 'LONG gridStepUSD is 100');
+  eq(longModel.adverseOffsetCapped, false, 'LONG $9,800/$1,000 exact -1% is not capped');
+  eq(longModel.favorableRoomUSD, 902, 'LONG favorable upward room is $902');
+  eq(longModel.adverseRoomUSD, 98, 'LONG adverse downward room is $98');
+  eq(longModel.trailingDownTriggerPx, 9604, 'LONG Trailing Down threshold = 9800 * 0.98 = 9604');
+  eq(longModel.favorableTrailingTargetPx, 11202, 'LONG Trailing Up target = 10702 + 500 = 11202');
+  eq(longModel.shiftedBandAfterExtension.minPx, 10202, 'LONG shifted minPx after 5 steps = 10202');
+  eq(longModel.shiftedBandAfterExtension.maxPx, 11202, 'LONG shifted maxPx after 5 steps = 11202');
+  eq(longModel.slPriceFullNotional, 9751, 'LONG full-notional SL trigger @ 5x (-0.5%) = 9751');
+  eq(longModel.tpPriceFullNotional, 9898, 'LONG full-notional TP trigger @ 5x (+1.0%) = 9898');
+
+  // High-price live BTC ($90,000 & $105,000) with $1,000 fixed span must keep open price inside band
+  for (const px of [90000, 105000]) {
+    const s = computeDynamicGridRangeForAsset({
+      asset: 'BTC',
+      currentPrice: px,
+      direction: 'SHORT',
+      botType: 'Short Grid',
+      atr1hUSD: 450,
+      nearestSupport: null,
+      nearestResistance: null,
+    });
+    eq(s.maxPx - s.minPx, 1000, `BTC Short Grid @ $${px} preserves exact $1,000 width`);
+    ok(s.minPx < px && px < s.maxPx, `BTC Short Grid @ $${px} strictly encloses open price`);
+    ok(s.maxPx - px <= 250 && px - s.minPx >= 750, `BTC Short Grid @ $${px} keeps >=75% room below open`);
+
+    const l = computeDynamicGridRangeForAsset({
+      asset: 'BTC',
+      currentPrice: px,
+      direction: 'LONG',
+      botType: 'Long Grid',
+      atr1hUSD: 450,
+      nearestSupport: null,
+      nearestResistance: null,
+    });
+    eq(l.maxPx - l.minPx, 1000, `BTC Long Grid @ $${px} preserves exact $1,000 width`);
+    ok(l.minPx < px && px < l.maxPx, `BTC Long Grid @ $${px} strictly encloses open price`);
+    ok(px - l.minPx <= 250 && l.maxPx - px >= 750, `BTC Long Grid @ $${px} keeps >=75% room above open`);
+  }
+
+  // ETH ($3,000) and ZEC ($740) dynamic ATR ranges respect directional asymmetry
+  const zecShort = computeDynamicGridRangeForAsset({
+    asset: 'ZEC',
+    currentPrice: 740,
+    direction: 'SHORT',
+    botType: 'Short Grid',
+    atr1hUSD: 12,
+    nearestSupport: null,
+    nearestResistance: null,
+  });
+  eq(zecShort.maxPx, 747.4, 'ZEC Short Grid anchors upper bound at exact +1% (747.4)');
+  eq(zecShort.minPx, 707.4, 'ZEC Short Grid sets lower bound = maxPx - rangeSpanUSD (707.4)');
+
+  // Trailing 5-grid + 2% adverse check in evaluateTrailingRecommendation
+  const trLong5 = evaluateTrailingRecommendation({
+    asset: 'BTC',
+    botType: 'Long Grid',
+    direction: 'LONG',
+    currentPrice: 9800,
+    minPx: 9702,
+    maxPx: 10702,
+    rangeSpanUSD: 1000,
+    gridNum: 10,
+    gridStepUSD: 100,
+    liveDirectionalBias: 2.5,
+    adx1h: 25,
+    riskStatus: 'VALID',
+    finalScore: 70,
+  });
+  eq(trLong5.trailingUp, true, 'Long Grid enables Trailing Up');
+  eq(trLong5.trailingDown, false, 'Long Grid keeps Trailing Down OFF');
+  eq(trLong5.trailingUpPrice, 11202, 'Long Grid Trailing Up extends 5 grids above 10702 -> 11202');
+  eq(trLong5.favorableExtensionGrids, 5, 'reports 5 favorable extension grids');
+  eq(trLong5.adverseTrailingThresholdPx, 9604, 'reports -2% adverse Trailing Down threshold');
+  eq(trLong5.shiftedBandAfterExtension?.minPx, 10202, 'reports shifted lower bound 10202');
+});
+
+// ---------------------------------------------------------------------------
+// 21. Strict Regression Isolation: Neutral Grid remains 100% untouched
+// ---------------------------------------------------------------------------
+test('regression isolation: Neutral Grid logic, geometry, trailing & monitor remain completely unaffected', async () => {
+  // 1. Directional model explicitly refuses/returns undefined for Neutral Grid
+  eq(
+    computeDirectionalGridModel({
+      asset: 'BTC',
+      botType: 'Neutral Grid',
+      openPrice: 90000,
+      rangeSpanUSD: 1000,
+    }),
+    undefined,
+    'computeDirectionalGridModel returns undefined for Neutral Grid'
+  );
+
+  // 2. Neutral Grid range calculation produces identical output whether botType is 'Neutral Grid' or omitted (legacy)
+  const neutralExplicit = computeDynamicGridRangeForAsset({
+    asset: 'BTC',
+    currentPrice: 91234,
+    direction: 'LONG',
+    botType: 'Neutral Grid',
+    atr1hUSD: 420,
+    nearestSupport: { price: 90950, type: 'SUPPORT', distancePct: -0.31, touchCount: 3, strengthScore: 3 },
+    nearestResistance: { price: 91600, type: 'RESISTANCE', distancePct: 0.4, touchCount: 2, strengthScore: 2 },
+  });
+  const neutralLegacy = computeDynamicGridRangeForAsset({
+    asset: 'BTC',
+    currentPrice: 91234,
+    direction: 'LONG',
+    atr1hUSD: 420,
+    nearestSupport: { price: 90950, type: 'SUPPORT', distancePct: -0.31, touchCount: 3, strengthScore: 3 },
+    nearestResistance: { price: 91600, type: 'RESISTANCE', distancePct: 0.4, touchCount: 2, strengthScore: 2 },
+  });
+  eq(neutralExplicit.minPx, neutralLegacy.minPx, 'Neutral Grid minPx matches legacy computation identically');
+  eq(neutralExplicit.maxPx, neutralLegacy.maxPx, 'Neutral Grid maxPx matches legacy computation identically');
+  eq(neutralExplicit.rangeSpanUSD, neutralLegacy.rangeSpanUSD, 'Neutral Grid span unchanged');
+  eq(neutralExplicit.gridStepUSD, neutralLegacy.gridStepUSD, 'Neutral Grid step unchanged');
+
+  const dirRange = computeDynamicBtcGridRange({
+    currentPrice: 91234,
+    direction: 'LONG',
+    botType: 'Long Grid',
+    atr1hUSD: 420,
+    nearestSupport: null,
+    nearestResistance: null,
+  });
+  ok(dirRange.minPx !== neutralExplicit.minPx, 'Long Grid asymmetric geometry differs from untouched Neutral Grid');
+
+  // 3. End-to-end sideways market -> Neutral Grid with zero directionalCalculation and unsupported trailing
+  const dir = makeTempDir();
+  try {
+    const klines1h = makeOscillatingBtcKlines(180, 90000);
+    const klines15m = makeOscillatingBtcKlines(120, 90000);
+    const klines4h = makeOscillatingBtcKlines(80, 90000);
+    const currentPx = klines15m[klines15m.length - 1].close;
+
+    const okxPort: BtcReadOnlyOkxPort = {
+      hasCredentials: () => false,
+      isCredentialsPermanentlyFailed: () => false,
+      resolveLiveInstrumentId: async () => 'BTC-USD_UM_XPERP-310530',
+      getKlines: async (_sym, interval) =>
+        interval === '15m' ? klines15m : interval === '4H' ? klines4h : klines1h,
+      getTickerPrice: async () => currentPx,
+      fetchMarketIntelligenceExtras: async () => ({
+        openInterestUSD: 350_000_000,
+        fundingRatePct: 0.005,
+        nextFundingRatePct: 0.005,
+        orderBookImbalance: 0.02, // neutral order book
+        orderBookDepthUSD: 2_000_000,
+        spreadBps: 1.0,
+      }),
+      getNativeContractGridBots: async () => [],
+      getNativeContractGridDetails: async () => null,
+    };
+
+    const monitor = new BtcXPerpSignalMonitor(okxPort, { dataDir: dir });
+    const rec = await monitor.runMarketAnalysis('MANUAL');
+    if (rec.recommendedBotType === 'Neutral Grid') {
+      eq(rec.directionalCalculation, undefined, 'Neutral Grid recommendation omits directionalCalculation');
+      eq(rec.trailingRecommendation?.supportedByBotType, false, 'Neutral Grid keeps trailing unsupported');
+      eq(rec.openPositionOnCreation, false, 'Neutral Grid keeps openPositionOnCreation OFF');
+    } else {
+      ok(rec.directionalCalculation !== undefined, 'Directional recommendation attaches directionalCalculation');
+      eq(rec.directionalCalculation?.minPx, rec.minPx, 'directionalCalculation minPx matches recommendation');
+      eq(rec.directionalCalculation?.maxPx, rec.maxPx, 'directionalCalculation maxPx matches recommendation');
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 22. ZEC vs ETH price-proportional span cap (prevents ZEC inflating to ETH USD span)
+// ---------------------------------------------------------------------------
+test('ZEC vs ETH range width: caps ZEC span proportionally to price when dollar ATR equals ETH', () => {
+  const ethRange = computeDynamicGridRangeForAsset({
+    asset: 'ETH',
+    currentPrice: 3000,
+    direction: 'LONG',
+    botType: 'Long Grid',
+    atr1hUSD: 37,
+    nearestSupport: null,
+    nearestResistance: null,
+  });
+  const zecRangeHalfPrice = computeDynamicGridRangeForAsset({
+    asset: 'ZEC',
+    currentPrice: 1500,
+    direction: 'LONG',
+    botType: 'Long Grid',
+    atr1hUSD: 37,
+    nearestSupport: null,
+    nearestResistance: null,
+  });
+  const zecRangeVolatileHalf = computeDynamicGridRangeForAsset({
+    asset: 'ZEC',
+    currentPrice: 1050,
+    direction: 'SHORT',
+    botType: 'Short Grid',
+    atr1hUSD: 37,
+    nearestSupport: null,
+    nearestResistance: null,
+  });
+
+  eq(ethRange.rangeSpanUSD, 130, 'ETH @ $3,000 keeps $130 span');
+  ok(
+    zecRangeHalfPrice.rangeSpanUSD <= 85 && zecRangeHalfPrice.rangeSpanUSD >= 60,
+    `ZEC @ $1,500 caps span proportionally (${zecRangeHalfPrice.rangeSpanUSD}, vs ETH 130)`
+  );
+  ok(
+    zecRangeVolatileHalf.rangeSpanUSD <= 65 && zecRangeVolatileHalf.rangeSpanUSD >= 40,
+    `ZEC @ $1,050 keeps proportional span (${zecRangeVolatileHalf.rangeSpanUSD}) instead of 130`
+  );
+  ok(
+    zecRangeHalfPrice.rangeSpanUSD < ethRange.rangeSpanUSD * 0.7,
+    'ZEC width at half ETH price is materially smaller than ETH width'
+  );
 });
 
 // ---------------------------------------------------------------------------

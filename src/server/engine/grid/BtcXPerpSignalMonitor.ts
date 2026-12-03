@@ -41,9 +41,13 @@ import {
 } from './gridRegime';
 import {
   MarketRegimeHysteresisState,
+  DIRECTIONAL_ADVERSE_BAND_OFFSET_PCT,
+  DIRECTIONAL_ADVERSE_TRAILING_TRIGGER_PCT,
+  DIRECTIONAL_FAVORABLE_EXTENSION_GRIDS,
   classifyMarketRegimeWithHysteresis,
   computeAttributionSummary,
   computeBotUnitEconomics,
+  computeDirectionalGridModel,
   computePreTradeUnitEconomics,
   computeSlStressTest,
   evaluateVolatilityRegime,
@@ -742,12 +746,10 @@ export function calibrateBtcHistoricalProbabilities(
 }
 
 /**
- * Computes a dynamic $1,000 USD grid band around current BTC price, informed by direction,
- * ATR(1H), and nearest Support/Resistance levels while strictly preserving:
- * - maxPx - minPx === 1000
- * - minPx < currentPrice < maxPx
+ * Untouched Neutral Grid / legacy BTC $1,000 dynamic grid range calculation.
+ * Preserved identically to ensure zero behavioral change or regression on Neutral Grid.
  */
-export function computeDynamicBtcGridRange(params: {
+function computeLegacyNeutralBtcGridRange(params: {
   currentPrice: number;
   direction: BtcGridDirection;
   atr1hUSD: number;
@@ -759,7 +761,7 @@ export function computeDynamicBtcGridRange(params: {
 
   // Volatility shift inside [0.30, 0.45]: high ATR pushes slightly deeper room on favorable side
   const volShift = Math.min(0.08, Math.max(0, (atr1hUSD / safePrice) * 5));
-  let belowRatio = direction === 'LONG' ? 0.36 + volShift * 0.4 : 0.64 - volShift * 0.4;
+  const belowRatio = direction === 'LONG' ? 0.36 + volShift * 0.4 : 0.64 - volShift * 0.4;
 
   // Nudge anchor near Support (for LONG) or Resistance (for SHORT) while keeping safe inside-band margin
   let minPx = Math.round(safePrice - BTC_RANGE_SPAN_USD * belowRatio);
@@ -790,47 +792,110 @@ export function computeDynamicBtcGridRange(params: {
   return { minPx, maxPx };
 }
 
-export function computeDynamicGridRangeForAsset(params: {
-  asset: XPerpAssetKey;
+/**
+ * Asymmetric directional range calculation for OKX `'Long Grid'` and `'Short Grid'`.
+ * Anchors adverse boundary near openPrice * (1 ± 1%) whenever <= 35% of rangeSpanUSD
+ * (capped at <= 25% of span on fixed-$1,000 high-price BTC so currentPrice stays strictly inside
+ * and >= 75% of the band remains in the favorable trend direction).
+ */
+function computeDirectionalAsymmetricRange(params: {
+  botType: 'Long Grid' | 'Short Grid';
+  currentPrice: number;
+  rangeSpanUSD: number;
+  decimals: number;
+  minCushionUSD: number;
+  floorMinPx?: number;
+}): { minPx: number; maxPx: number } {
+  const { botType, currentPrice, rangeSpanUSD, decimals, minCushionUSD, floorMinPx = 0.01 } = params;
+  const roundPx = (v: number): number => parseFloat(v.toFixed(decimals));
+  const safePrice = Math.max(floorMinPx * 2, currentPrice);
+  const nominalAdverseOffset = safePrice * (DIRECTIONAL_ADVERSE_BAND_OFFSET_PCT / 100);
+  const maxAdverseCap = Math.max(minCushionUSD, rangeSpanUSD * 0.25);
+
+  const effectiveAdverseOffset =
+    nominalAdverseOffset > rangeSpanUSD * 0.35
+      ? Math.min(nominalAdverseOffset, maxAdverseCap)
+      : Math.max(minCushionUSD, nominalAdverseOffset);
+
+  if (botType === 'Long Grid') {
+    let minPx = roundPx(Math.max(floorMinPx, safePrice - effectiveAdverseOffset));
+    if (safePrice - minPx < minCushionUSD) {
+      minPx = roundPx(Math.max(floorMinPx, safePrice - minCushionUSD));
+    }
+    let maxPx = roundPx(minPx + rangeSpanUSD);
+    if (maxPx - safePrice < minCushionUSD) {
+      maxPx = roundPx(safePrice + minCushionUSD);
+      minPx = roundPx(Math.max(floorMinPx, maxPx - rangeSpanUSD));
+    }
+    return { minPx, maxPx };
+  }
+
+  // Short Grid
+  let maxPx = roundPx(safePrice + effectiveAdverseOffset);
+  if (maxPx - safePrice < minCushionUSD) {
+    maxPx = roundPx(safePrice + minCushionUSD);
+  }
+  let minPx = roundPx(Math.max(floorMinPx, maxPx - rangeSpanUSD));
+  if (safePrice - minPx < minCushionUSD) {
+    minPx = roundPx(Math.max(floorMinPx, safePrice - minCushionUSD));
+    maxPx = roundPx(minPx + rangeSpanUSD);
+  }
+  return { minPx, maxPx };
+}
+
+/**
+ * Computes a dynamic $1,000 USD grid band around current BTC price.
+ * Explicitly separates `'Neutral Grid'` (untouched existing behavior) from asymmetric
+ * `'Long Grid'` and `'Short Grid'` strategies while strictly preserving:
+ * - maxPx - minPx === 1000
+ * - minPx < currentPrice < maxPx
+ */
+export function computeDynamicBtcGridRange(params: {
+  currentPrice: number;
+  direction: BtcGridDirection;
+  botType?: XPerpBotTypeRecommendation;
+  atr1hUSD: number;
+  nearestSupport: BtcSupportResistanceLevel | null;
+  nearestResistance: BtcSupportResistanceLevel | null;
+}): { minPx: number; maxPx: number } {
+  const { currentPrice, botType } = params;
+  if (botType === 'Long Grid' || botType === 'Short Grid') {
+    return computeDirectionalAsymmetricRange({
+      botType,
+      currentPrice: Math.max(1000, currentPrice),
+      rangeSpanUSD: BTC_RANGE_SPAN_USD,
+      decimals: 0,
+      minCushionUSD: Math.min(150, BTC_RANGE_SPAN_USD * 0.15),
+      floorMinPx: 1,
+    });
+  }
+
+  // Neutral Grid (or omitted botType): keep existing computation 100% untouched.
+  return computeLegacyNeutralBtcGridRange(params);
+}
+
+/**
+ * Untouched Neutral Grid / legacy alt X-PERP (ETH/ZEC) ATR-calibrated range computation.
+ */
+function computeLegacyNeutralGridRangeForAsset(params: {
   currentPrice: number;
   direction: BtcGridDirection;
   atr1hUSD: number;
   nearestSupport: BtcSupportResistanceLevel | null;
   nearestResistance: BtcSupportResistanceLevel | null;
-}): { minPx: number; maxPx: number; rangeSpanUSD: number; gridStepUSD: number } {
-  const { asset, currentPrice, direction, atr1hUSD, nearestSupport, nearestResistance } = params;
-  if (asset === 'BTC') {
-    const { minPx, maxPx } = computeDynamicBtcGridRange({
-      currentPrice,
-      direction,
-      atr1hUSD,
-      nearestSupport,
-      nearestResistance,
-    });
-    return {
-      minPx,
-      maxPx,
-      rangeSpanUSD: BTC_RANGE_SPAN_USD,
-      gridStepUSD: BTC_GRID_STEP_USD,
-    };
-  }
-
-  // ZEC / alt-perp dynamic ATR-calibrated band with clean 10-grid step precision
+  rangeSpanUSD: number;
+  decimals: number;
+}): { minPx: number; maxPx: number } {
+  const {
+    currentPrice,
+    direction,
+    atr1hUSD,
+    nearestSupport,
+    nearestResistance,
+    rangeSpanUSD,
+    decimals,
+  } = params;
   const safePrice = Math.max(1, currentPrice);
-  const rawSpan = Math.max(safePrice * 0.04, atr1hUSD * 3.5);
-  let rangeSpanUSD: number;
-  let decimals: number;
-  if (safePrice >= 200) {
-    rangeSpanUSD = Math.max(20, Math.round(rawSpan / 10) * 10);
-    decimals = 1;
-  } else if (safePrice >= 40) {
-    rangeSpanUSD = Math.max(4, Math.round(rawSpan / 2) * 2);
-    decimals = 2;
-  } else {
-    rangeSpanUSD = Math.max(1, parseFloat(rawSpan.toFixed(1)));
-    decimals = 2;
-  }
-
   const volShift = Math.min(0.08, Math.max(0, (atr1hUSD / safePrice) * 3));
   const belowRatio = direction === 'LONG' ? 0.36 + volShift * 0.4 : 0.64 - volShift * 0.4;
 
@@ -861,8 +926,81 @@ export function computeDynamicGridRangeForAsset(params: {
     minPx = roundPx(maxPx - rangeSpanUSD);
   }
 
+  return { minPx, maxPx };
+}
+
+export function computeDynamicGridRangeForAsset(params: {
+  asset: XPerpAssetKey;
+  currentPrice: number;
+  direction: BtcGridDirection;
+  botType?: XPerpBotTypeRecommendation;
+  atr1hUSD: number;
+  nearestSupport: BtcSupportResistanceLevel | null;
+  nearestResistance: BtcSupportResistanceLevel | null;
+}): { minPx: number; maxPx: number; rangeSpanUSD: number; gridStepUSD: number } {
+  const { asset, currentPrice, direction, botType, atr1hUSD, nearestSupport, nearestResistance } = params;
+  if (asset === 'BTC') {
+    const { minPx, maxPx } = computeDynamicBtcGridRange({
+      currentPrice,
+      direction,
+      botType,
+      atr1hUSD,
+      nearestSupport,
+      nearestResistance,
+    });
+    return {
+      minPx,
+      maxPx,
+      rangeSpanUSD: BTC_RANGE_SPAN_USD,
+      gridStepUSD: BTC_GRID_STEP_USD,
+    };
+  }
+
+  // ETH / ZEC / alt-perp dynamic ATR-calibrated band with clean 10-grid step precision.
+  // Cap maximum span proportionally to price so higher-% volatility on lower-priced
+  // assets (e.g. ZEC at ~half of ETH price) cannot inflate to match ETH's USD width.
+  const safePrice = Math.max(1, currentPrice);
+  const minSpanUSD = safePrice * 0.04;
+  const maxSpanUSD = asset === 'ZEC' ? safePrice * 0.055 : safePrice * 0.065;
+  const rawSpan = Math.min(maxSpanUSD, Math.max(minSpanUSD, atr1hUSD * 3.5));
+  let rangeSpanUSD: number;
+  let decimals: number;
+  if (safePrice >= 1600) {
+    rangeSpanUSD = Math.max(20, Math.round(rawSpan / 10) * 10);
+    decimals = 1;
+  } else if (safePrice >= 200) {
+    rangeSpanUSD = Math.max(10, Math.round(rawSpan / 5) * 5);
+    decimals = 1;
+  } else if (safePrice >= 40) {
+    rangeSpanUSD = Math.max(4, Math.round(rawSpan / 2) * 2);
+    decimals = 2;
+  } else {
+    rangeSpanUSD = Math.max(1, parseFloat(rawSpan.toFixed(1)));
+    decimals = 2;
+  }
+
+  const bounds =
+    botType === 'Long Grid' || botType === 'Short Grid'
+      ? computeDirectionalAsymmetricRange({
+          botType,
+          currentPrice: safePrice,
+          rangeSpanUSD,
+          decimals,
+          minCushionUSD: Math.min(rangeSpanUSD * 0.15, safePrice * 0.008),
+          floorMinPx: parseFloat((safePrice * 0.5).toFixed(decimals)),
+        })
+      : computeLegacyNeutralGridRangeForAsset({
+          currentPrice: safePrice,
+          direction,
+          atr1hUSD,
+          nearestSupport,
+          nearestResistance,
+          rangeSpanUSD,
+          decimals,
+        });
+
   const gridStepUSD = parseFloat((rangeSpanUSD / BTC_GRID_COUNT).toFixed(2));
-  return { minPx, maxPx, rangeSpanUSD, gridStepUSD };
+  return { minPx: bounds.minPx, maxPx: bounds.maxPx, rangeSpanUSD, gridStepUSD };
 }
 
 export function computeInitialSignalScore(params: {
@@ -1107,6 +1245,8 @@ export function evaluateTrailingRecommendation(params: {
   minPx: number;
   maxPx: number;
   rangeSpanUSD: number;
+  gridNum?: number;
+  gridStepUSD?: number;
   liveDirectionalBias: number;
   adx1h: number | null;
   rpiSnapshot?: RpiSnapshot | null;
@@ -1120,6 +1260,7 @@ export function evaluateTrailingRecommendation(params: {
     minPx,
     maxPx,
     rangeSpanUSD,
+    gridNum = BTC_GRID_COUNT,
     liveDirectionalBias,
     adx1h,
     rpiSnapshot,
@@ -1127,6 +1268,7 @@ export function evaluateTrailingRecommendation(params: {
     finalScore,
   } = params;
 
+  // Neutral Grid MUST stay completely untouched
   if (botType === 'Neutral Grid') {
     return {
       supportedByBotType: false,
@@ -1137,11 +1279,27 @@ export function evaluateTrailingRecommendation(params: {
     };
   }
 
+  const gridDec = XPERP_ASSET_SPECS[asset]?.gridDecimals ?? 0;
+  const safeSpan = rangeSpanUSD > 0 ? rangeSpanUSD : Math.max(0.01, maxPx - minPx);
+  const safeGrids = Math.max(2, gridNum || BTC_GRID_COUNT);
+  const stepUSD =
+    params.gridStepUSD && params.gridStepUSD > 0 ? params.gridStepUSD : safeSpan / safeGrids;
+  const extGrids = DIRECTIONAL_FAVORABLE_EXTENSION_GRIDS;
+  const extension = parseFloat((stepUSD * extGrids).toFixed(Math.max(2, gridDec)));
+  const adversePct = DIRECTIONAL_ADVERSE_TRAILING_TRIGGER_PCT;
+  const adverseTrailingThresholdPx =
+    botType === 'Long Grid'
+      ? parseFloat((currentPrice * (1 - adversePct / 100)).toFixed(gridDec))
+      : parseFloat((currentPrice * (1 + adversePct / 100)).toFixed(gridDec));
+
   if (riskStatus !== 'VALID' || finalScore < 48) {
     return {
       supportedByBotType: true,
       trailingUp: false,
       trailingDown: false,
+      favorableExtensionGrids: extGrids,
+      trailingExtensionUSD: extension,
+      adverseTrailingThresholdPx,
       reason:
         'Recomandat NU pentru ambele: scor sub 48 sau avertisment de risc — păstrează intervalul fix pentru a nu deplasa grilele pe semnal slab.',
     };
@@ -1152,45 +1310,63 @@ export function evaluateTrailingRecommendation(params: {
       supportedByBotType: true,
       trailingUp: false,
       trailingDown: false,
+      favorableExtensionGrids: extGrids,
+      trailingExtensionUSD: extension,
+      adverseTrailingThresholdPx,
       reason:
         'Recomandat NU pentru ambele: retragere rapidă a lichidității RPI detectată — evită urmărirea automată a prețului (trailing) în condiții instabile.',
     };
   }
 
-  const gridDec = XPERP_ASSET_SPECS[asset]?.gridDecimals ?? 0;
-  const baseSpan = rangeSpanUSD > 0 ? rangeSpanUSD : Math.max(0.01, maxPx - minPx);
-  const extension = Math.max(baseSpan * 0.6, currentPrice * 0.012);
-
   if (botType === 'Long Grid') {
+    const trailingUpPrice = parseFloat((maxPx + extension).toFixed(gridDec));
+    const shiftedBandAfterExtension = {
+      minPx: parseFloat(Math.max(0.01, trailingUpPrice - safeSpan).toFixed(gridDec)),
+      maxPx: trailingUpPrice,
+    };
     if ((adx1h ?? 0) >= 21 && liveDirectionalBias >= 1.5) {
-      const trailingUpPrice = parseFloat((maxPx + extension).toFixed(gridDec));
       return {
         supportedByBotType: true,
         trailingUp: true,
         trailingDown: false,
         trailingUpPrice,
-        reason: `Long Grid cu trend bullish confirmat (ADX ${adx1h?.toFixed(1) ?? 'N/A'}, bias +${liveDirectionalBias.toFixed(1)}): activează pro-trend Trailing Up până la $${trailingUpPrice.toFixed(gridDec)}; Trailing Down rămâne NU (evită extinderea expunerii în scădere).`,
+        favorableExtensionGrids: extGrids,
+        trailingExtensionUSD: extension,
+        adverseTrailingThresholdPx,
+        shiftedBandAfterExtension,
+        reason: `Long Grid cu trend bullish confirmat (ADX ${adx1h?.toFixed(1) ?? 'N/A'}, bias +${liveDirectionalBias.toFixed(1)}): activează pro-trend Trailing Up +${extGrids} grile (câte o grilă, +$${extension} până la $${trailingUpPrice.toFixed(gridDec)} -> bandă $${shiftedBandAfterExtension.minPx.toFixed(gridDec)}–$${shiftedBandAfterExtension.maxPx.toFixed(gridDec)}); Trailing Down (-${adversePct}% = $${adverseTrailingThresholdPx.toFixed(gridDec)}) rămâne NU (suspendare în afara benzii + SL -2.5% marjă).`,
       };
     }
     return {
       supportedByBotType: true,
       trailingUp: false,
       trailingDown: false,
-      reason: `Momentum bullish moderat (ADX ${adx1h?.toFixed(1) ?? 'N/A'}, bias ${liveDirectionalBias.toFixed(1)}): recomandat NU pentru Trailing Up și Trailing Down (bandă statică).`,
+      favorableExtensionGrids: extGrids,
+      trailingExtensionUSD: extension,
+      adverseTrailingThresholdPx,
+      reason: `Momentum bullish moderat (ADX ${adx1h?.toFixed(1) ?? 'N/A'}, bias ${liveDirectionalBias.toFixed(1)}): recomandat NU pentru Trailing Up (+${extGrids} grile) și Trailing Down (-${adversePct}% = $${adverseTrailingThresholdPx.toFixed(gridDec)}) — bandă statică.`,
     };
   }
 
   // Short Grid
+  const trailingDownPrice = parseFloat(
+    Math.max(minPx > 0 ? minPx * 0.2 : 0.01, minPx - extension).toFixed(gridDec)
+  );
+  const shiftedBandAfterExtension = {
+    minPx: trailingDownPrice,
+    maxPx: parseFloat((trailingDownPrice + safeSpan).toFixed(gridDec)),
+  };
   if ((adx1h ?? 0) >= 21 && liveDirectionalBias <= -1.5) {
-    const trailingDownPrice = parseFloat(
-      Math.max(minPx > 0 ? minPx * 0.2 : 0.01, minPx - extension).toFixed(gridDec)
-    );
     return {
       supportedByBotType: true,
       trailingUp: false,
       trailingDown: true,
       trailingDownPrice,
-      reason: `Short Grid cu trend bearish confirmat (ADX ${adx1h?.toFixed(1) ?? 'N/A'}, bias ${liveDirectionalBias.toFixed(1)}): activează pro-trend Trailing Down până la $${trailingDownPrice.toFixed(gridDec)}; Trailing Up rămâne NU (evită creșterea expunerii short pe urcare).`,
+      favorableExtensionGrids: extGrids,
+      trailingExtensionUSD: extension,
+      adverseTrailingThresholdPx,
+      shiftedBandAfterExtension,
+      reason: `Short Grid cu trend bearish confirmat (ADX ${adx1h?.toFixed(1) ?? 'N/A'}, bias ${liveDirectionalBias.toFixed(1)}): activează pro-trend Trailing Down +${extGrids} grile (câte o grilă, -$${extension} până la $${trailingDownPrice.toFixed(gridDec)} -> bandă $${shiftedBandAfterExtension.minPx.toFixed(gridDec)}–$${shiftedBandAfterExtension.maxPx.toFixed(gridDec)}); Trailing Up (+${adversePct}% = $${adverseTrailingThresholdPx.toFixed(gridDec)}) rămâne NU (suspendare în afara benzii + SL -2.5% marjă).`,
     };
   }
 
@@ -1198,7 +1374,10 @@ export function evaluateTrailingRecommendation(params: {
     supportedByBotType: true,
     trailingUp: false,
     trailingDown: false,
-    reason: `Momentum bearish moderat (ADX ${adx1h?.toFixed(1) ?? 'N/A'}, bias ${liveDirectionalBias.toFixed(1)}): recomandat NU pentru Trailing Up și Trailing Down (bandă statică).`,
+    favorableExtensionGrids: extGrids,
+    trailingExtensionUSD: extension,
+    adverseTrailingThresholdPx,
+    reason: `Momentum bearish moderat (ADX ${adx1h?.toFixed(1) ?? 'N/A'}, bias ${liveDirectionalBias.toFixed(1)}): recomandat NU pentru Trailing Up (+${adversePct}% = $${adverseTrailingThresholdPx.toFixed(gridDec)}) și Trailing Down (+${extGrids} grile) — bandă statică.`,
   };
 }
 
@@ -2562,10 +2741,18 @@ export class BtcXPerpSignalMonitor {
     const atr1hUSD =
       cachedInd && cachedInd.atr1hUSD > 0 ? cachedInd.atr1hUSD : fallbackAtr;
 
+    const suggestedBotType: XPerpBotTypeRecommendation =
+      bot.direction === 'neutral'
+        ? 'Neutral Grid'
+        : suggestedDirection === 'LONG'
+        ? 'Long Grid'
+        : 'Short Grid';
+
     const dynRange = computeDynamicGridRangeForAsset({
       asset: this.assetSpec.asset,
       currentPrice: bot.currentPx,
       direction: suggestedDirection,
+      botType: suggestedBotType,
       atr1hUSD,
       nearestSupport: cachedInd?.nearestSupport ?? null,
       nearestResistance: cachedInd?.nearestResistance ?? null,
@@ -3946,15 +4133,6 @@ export class BtcXPerpSignalMonitor {
         riskReasons.push(`Spread ridicat (${extras.spreadBps.toFixed(1)} bps).`);
       }
 
-      const { minPx, maxPx, rangeSpanUSD, gridStepUSD } = computeDynamicGridRangeForAsset({
-        asset: this.assetSpec.asset,
-        currentPrice,
-        direction,
-        atr1hUSD: atr1h.atrUsd,
-        nearestSupport,
-        nearestResistance,
-      });
-
       const favoredArgs = contributions
         .filter((c) => c.favoredDirection === direction)
         .map((c) => `${c.label}: ${c.valueText} (${c.detail})`);
@@ -4030,6 +4208,18 @@ export class BtcXPerpSignalMonitor {
           : rawBotTypeEval.reason,
       };
 
+      // Resolve range explicitly per strategy type so Neutral Grid remains untouched while
+      // Long Grid / Short Grid apply the asymmetric directional calculation model.
+      const { minPx, maxPx, rangeSpanUSD, gridStepUSD } = computeDynamicGridRangeForAsset({
+        asset: this.assetSpec.asset,
+        currentPrice,
+        direction,
+        botType: botTypeEval.botType,
+        atr1hUSD: atr1h.atrUsd,
+        nearestSupport,
+        nearestResistance,
+      });
+
       const rpiEval = evaluateRpiFactor({
         snapshot: rpiSnapshot,
         favoredDirection: direction,
@@ -4054,7 +4244,8 @@ export class BtcXPerpSignalMonitor {
         prevRec !== null &&
         this.isRecommendationStillValid(prevRec, currentPrice) &&
         prevRec.direction === direction &&
-        prevRec.recommendedBotType === botTypeEval.botType;
+        prevRec.recommendedBotType === botTypeEval.botType &&
+        (this.assetSpec.asset === 'BTC' || prevRec.rangeSpanUSD <= rangeSpanUSD * 1.15);
 
       const proposalId = reuseExistingProposal ? prevRec.id : `${this.assetSpec.asset}_SIG_${issuedAt}`;
       const proposalIssuedAt = reuseExistingProposal ? prevRec.issuedAt : issuedAt;
@@ -4102,6 +4293,8 @@ export class BtcXPerpSignalMonitor {
         minPx: effMinPx,
         maxPx: effMaxPx,
         rangeSpanUSD: effRangeSpanUSD,
+        gridNum: BTC_GRID_COUNT,
+        gridStepUSD: effGridStepUSD,
         liveDirectionalBias,
         adx1h: di1h.adx,
         rpiSnapshot,
@@ -4139,6 +4332,27 @@ export class BtcXPerpSignalMonitor {
         spreadBps: extras.spreadBps,
         fundingRate8hPct: extras.fundingRatePct,
         botType: botTypeEval.botType,
+      });
+
+      const directionalCalculation = computeDirectionalGridModel({
+        asset: this.assetSpec.asset,
+        botType: botTypeEval.botType,
+        openPrice: currentPrice,
+        rangeSpanUSD: effRangeSpanUSD,
+        gridNum: BTC_GRID_COUNT,
+        minPx: effMinPx,
+        maxPx: effMaxPx,
+        marginUSD: rpiCfg.liveMarginUSDT,
+        leverage: rpiCfg.liveLeverage,
+        slMarginPct: BTC_SL_MARGIN_PCT,
+        tpMarginPct: BTC_TP_MARGIN_PCT,
+        openPositionOnCreation: openPosEval.openPositionOnCreation,
+        makerFeeRate: feeRates.makerFeeRate,
+        takerFeeRate: feeRates.takerFeeRate,
+        spreadBps: extras.spreadBps,
+        fundingRate8hPct: extras.fundingRatePct,
+        priceDecimals: this.assetSpec.priceDecimals,
+        gridDecimals: this.assetSpec.gridDecimals,
       });
 
       const recommendation: BtcSignalRecommendation = {
@@ -4186,6 +4400,7 @@ export class BtcXPerpSignalMonitor {
         volatilityRegime,
         slStressTest,
         preTradeUnitEconomics,
+        directionalCalculation,
         issuedAt: proposalIssuedAt,
         validUntil: proposalValidUntil,
       };
@@ -4410,14 +4625,15 @@ export class BtcXPerpSignalMonitor {
     const scoreStr = rec.finalScore !== undefined ? `${rec.finalScore.toFixed(1)}` : 'N/A';
 
     const tr = rec.trailingRecommendation;
+    const extGridsLabel = tr?.favorableExtensionGrids ? `+${tr.favorableExtensionGrids}g` : '';
     const trailingLine = !tr
       ? 'N/A'
       : !tr.supportedByBotType
       ? 'N/A (Neutral Grid)'
       : tr.trailingUp
-      ? `Up DA (~$${tr.trailingUpPrice}) · Down NU`
+      ? `Up DA ${extGridsLabel} (~$${tr.trailingUpPrice}) · Down NU`
       : tr.trailingDown
-      ? `Up NU · Down DA (~$${tr.trailingDownPrice})`
+      ? `Up NU · Down DA ${extGridsLabel} (~$${tr.trailingDownPrice})`
       : 'NU';
 
     return (

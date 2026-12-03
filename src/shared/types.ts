@@ -1697,7 +1697,76 @@ export interface XPerpTrailingRecommendation {
   trailingDown: boolean;
   trailingUpPrice?: number;
   trailingDownPrice?: number;
+  favorableExtensionGrids?: number;
+  trailingExtensionUSD?: number;
+  adverseTrailingThresholdPx?: number;
+  shiftedBandAfterExtension?: {
+    minPx: number;
+    maxPx: number;
+  };
   reason: string;
+}
+
+export interface XPerpDirectionalGridCalculation {
+  strategyType: 'Long Grid' | 'Short Grid';
+  direction: BtcGridDirection;
+  openPrice: number;
+  gridNum: number;
+  rangeSpanUSD: number;
+  gridStepUSD: number;
+  gridStepPct: number;
+  minPx: number;
+  maxPx: number;
+  adverseLimitPx: number;
+  nominalAdverseLimitPx: number;
+  adverseOffsetPct: number;
+  effectiveAdverseOffsetPct: number;
+  adverseOffsetCapped: boolean;
+  favorableRoomUSD: number;
+  favorableRoomPctOfBand: number;
+  adverseRoomUSD: number;
+  adverseRoomPctOfBand: number;
+  favorableGridsApprox: number;
+  adverseGridsApprox: number;
+  trailingUpTriggerPx: number;
+  trailingDownTriggerPx: number;
+  adverseTrailingThresholdPct: number;
+  adverseTrailingThresholdPx: number;
+  favorableExtensionGrids: number;
+  favorableExtensionUSD: number;
+  favorableTrailingTargetPx: number;
+  shiftedBandAfterExtension: {
+    minPx: number;
+    maxPx: number;
+  };
+  outOfRangeBehaviorNote: string;
+  investedMarginUSD: number;
+  leverage: number;
+  allocatedNotionalUSD: number;
+  effectiveExposureRatio: number;
+  effectiveExposureUSD: number;
+  slMarginPct: number;
+  slLossUSD: number;
+  slMovePctFullNotional: number;
+  slPriceFullNotional: number;
+  slMovePctEffectiveExposure: number;
+  slPriceEffectiveExposure: number;
+  tpMarginPct: number;
+  tpGrossUSD: number;
+  tpMovePctFullNotional: number;
+  tpPriceFullNotional: number;
+  tpMovePctEffectiveExposure: number;
+  tpPriceEffectiveExposure: number;
+  estimatedFeesUSD: number;
+  estimatedFundingUSD: number;
+  estimatedSlippageUSD: number;
+  totalEstimatedFrictionUSD: number;
+  netEstimatedProfitUSD: number;
+  netEstimatedProfitMarginPct: number;
+  nominalRiskRewardRatio: number;
+  netRiskRewardRatio: number;
+  cyclesForTp5: number | null;
+  trailingTpSeparateNote: string;
 }
 
 export type XPerpWithdrawStatus =
@@ -2010,6 +2079,7 @@ export interface BtcSignalRecommendation {
   volatilityRegime?: XPerpVolatilityRegimeAssessment;
   slStressTest?: XPerpSlStressTestResult;
   preTradeUnitEconomics?: XPerpPreTradeUnitEconomics;
+  directionalCalculation?: XPerpDirectionalGridCalculation;
   issuedAt: number;
   validUntil: number;
   invalidatedAt?: number;
