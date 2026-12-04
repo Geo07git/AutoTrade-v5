@@ -4625,16 +4625,23 @@ export class BtcXPerpSignalMonitor {
     const scoreStr = rec.finalScore !== undefined ? `${rec.finalScore.toFixed(1)}` : 'N/A';
 
     const tr = rec.trailingRecommendation;
+    const dc = rec.directionalCalculation;
     const extGridsLabel = tr?.favorableExtensionGrids ? `+${tr.favorableExtensionGrids}g` : '';
     const trailingLine = !tr
       ? 'N/A'
       : !tr.supportedByBotType
       ? 'N/A (Neutral Grid)'
+      : dc
+      ? dc.direction === 'SHORT'
+        ? `Down +${dc.favorableExtensionGrids}g ($${dc.favorableTrailingTargetPx}) · Prag advers Up $${dc.adverseTrailingThresholdPx}`
+        : `Up +${dc.favorableExtensionGrids}g ($${dc.favorableTrailingTargetPx}) · Prag advers Down $${dc.adverseTrailingThresholdPx}`
       : tr.trailingUp
-      ? `Up DA ${extGridsLabel} (~$${tr.trailingUpPrice}) · Down NU`
+      ? `Up ${extGridsLabel} (~$${tr.trailingUpPrice})${tr.adverseTrailingThresholdPx ? ` · Prag advers $${tr.adverseTrailingThresholdPx}` : ''}`
       : tr.trailingDown
-      ? `Up NU · Down DA ${extGridsLabel} (~$${tr.trailingDownPrice})`
-      : 'NU';
+      ? `Down ${extGridsLabel} (~$${tr.trailingDownPrice})${tr.adverseTrailingThresholdPx ? ` · Prag advers $${tr.adverseTrailingThresholdPx}` : ''}`
+      : tr.adverseTrailingThresholdPx
+      ? `Prag advers $${tr.adverseTrailingThresholdPx}`
+      : 'N/A';
 
     return (
       `${header}\n` +

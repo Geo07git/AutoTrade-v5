@@ -537,9 +537,17 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
       ? '—'
       : !tr.supportedByBotType
       ? 'Indisponibil pe Neutral Grid'
-      : `${tr.trailingUp ? `Trailing Up DA${extSuffix} (limită ~$${tr.trailingUpPrice})` : 'Trailing Up NU'} / ${
-          tr.trailingDown ? `Trailing Down DA${extSuffix} (limită ~$${tr.trailingDownPrice})` : 'Trailing Down NU'
-        }`;
+      : dc
+      ? dc.direction === 'SHORT'
+        ? `Trailing Down (+${dc.favorableExtensionGrids}g): $${dc.favorableTrailingTargetPx} (Bandă ${dc.shiftedBandAfterExtension.minPx}–${dc.shiftedBandAfterExtension.maxPx}) · Prag advers Up (+${dc.adverseTrailingThresholdPct}%): $${dc.adverseTrailingThresholdPx}`
+        : `Trailing Up (+${dc.favorableExtensionGrids}g): $${dc.favorableTrailingTargetPx} (Bandă ${dc.shiftedBandAfterExtension.minPx}–${dc.shiftedBandAfterExtension.maxPx}) · Prag advers Down (-${dc.adverseTrailingThresholdPct}%): $${dc.adverseTrailingThresholdPx}`
+      : tr.trailingUp
+      ? `Trailing Up${extSuffix}: ~$${tr.trailingUpPrice}${tr.adverseTrailingThresholdPx ? ` · Prag advers: ~$${tr.adverseTrailingThresholdPx}` : ''}`
+      : tr.trailingDown
+      ? `Trailing Down${extSuffix}: ~$${tr.trailingDownPrice}${tr.adverseTrailingThresholdPx ? ` · Prag advers: ~$${tr.adverseTrailingThresholdPx}` : ''}`
+      : tr.adverseTrailingThresholdPx
+      ? `Prag advers: ~$${tr.adverseTrailingThresholdPx}`
+      : '—';
     const directionalExtra = dc
       ? [
           `Model asimetric ${dc.strategyType}: Favorabil ${dc.favorableRoomPctOfBand}% ($${dc.favorableRoomUSD}) / Advers ${dc.adverseRoomPctOfBand}% ($${dc.adverseRoomUSD}, prag ${dc.effectiveAdverseOffsetPct}%)`,
@@ -691,7 +699,9 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                             ? ` · Trail Up ${formatUsd(row.trailingRecommendation.trailingUpPrice || 0, rowDecimals === 1 ? 0 : 1)}`
                             : row.trailingRecommendation.trailingDown
                             ? ` · Trail Down ${formatUsd(row.trailingRecommendation.trailingDownPrice || 0, rowDecimals === 1 ? 0 : 1)}`
-                            : ' · Trail OFF'
+                            : row.trailingRecommendation.adverseTrailingThresholdPx
+                            ? ` · Prag ${formatUsd(row.trailingRecommendation.adverseTrailingThresholdPx, rowDecimals === 1 ? 0 : 1)}`
+                            : ''
                           : ''}
                       </div>
                     </td>
@@ -2063,51 +2073,74 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
 
                   <div className="col-span-2 bg-black/60 border border-zinc-800 rounded p-2.5">
                     <div className="text-[11px] text-zinc-400">Trailing Up / Trailing Down</div>
-                    {!rec.trailingRecommendation ? (
+                    {!rec.trailingRecommendation && !rec.directionalCalculation ? (
                       <div className="font-mono font-bold text-sm text-zinc-500 mt-0.5">—</div>
-                    ) : !rec.trailingRecommendation.supportedByBotType ? (
+                    ) : rec.trailingRecommendation && !rec.trailingRecommendation.supportedByBotType ? (
                       <div className="font-mono font-bold text-sm text-zinc-400 mt-0.5">
                         Indisponibil (Neutral Grid)
                       </div>
-                    ) : (
-                      <div className="font-mono font-bold text-sm mt-0.5 flex flex-wrap items-center gap-x-4 gap-y-1">
-                        <span
-                          className={
-                            rec.trailingRecommendation.trailingUp ? 'text-emerald-300' : 'text-zinc-400'
-                          }
-                        >
-                          Up:{' '}
-                          {rec.trailingRecommendation.trailingUp
-                            ? `DA (${formatUsd(rec.trailingRecommendation.trailingUpPrice || 0, gridBoundDecimals)}${
-                                rec.trailingRecommendation.favorableExtensionGrids
-                                  ? ` · +${rec.trailingRecommendation.favorableExtensionGrids}g`
-                                  : ''
-                              })`
-                            : 'NU'}
-                        </span>
-                        <span
-                          className={
-                            rec.trailingRecommendation.trailingDown ? 'text-emerald-300' : 'text-zinc-400'
-                          }
-                        >
-                          Down:{' '}
-                          {rec.trailingRecommendation.trailingDown
-                            ? `DA (${formatUsd(rec.trailingRecommendation.trailingDownPrice || 0, gridBoundDecimals)}${
-                                rec.trailingRecommendation.favorableExtensionGrids
-                                  ? ` · +${rec.trailingRecommendation.favorableExtensionGrids}g`
-                                  : ''
-                              })`
-                            : 'NU'}
-                        </span>
+                    ) : rec.directionalCalculation ? (
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 mt-1 tabular-nums">
+                        <div>
+                          <div className="text-[11px] text-zinc-400">
+                            {rec.directionalCalculation.direction === 'SHORT'
+                              ? `Trailing Down (+${rec.directionalCalculation.favorableExtensionGrids}g)`
+                              : `Trailing Up (+${rec.directionalCalculation.favorableExtensionGrids}g)`}
+                          </div>
+                          <div className="font-mono font-black text-base text-emerald-300 mt-0.5">
+                            {formatUsd(rec.directionalCalculation.favorableTrailingTargetPx, gridBoundDecimals)}
+                          </div>
+                        </div>
+
+                        <div>
+                          <div className="text-[11px] text-zinc-400">
+                            Bandă după +{rec.directionalCalculation.favorableExtensionGrids}g
+                          </div>
+                          <div className="font-mono font-black text-base text-white mt-0.5">
+                            {formatUsd(rec.directionalCalculation.shiftedBandAfterExtension.minPx, gridBoundDecimals)} –{' '}
+                            {formatUsd(rec.directionalCalculation.shiftedBandAfterExtension.maxPx, gridBoundDecimals)}
+                          </div>
+                        </div>
+
+                        <div>
+                          <div className="text-[11px] text-zinc-400">
+                            {rec.directionalCalculation.direction === 'SHORT'
+                              ? `Trailing Up (Prag advers +${rec.directionalCalculation.adverseTrailingThresholdPct}%)`
+                              : `Trailing Down (Prag advers -${rec.directionalCalculation.adverseTrailingThresholdPct}%)`}
+                          </div>
+                          <div className="font-mono font-black text-base text-amber-300 mt-0.5">
+                            {formatUsd(rec.directionalCalculation.adverseTrailingThresholdPx, gridBoundDecimals)}
+                          </div>
+                        </div>
                       </div>
-                    )}
-                    {rec.directionalCalculation && (
-                      <div className="text-[10px] text-zinc-500 mt-0.5 font-mono">
-                        Bandă după +5g:{' '}
-                        {formatUsd(rec.directionalCalculation.shiftedBandAfterExtension.minPx, gridBoundDecimals)} –{' '}
-                        {formatUsd(rec.directionalCalculation.shiftedBandAfterExtension.maxPx, gridBoundDecimals)}
-                        {' · '}Prag advers:{' '}
-                        {formatUsd(rec.directionalCalculation.adverseTrailingThresholdPx, gridBoundDecimals)}
+                    ) : (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-1 tabular-nums">
+                        {(rec.trailingRecommendation?.trailingUp || rec.trailingRecommendation?.trailingDown) && (
+                          <div>
+                            <div className="text-[11px] text-zinc-400">
+                              {rec.trailingRecommendation.trailingUp ? 'Trailing Up' : 'Trailing Down'}
+                              {rec.trailingRecommendation.favorableExtensionGrids
+                                ? ` (+${rec.trailingRecommendation.favorableExtensionGrids}g)`
+                                : ''}
+                            </div>
+                            <div className="font-mono font-black text-base text-emerald-300 mt-0.5">
+                              {formatUsd(
+                                (rec.trailingRecommendation.trailingUp
+                                  ? rec.trailingRecommendation.trailingUpPrice
+                                  : rec.trailingRecommendation.trailingDownPrice) || 0,
+                                gridBoundDecimals
+                              )}
+                            </div>
+                          </div>
+                        )}
+                        {rec.trailingRecommendation?.adverseTrailingThresholdPx !== undefined && (
+                          <div>
+                            <div className="text-[11px] text-zinc-400">Prag advers</div>
+                            <div className="font-mono font-black text-base text-amber-300 mt-0.5">
+                              {formatUsd(rec.trailingRecommendation.adverseTrailingThresholdPx, gridBoundDecimals)}
+                            </div>
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
