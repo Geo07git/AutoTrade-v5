@@ -2908,6 +2908,9 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                           <div className="text-zinc-300">
                             {s.trigger} · {s.invalidatedAt ? 'Invalidat' : s.riskStatus}
                             {s.marketRegime ? ` · ${s.marketRegime}` : ''}
+                            {typeof s.liveDirectionalBias === 'number'
+                              ? ` · Bias ${s.liveDirectionalBias >= 0 ? '+' : ''}${s.liveDirectionalBias.toFixed(2)}`
+                              : ''}
                             {s.telegramSent ? ' · TG ✓' : ''}
                           </div>
                           {s.invalidatedReason && (

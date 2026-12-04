@@ -32,6 +32,7 @@ import {
   evaluateWithdrawProfitAdvisory,
   isBtcXPerpInstrument,
   isXPerpInstrumentForAsset,
+  resolveDirectionWithHysteresis,
   resolveRecommendedDirection,
 } from '../BtcXPerpSignalMonitor';
 import {
@@ -2507,6 +2508,183 @@ test('ZEC vs ETH range width: caps ZEC span proportionally to price when dollar 
     zecRangeHalfPrice.rangeSpanUSD < ethRange.rangeSpanUSD * 0.7,
     'ZEC width at half ETH price is materially smaller than ETH width'
   );
+});
+
+// ---------------------------------------------------------------------------
+// 23. Directional hysteresis: 3-cycle confirmation, neutral deadband,
+//     accelerated reversal (>=2.5 bias & >=1.5 PA+ADX), no lastClosed flip
+// ---------------------------------------------------------------------------
+test('directional hysteresis: 3-cycle confirmation, deadband, accelerated PA/ADX flip & no lastClosed flip', () => {
+  const flatCalibration = {
+    status: 'INSUFFICIENT_DATA' as const,
+    longProbabilityPct: null,
+    shortProbabilityPct: null,
+    longSampleCount: 0,
+    longWinCount: 0,
+    longEmpiricalWinRatePct: null,
+    shortSampleCount: 0,
+    shortWinCount: 0,
+    shortEmpiricalWinRatePct: null,
+    totalEvaluatedBars: 10,
+    minRequiredSamples: 8,
+    note: 'Insufficient bars',
+  };
+
+  // 1) Neutral bias never uses lastClosedDirection to force flip
+  eq(
+    resolveRecommendedDirection({
+      liveDirectionalBias: 0,
+      calibration: flatCalibration,
+      lastClosedDirection: 'LONG',
+    }),
+    'LONG',
+    'neutral zero bias must not flip based on lastClosedDirection=LONG'
+  );
+  eq(
+    resolveRecommendedDirection({
+      liveDirectionalBias: 0.3,
+      calibration: flatCalibration,
+      lastClosedDirection: 'LONG',
+    }),
+    'LONG',
+    'mild positive bias stays LONG regardless of lastClosedDirection'
+  );
+
+  // 2) Full 3-cycle sequence matching 10:00 -> 10:10 scenario
+  const step0 = resolveDirectionWithHysteresis({
+    liveDirectionalBias: 1.5,
+    calibration: flatCalibration,
+    paAdxNetLong: 1.5,
+    nowMs: 1000,
+  });
+  eq(step0.direction, 'LONG', '10:00 initial confirmed LONG');
+
+  // 10:02 SHORT weak in neutral deadband (-0.6) -> stays LONG, pending resets
+  const step1 = resolveDirectionWithHysteresis({
+    liveDirectionalBias: -0.6,
+    calibration: flatCalibration,
+    paAdxNetLong: 0,
+    prevState: step0.nextState,
+    nowMs: 2000,
+  });
+  eq(step1.direction, 'LONG', '10:02 neutral deadband maintains LONG');
+  eq(step1.nextState.pendingCount, 0, 'neutral deadband keeps pendingCount 0');
+
+  // 10:06 SHORT #1 (-1.4) -> holds LONG (1/3)
+  const step2 = resolveDirectionWithHysteresis({
+    liveDirectionalBias: -1.4,
+    calibration: flatCalibration,
+    paAdxNetLong: -1.0,
+    prevState: step1.nextState,
+    nowMs: 3000,
+  });
+  eq(step2.direction, 'LONG', '10:06 SHORT #1 must wait and hold LONG');
+  eq(step2.nextState.pendingCount, 1, 'pendingCount increments to 1/3');
+
+  // Rapid liquidity+volume spike (-2.7 total bias, PA+ADX = 0) MUST NOT accelerate
+  const falseAccel = resolveDirectionWithHysteresis({
+    liveDirectionalBias: -2.7,
+    calibration: flatCalibration,
+    paAdxNetLong: 0,
+    prevState: step2.nextState,
+    nowMs: 3500,
+  });
+  eq(falseAccel.direction, 'LONG', 'orderbook+volume spike without PA/ADX >=1.5 cannot accelerate flip');
+  eq(falseAccel.acceleratedFlip, false, 'acceleratedFlip stays false without PA/ADX');
+  eq(falseAccel.nextState.pendingCount, 2, 'counts as 2/3 standard confirmation');
+
+  // 10:10 SHORT #3 (-1.5) -> confirms SHORT!
+  const step4 = resolveDirectionWithHysteresis({
+    liveDirectionalBias: -1.5,
+    calibration: flatCalibration,
+    paAdxNetLong: -1.0,
+    prevState: falseAccel.nextState,
+    nowMs: 4000,
+  });
+  eq(step4.direction, 'SHORT', '10:10 3rd consecutive confirmation flips direction to SHORT');
+  eq(step4.changed, true, 'changed flag is true on 3rd confirmation');
+  eq(step4.nextState.pendingCount, 0, 'pendingCount resets after flip');
+
+  // Accelerated structural reversal SHORT -> LONG: bias >= 2.5 AND PA+ADX >= 1.5
+  const accelFlip = resolveDirectionWithHysteresis({
+    liveDirectionalBias: 2.8,
+    calibration: flatCalibration,
+    paAdxNetLong: 2.5,
+    prevState: step4.nextState,
+    nowMs: 5000,
+  });
+  eq(accelFlip.direction, 'LONG', 'strong structural breakout >=2.5 bias & >=1.5 PA+ADX flips immediately');
+  eq(accelFlip.acceleratedFlip, true, 'marks acceleratedFlip=true');
+  eq(accelFlip.changed, true, 'changed=true on accelerated flip');
+});
+
+// ---------------------------------------------------------------------------
+// 24. Neutral Grid Telegram separation, raw bias history persistence,
+//     and unchanged-setup suppression after 30m expiry
+// ---------------------------------------------------------------------------
+test('neutral grid telegram header, raw bias history persistence & 30m expiry behavior', async () => {
+  const dir = makeTempDir();
+  try {
+    const klines1h = makeOscillatingBtcKlines(180, 90000);
+    const klines15m = makeOscillatingBtcKlines(120, 90000);
+    const klines4h = makeOscillatingBtcKlines(80, 90000);
+    const px = klines15m[klines15m.length - 1].close;
+
+    const okxPort: BtcReadOnlyOkxPort = {
+      hasCredentials: () => true,
+      isCredentialsPermanentlyFailed: () => false,
+      resolveLiveInstrumentId: async () => 'BTC-USD_UM_XPERP-310530',
+      getKlines: async (_sym, interval) =>
+        interval === '15m' ? klines15m : interval === '4H' ? klines4h : klines1h,
+      getTickerPrice: async () => px,
+      fetchMarketIntelligenceExtras: async () => ({
+        openInterestUSD: 300_000_000,
+        fundingRatePct: 0.01,
+        nextFundingRatePct: 0.01,
+        orderBookImbalance: 0.05,
+        orderBookDepthUSD: 2_000_000,
+        spreadBps: 1.0,
+      }),
+      getNativeContractGridBots: async () => [],
+      getNativeContractGridDetails: async () => null,
+    };
+
+    const messages: string[] = [];
+    const tgPort: BtcTelegramPort = {
+      isConfigured: () => true,
+      isNotificationsEnabled: () => true,
+      sendMessage: async (text) => {
+        messages.push(text);
+        return true;
+      },
+    };
+
+    const monitor = new BtcXPerpSignalMonitor(okxPort, { dataDir: dir, telegramPort: tgPort });
+    const rec1 = await monitor.runMarketAnalysis('STARTUP');
+    eq(rec1.recommendedBotType, 'Neutral Grid', 'oscillating market classifies as Neutral Grid');
+    eq(typeof rec1.liveDirectionalBias, 'number', 'recommendation persists raw liveDirectionalBias');
+    eq(
+      typeof monitor.getFullStatus().signalHistory[0]?.liveDirectionalBias,
+      'number',
+      'signalHistory persists raw liveDirectionalBias'
+    );
+    eq(messages.length, 1, 'dispatches initial Neutral Grid Telegram alert');
+    ok(
+      messages[0].includes('RECOMANDARE NEUTRAL GRID'),
+      `Neutral Grid alert must say NEUTRAL GRID instead of LONG/SHORT (got: ${messages[0].split('\n')[0]})`
+    );
+    eq(messages[0].includes('RECOMANDARE LONG'), false, 'Neutral Grid alert must NOT say RECOMANDARE LONG');
+    eq(messages[0].includes('RECOMANDARE SHORT'), false, 'Neutral Grid alert must NOT say RECOMANDARE SHORT');
+
+    // Expire recommendation after 30m -> re-evaluates in app, does NOT re-send identical Telegram setup
+    rec1.validUntil = Date.now() - 1000;
+    const rec2 = await monitor.runMarketAnalysis('SCHEDULE');
+    ok(rec2.id !== rec1.id, 'expired recommendation triggers fresh re-evaluation & new proposal ID');
+    ok(rec2.validUntil > Date.now(), 'refreshed recommendation renews validity window');
+    eq(messages.length, 1, 'must NOT re-send Telegram after 30m expiry when setup is unchanged');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 // ---------------------------------------------------------------------------

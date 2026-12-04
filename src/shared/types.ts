@@ -2034,6 +2034,17 @@ export interface XPerpLiveExecutionRecord {
   reason: string;
 }
 
+export interface BtcDirectionHysteresisState {
+  confirmedDirection: BtcGridDirection;
+  pendingDirection: BtcGridDirection | null;
+  pendingCount: number;
+  requiredConfirmations: number;
+  lastRawBias: number;
+  acceleratedFlip?: boolean;
+  reason?: string;
+  updatedAt: number;
+}
+
 export interface BtcSignalRecommendation {
   id: string;
   asset?: XPerpAssetKey;
@@ -2047,6 +2058,8 @@ export interface BtcSignalRecommendation {
   trailingRecommendation?: XPerpTrailingRecommendation;
   direction: BtcGridDirection;
   preferredAlternationFrom?: BtcGridDirection | null;
+  liveDirectionalBias?: number;
+  directionHysteresis?: BtcDirectionHysteresisState;
   currentPrice: number;
   minPx: number;
   maxPx: number;
@@ -2229,6 +2242,7 @@ export interface BtcSignalHistoryEntry {
   liveEligibility?: XPerpLiveEligibilityStatus;
   rpiDataState?: RpiDataState;
   riskStatus: BtcSignalRiskStatus;
+  liveDirectionalBias?: number;
   trigger: 'STARTUP' | 'SCHEDULE' | 'BOT_CLOSED' | 'MANUAL';
   telegramSent: boolean;
   invalidatedAt?: number;

@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import {
+  BtcDirectionHysteresisState,
   BtcGridDirection,
   BtcHistoricalCalibrationResult,
   BtcIndicatorContribution,
@@ -169,6 +170,12 @@ export function sanitizeRpiConfig(raw?: Partial<RpiConfig>): RpiConfig {
   };
 }
 
+export const DIRECTION_NEUTRAL_DEADBAND = 1.0;
+export const DIRECTION_REVERSAL_CONFIRMATIONS = 3;
+export const DIRECTION_ACCELERATED_BIAS = 2.5;
+export const DIRECTION_ACCELERATED_PA_ADX_NET = 1.5;
+export const TELEGRAM_ROUTINE_COOLDOWN_MS = 30 * 60_000;
+
 export const DEFAULT_BTC_SIGNALS_CONFIG: BtcSignalsConfig = {
   enabled: true,
   analysisIntervalSec: 120,
@@ -273,8 +280,11 @@ interface PersistedBtcSignalsState {
   lastDispatchedSignalSignature: string;
   lastDispatchedSignalAt: number;
   lastDispatchedSignalId?: string;
+  lastDispatchedBotType?: XPerpBotTypeRecommendation;
+  lastDispatchedDirection?: BtcGridDirection;
   lastInvalidatedSignalId: string;
   lastClosedDirection: BtcGridDirection | null;
+  directionHysteresisState?: BtcDirectionHysteresisState;
   lastKnownHasRunningBot?: boolean;
   lastKnownHasFreeCapital?: boolean;
   botLimitAlerts: Record<string, { status: XPerpBotLimitStatus; alertedAt: number }>;
@@ -1060,12 +1070,12 @@ export function resolveRecommendedDirection(params: {
   calibration: BtcHistoricalCalibrationResult;
   lastClosedDirection?: BtcGridDirection | null;
 }): BtcGridDirection {
-  const { liveDirectionalBias, calibration, lastClosedDirection } = params;
+  const { liveDirectionalBias, calibration } = params;
 
   // 1. Live directional consensus always wins when current indicators clearly favor a side.
   // Historical 10-day calibration informs probability & risk, but must never flip a live
   // bullish setup into SHORT (or vice-versa).
-  if (Math.abs(liveDirectionalBias) >= 1.0) {
+  if (Math.abs(liveDirectionalBias) >= DIRECTION_NEUTRAL_DEADBAND) {
     return liveDirectionalBias > 0 ? 'LONG' : 'SHORT';
   }
 
@@ -1081,14 +1091,158 @@ export function resolveRecommendedDirection(params: {
     }
   }
 
-  // 3. Soft tie-breakers: weak live bias, alternation from last closed bot, or LONG default.
-  if (Math.abs(liveDirectionalBias) >= 0.5) {
+  // 3. Mild tie-break strictly from market bias; NEVER flip artificially using lastClosedDirection.
+  if (liveDirectionalBias !== 0) {
     return liveDirectionalBias > 0 ? 'LONG' : 'SHORT';
   }
-  if (lastClosedDirection) {
-    return lastClosedDirection === 'LONG' ? 'SHORT' : 'LONG';
-  }
   return 'LONG';
+}
+
+export function resolveDirectionWithHysteresis(params: {
+  liveDirectionalBias: number;
+  calibration: BtcHistoricalCalibrationResult;
+  paAdxNetLong?: number;
+  prevState?: BtcDirectionHysteresisState;
+  nowMs?: number;
+}): {
+  direction: BtcGridDirection;
+  nextState: BtcDirectionHysteresisState;
+  changed: boolean;
+  acceleratedFlip: boolean;
+} {
+  const {
+    liveDirectionalBias,
+    calibration,
+    paAdxNetLong = 0,
+    prevState,
+    nowMs = Date.now(),
+  } = params;
+
+  const roundedBias = parseFloat(liveDirectionalBias.toFixed(2));
+
+  // Initial establishment (no prior confirmed direction)
+  if (!prevState) {
+    const initialDir = resolveRecommendedDirection({ liveDirectionalBias, calibration });
+    return {
+      direction: initialDir,
+      changed: false,
+      acceleratedFlip: false,
+      nextState: {
+        confirmedDirection: initialDir,
+        pendingDirection: null,
+        pendingCount: 0,
+        requiredConfirmations: DIRECTION_REVERSAL_CONFIRMATIONS,
+        lastRawBias: roundedBias,
+        acceleratedFlip: false,
+        reason: 'Direcție inițială stabilită exclusiv din analiza pieței.',
+        updatedAt: nowMs,
+      },
+    };
+  }
+
+  const prevDir = prevState.confirmedDirection;
+
+  // Neutral deadband around zero: preserve previous direction and reset counter-trend streak
+  if (Math.abs(liveDirectionalBias) < DIRECTION_NEUTRAL_DEADBAND) {
+    return {
+      direction: prevDir,
+      changed: false,
+      acceleratedFlip: false,
+      nextState: {
+        confirmedDirection: prevDir,
+        pendingDirection: null,
+        pendingCount: 0,
+        requiredConfirmations: DIRECTION_REVERSAL_CONFIRMATIONS,
+        lastRawBias: roundedBias,
+        acceleratedFlip: false,
+        reason: `Bias ${roundedBias.toFixed(2)} în banda neutră (< ±${DIRECTION_NEUTRAL_DEADBAND}) — se menține ${prevDir}.`,
+        updatedAt: nowMs,
+      },
+    };
+  }
+
+  const candidateDirection: BtcGridDirection = liveDirectionalBias > 0 ? 'LONG' : 'SHORT';
+
+  // Same direction as already confirmed -> maintain & reset pending counter
+  if (candidateDirection === prevDir) {
+    return {
+      direction: prevDir,
+      changed: false,
+      acceleratedFlip: false,
+      nextState: {
+        confirmedDirection: prevDir,
+        pendingDirection: null,
+        pendingCount: 0,
+        requiredConfirmations: DIRECTION_REVERSAL_CONFIRMATIONS,
+        lastRawBias: roundedBias,
+        acceleratedFlip: false,
+        reason: `Direcția ${prevDir} reconfirmată (bias ${roundedBias.toFixed(2)}).`,
+        updatedAt: nowMs,
+      },
+    };
+  }
+
+  // Counter-direction candidate: check accelerated structural reversal first
+  const candidatePaAdxNet = candidateDirection === 'LONG' ? paAdxNetLong : -paAdxNetLong;
+  const canAccelerate =
+    Math.abs(liveDirectionalBias) >= DIRECTION_ACCELERATED_BIAS &&
+    candidatePaAdxNet >= DIRECTION_ACCELERATED_PA_ADX_NET;
+
+  if (canAccelerate) {
+    return {
+      direction: candidateDirection,
+      changed: true,
+      acceleratedFlip: true,
+      nextState: {
+        confirmedDirection: candidateDirection,
+        pendingDirection: null,
+        pendingCount: 0,
+        requiredConfirmations: DIRECTION_REVERSAL_CONFIRMATIONS,
+        lastRawBias: roundedBias,
+        acceleratedFlip: true,
+        reason: `Inversare accelerată ${prevDir} → ${candidateDirection}: bias ${roundedBias.toFixed(2)} și structură PA+ADX net ${candidatePaAdxNet.toFixed(1)}.`,
+        updatedAt: nowMs,
+      },
+    };
+  }
+
+  // Standard hysteresis: require 3 consecutive counter-confirmations
+  const nextPendingCount =
+    prevState.pendingDirection === candidateDirection ? (prevState.pendingCount || 0) + 1 : 1;
+
+  if (nextPendingCount >= DIRECTION_REVERSAL_CONFIRMATIONS) {
+    return {
+      direction: candidateDirection,
+      changed: true,
+      acceleratedFlip: false,
+      nextState: {
+        confirmedDirection: candidateDirection,
+        pendingDirection: null,
+        pendingCount: 0,
+        requiredConfirmations: DIRECTION_REVERSAL_CONFIRMATIONS,
+        lastRawBias: roundedBias,
+        acceleratedFlip: false,
+        reason: `Inversare confirmată ${prevDir} → ${candidateDirection} după ${DIRECTION_REVERSAL_CONFIRMATIONS} analize consecutive.`,
+        updatedAt: nowMs,
+      },
+    };
+  }
+
+  return {
+    direction: prevDir,
+    changed: false,
+    acceleratedFlip: false,
+    nextState: {
+      confirmedDirection: prevDir,
+      pendingDirection: candidateDirection,
+      pendingCount: nextPendingCount,
+      requiredConfirmations: DIRECTION_REVERSAL_CONFIRMATIONS,
+      lastRawBias: roundedBias,
+      acceleratedFlip: false,
+      reason: `Semnal contrar ${candidateDirection} (${nextPendingCount}/${DIRECTION_REVERSAL_CONFIRMATIONS}) — se menține ${prevDir}.`,
+      updatedAt: nowMs,
+    },
+  };
 }
 
 export function evaluateRecommendedBotType(params: {
@@ -1098,8 +1252,17 @@ export function evaluateRecommendedBotType(params: {
   choppiness1h: number | null;
   efficiencyRatio1h: number | null;
   rpiSnapshot?: RpiSnapshot | null;
+  respectConfirmedDirection?: boolean;
 }): { botType: XPerpBotTypeRecommendation; reason: string } {
-  const { direction, liveDirectionalBias, adx1h, choppiness1h, efficiencyRatio1h, rpiSnapshot } = params;
+  const {
+    direction,
+    liveDirectionalBias,
+    adx1h,
+    choppiness1h,
+    efficiencyRatio1h,
+    rpiSnapshot,
+    respectConfirmedDirection = false,
+  } = params;
   const absBias = Math.abs(liveDirectionalBias);
 
   // Strong directional trend overrides range classification; otherwise choppy/low-ADX/low-ER
@@ -1113,8 +1276,13 @@ export function evaluateRecommendedBotType(params: {
       (adx1h !== null && adx1h < 21 && absBias < 2.6) ||
       (efficiencyRatio1h !== null && efficiencyRatio1h < 0.24 && absBias < 2.6));
 
-  const effectiveDirection: BtcGridDirection =
-    absBias >= 1.0 ? (liveDirectionalBias > 0 ? 'LONG' : 'SHORT') : direction;
+  const effectiveDirection: BtcGridDirection = respectConfirmedDirection
+    ? direction
+    : absBias >= 1.0
+    ? liveDirectionalBias > 0
+      ? 'LONG'
+      : 'SHORT'
+    : direction;
 
   let botType: XPerpBotTypeRecommendation;
   let baseReason: string;
@@ -2577,6 +2745,8 @@ export class BtcXPerpSignalMonitor {
       if ((botJustCleared || capitalJustReleased) && !nowHasRunningBot && capital.hasFreeCapital) {
         this.state.lastDispatchedSignalSignature = '';
         this.state.lastDispatchedSignalAt = 0;
+        this.state.lastDispatchedBotType = undefined;
+        this.state.lastDispatchedDirection = undefined;
       }
 
       // Notify if any running bot approaches or breaches its minPx / maxPx grid boundaries
@@ -2674,6 +2844,8 @@ export class BtcXPerpSignalMonitor {
     if (wasOccupied) {
       this.state.lastDispatchedSignalSignature = '';
       this.state.lastDispatchedSignalAt = 0;
+      this.state.lastDispatchedBotType = undefined;
+      this.state.lastDispatchedDirection = undefined;
     }
     await this.resumeRecommendationOnFreeCapital();
     this.saveState();
@@ -3671,8 +3843,10 @@ export class BtcXPerpSignalMonitor {
       hasFreeCapital
     ) {
       this.state.lastInvalidatedSignalId = rec.id;
+      const dirOrBotLabel =
+        rec.recommendedBotType === 'Neutral Grid' ? 'Neutral Grid' : rec.direction;
       const msg =
-        `⚠️ INVALIDARE SEMNAL ${this.assetSpec.displayInstrument} (${rec.direction})\n` +
+        `⚠️ INVALIDARE SEMNAL ${this.assetSpec.displayInstrument} (${dirOrBotLabel})\n` +
         `Preț $${px.toFixed(this.assetSpec.priceDecimals)} în afara benzii $${rec.minPx}–$${rec.maxPx}`;
       await this.telegramPort.sendMessage(msg).catch(() => false);
     }
@@ -4071,20 +4245,17 @@ export class BtcXPerpSignalMonitor {
       // Historical walk-forward calibration
       const calibration = calibrateBtcHistoricalProbabilities(klines1h, liveDirectionalBias);
 
-      // Determine recommended direction with preference for contextual alternation when tied
-      const lastDir =
-        this.state.lastClosedDirection ||
-        (this.state.recentClosedBots[0]?.direction === 'long'
-          ? 'LONG'
-          : this.state.recentClosedBots[0]?.direction === 'short'
-          ? 'SHORT'
-          : null);
-
-      const direction = resolveRecommendedDirection({
+      const paAdxNetLong = paLong + adxLong - (paShort + adxShort);
+      const issuedAt = Date.now();
+      const dirHysteresis = resolveDirectionWithHysteresis({
         liveDirectionalBias,
         calibration,
-        lastClosedDirection: lastDir,
+        paAdxNetLong,
+        prevState: this.state.directionHysteresisState,
+        nowMs: issuedAt,
       });
+      this.state.directionHysteresisState = dirHysteresis.nextState;
+      const direction = dirHysteresis.direction;
 
       const chosenDirectionProbabilityPct =
         calibration.status === 'CALIBRATED'
@@ -4145,7 +4316,6 @@ export class BtcXPerpSignalMonitor {
               `ATR 1H: $${atr1h.atrUsd} | Funding: ${extras.fundingRatePct.toFixed(4)}%`,
             ];
 
-      const issuedAt = Date.now();
       const validUntil = issuedAt + this.state.config.signalValidityMinutes * 60_000;
 
       const volatilityRegime = evaluateVolatilityRegime({
@@ -4178,6 +4348,7 @@ export class BtcXPerpSignalMonitor {
         choppiness1h,
         efficiencyRatio1h,
         rpiSnapshot,
+        respectConfirmedDirection: true,
       });
 
       const regimeResult = classifyMarketRegimeWithHysteresis({
@@ -4201,11 +4372,23 @@ export class BtcXPerpSignalMonitor {
       this.state.marketRegimeState = regimeResult.nextHysteresis;
       indicators.adx4h = regimeResult.assessment.adx4h;
 
+      let resolvedBotType = regimeResult.resolvedBotType;
+      let resolvedBotReason = regimeResult.resolvedBotTypeReasonAppend
+        ? `${rawBotTypeEval.reason} ${regimeResult.resolvedBotTypeReasonAppend}`
+        : rawBotTypeEval.reason;
+
+      // Ensure directional botType never contradicts the hysteresis-confirmed direction
+      if (
+        (resolvedBotType === 'Long Grid' && direction === 'SHORT') ||
+        (resolvedBotType === 'Short Grid' && direction === 'LONG')
+      ) {
+        resolvedBotType = 'Neutral Grid';
+        resolvedBotReason += ` Tranziție direcțională în așteptare (${this.state.directionHysteresisState?.pendingCount || 0}/${DIRECTION_REVERSAL_CONFIRMATIONS}) — menținut Neutral Grid până la confirmare.`;
+      }
+
       const botTypeEval = {
-        botType: regimeResult.resolvedBotType,
-        reason: regimeResult.resolvedBotTypeReasonAppend
-          ? `${rawBotTypeEval.reason} ${regimeResult.resolvedBotTypeReasonAppend}`
-          : rawBotTypeEval.reason,
+        botType: resolvedBotType,
+        reason: resolvedBotReason,
       };
 
       // Resolve range explicitly per strategy type so Neutral Grid remains untouched while
@@ -4239,12 +4422,26 @@ export class BtcXPerpSignalMonitor {
       );
       this.state.lastKnownHasRunningBot = hasRunningBot;
       this.state.lastKnownHasFreeCapital = capital.hasFreeCapital;
+
+      const conditionsBecameInvalid =
+        prevRec !== null &&
+        prevRec.riskStatus === 'VALID' &&
+        (riskStatus === 'INSUFFICIENT_DATA' || (riskStatus === 'HIGH_RISK' && finalScore < 45));
+      const significantRegimeShift =
+        prevRec !== null &&
+        prevRec.marketRegime?.regime !== undefined &&
+        prevRec.marketRegime.regime !== regimeResult.assessment.regime &&
+        (regimeResult.assessment.regime === 'HIGH_VOLATILITY' ||
+          prevRec.recommendedBotType !== botTypeEval.botType);
+
       const reuseExistingProposal =
         (trigger === 'SCHEDULE' || trigger === 'STARTUP' || trigger === 'CAPITAL_RELEASED') &&
         prevRec !== null &&
         this.isRecommendationStillValid(prevRec, currentPrice) &&
         prevRec.direction === direction &&
         prevRec.recommendedBotType === botTypeEval.botType &&
+        !conditionsBecameInvalid &&
+        !significantRegimeShift &&
         (this.assetSpec.asset === 'BTC' || prevRec.rangeSpanUSD <= rangeSpanUSD * 1.15);
 
       const proposalId = reuseExistingProposal ? prevRec.id : `${this.assetSpec.asset}_SIG_${issuedAt}`;
@@ -4367,7 +4564,9 @@ export class BtcXPerpSignalMonitor {
         openPositionOnCreationReason: openPosEval.reason,
         trailingRecommendation: trailingRec,
         direction,
-        preferredAlternationFrom: lastDir,
+        preferredAlternationFrom: null,
+        liveDirectionalBias: parseFloat(liveDirectionalBias.toFixed(2)),
+        directionHysteresis: dirHysteresis.nextState,
         currentPrice: parseFloat(currentPrice.toFixed(this.assetSpec.priceDecimals)),
         minPx: effMinPx,
         maxPx: effMaxPx,
@@ -4521,6 +4720,7 @@ export class BtcXPerpSignalMonitor {
         liveEligibility: eligibilityEval.status,
         rpiDataState: rpiSnapshot?.dataState || 'UNAVAILABLE',
         riskStatus,
+        liveDirectionalBias: parseFloat(liveDirectionalBias.toFixed(2)),
         trigger: trigger === 'CAPITAL_RELEASED' ? 'SCHEDULE' : trigger,
         telegramSent,
       };
@@ -4539,7 +4739,11 @@ export class BtcXPerpSignalMonitor {
   private buildSignalSignature(rec: BtcSignalRecommendation): string {
     const bucketUnit = Math.max(1, rec.gridStepUSD || 100);
     const minBucket = Math.round(rec.minPx / bucketUnit) * bucketUnit;
-    return `${this.assetSpec.asset}:${rec.recommendedBotType || 'Neutral Grid'}:${rec.direction}:${minBucket}`;
+    const botType = rec.recommendedBotType || 'Neutral Grid';
+    if (botType === 'Neutral Grid') {
+      return `${this.assetSpec.asset}:Neutral Grid:${minBucket}`;
+    }
+    return `${this.assetSpec.asset}:${botType}:${rec.direction}:${minBucket}`;
   }
 
   private async maybeSendOpportunityTelegram(
@@ -4549,9 +4753,13 @@ export class BtcXPerpSignalMonitor {
     hasFreeCapital: boolean = true
   ): Promise<boolean> {
     const prefs = this.state.config.telegramPreferences;
-    const dirAllowed =
-      (rec.direction === 'LONG' && prefs.onLongOpportunity) ||
-      (rec.direction === 'SHORT' && prefs.onShortOpportunity);
+    const botType = rec.recommendedBotType || 'Neutral Grid';
+    const isNeutralBot = botType === 'Neutral Grid';
+
+    const dirAllowed = isNeutralBot
+      ? prefs.onLongOpportunity || prefs.onShortOpportunity
+      : (rec.direction === 'LONG' && prefs.onLongOpportunity) ||
+        (rec.direction === 'SHORT' && prefs.onShortOpportunity);
     if (!dirAllowed) return false;
 
     // Rule 1: If a bot is already open on this coin, never send recommendation on Telegram.
@@ -4569,25 +4777,37 @@ export class BtcXPerpSignalMonitor {
     }
 
     const sig = this.buildSignalSignature(rec);
-    const validityWindowMs = Math.max(
-      5 * 60_000,
-      (this.state.config.signalValidityMinutes || 30) * 60_000
-    );
-    // Keep same-signature suppression across 30m validity rollovers (min 4h) so identical
-    // untouched setups do not bombard Telegram every 30 minutes.
-    const sameSigCooldownMs = Math.max(4 * 3600_000, validityWindowMs);
-    const sameSigRecent =
-      this.state.lastDispatchedSignalSignature === sig &&
-      Date.now() - this.state.lastDispatchedSignalAt < sameSigCooldownMs;
+    const sameSigAsLast = this.state.lastDispatchedSignalSignature === sig;
 
-    if (trigger !== 'BOT_CLOSED' && trigger !== 'CAPITAL_RELEASED' && sameSigRecent) {
+    // Rule 3 (30m expiry re-evaluation): never re-send Telegram if direction, botType and price band are unchanged.
+    if (trigger !== 'BOT_CLOSED' && trigger !== 'CAPITAL_RELEASED' && sameSigAsLast) {
       return false;
     }
 
-    const title =
-      rec.direction === 'LONG'
-        ? `🟢 ${trigger === 'BOT_CLOSED' ? 'RECOMANDARE DUPĂ ÎNCHIDERE' : 'RECOMANDARE'} LONG — ${this.assetSpec.displayInstrument}`
-        : `🔴 ${trigger === 'BOT_CLOSED' ? 'RECOMANDARE DUPĂ ÎNCHIDERE' : 'RECOMANDARE'} SHORT — ${this.assetSpec.displayInstrument}`;
+    // Rule 4 (30m routine cooldown per asset): bypass immediately on major regime/bot/direction shift or closure/capital release.
+    const prevBotType = this.state.lastDispatchedBotType;
+    const prevDir = this.state.lastDispatchedDirection;
+    const majorBotTypeChange = Boolean(prevBotType && prevBotType !== botType);
+    const majorDirectionChange = !isNeutralBot && Boolean(prevDir && prevDir !== rec.direction);
+    const isMajorChange =
+      trigger === 'BOT_CLOSED' ||
+      trigger === 'CAPITAL_RELEASED' ||
+      !this.state.lastDispatchedSignalAt ||
+      majorBotTypeChange ||
+      majorDirectionChange;
+
+    if (
+      !isMajorChange &&
+      Date.now() - this.state.lastDispatchedSignalAt < TELEGRAM_ROUTINE_COOLDOWN_MS
+    ) {
+      return false;
+    }
+
+    const title = isNeutralBot
+      ? `⚪ ${trigger === 'BOT_CLOSED' ? 'RECOMANDARE DUPĂ ÎNCHIDERE' : 'RECOMANDARE'} NEUTRAL GRID — ${this.assetSpec.displayInstrument}`
+      : rec.direction === 'LONG'
+      ? `🟢 ${trigger === 'BOT_CLOSED' ? 'RECOMANDARE DUPĂ ÎNCHIDERE' : 'RECOMANDARE'} LONG — ${this.assetSpec.displayInstrument}`
+      : `🔴 ${trigger === 'BOT_CLOSED' ? 'RECOMANDARE DUPĂ ÎNCHIDERE' : 'RECOMANDARE'} SHORT — ${this.assetSpec.displayInstrument}`;
 
     const text = this.formatRecommendationTelegramMessage(rec, title);
     const sent = await this.telegramPort.sendMessage(text).catch(() => false);
@@ -4595,6 +4815,8 @@ export class BtcXPerpSignalMonitor {
       this.state.lastDispatchedSignalSignature = sig;
       this.state.lastDispatchedSignalAt = Date.now();
       this.state.lastDispatchedSignalId = rec.id;
+      this.state.lastDispatchedBotType = botType;
+      this.state.lastDispatchedDirection = isNeutralBot ? undefined : rec.direction;
     }
     return sent;
   }
@@ -4666,10 +4888,13 @@ export class BtcXPerpSignalMonitor {
         error: 'Telegram nu este configurat. Configurează Token și Chat ID în Tab 5.',
       };
     }
-    const header =
-      rec.direction === 'LONG'
-        ? `🟢 SEMNAL ${this.assetSpec.displayInstrument} — LONG`
-        : `🔴 SEMNAL ${this.assetSpec.displayInstrument} — SHORT`;
+    const botType = rec.recommendedBotType || 'Neutral Grid';
+    const isNeutralBot = botType === 'Neutral Grid';
+    const header = isNeutralBot
+      ? `⚪ SEMNAL ${this.assetSpec.displayInstrument} — NEUTRAL GRID`
+      : rec.direction === 'LONG'
+      ? `🟢 SEMNAL ${this.assetSpec.displayInstrument} — LONG`
+      : `🔴 SEMNAL ${this.assetSpec.displayInstrument} — SHORT`;
     const sent = await this.telegramPort.sendMessage(
       this.formatRecommendationTelegramMessage(rec, header),
       undefined,
@@ -4679,6 +4904,8 @@ export class BtcXPerpSignalMonitor {
       this.state.lastDispatchedSignalSignature = this.buildSignalSignature(rec);
       this.state.lastDispatchedSignalAt = Date.now();
       this.state.lastDispatchedSignalId = rec.id;
+      this.state.lastDispatchedBotType = botType;
+      this.state.lastDispatchedDirection = isNeutralBot ? undefined : rec.direction;
       this.saveState();
     }
     return sent
