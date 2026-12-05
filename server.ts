@@ -1217,6 +1217,90 @@ async function startServer() {
           }
         }
         filename = `grid_levels_${new Date().toISOString().slice(0, 10)}.csv`;
+      } else if (dataset === 'native_bots' || dataset === 'native') {
+        const closed = tradeBot.getNativeClosedBots();
+        headers = [
+          'Algo_ID',
+          'Instrument',
+          'Directie',
+          'Status',
+          'Motiv_Oprire',
+          'Creat_UTC',
+          'Inchis_UTC',
+          'Min_Px_USD',
+          'Max_Px_USD',
+          'Nr_Grile',
+          'Marja_Investita_USDT',
+          'Levier',
+          'Grid_Profit_USDT',
+          'Floating_PnL_USDT',
+          'Total_PnL_USDT',
+          'Total_PnL_Pct',
+          'Arbitraje',
+        ];
+        rows = closed.map((b) => [
+          b.algoId,
+          b.instId,
+          b.direction,
+          b.state,
+          b.closeReasonLabel || '',
+          fmtTs(b.cTime),
+          fmtTs(b.uTime),
+          String(b.minPx),
+          String(b.maxPx),
+          String(b.gridNum),
+          String(b.investedMarginUSD),
+          String(b.lever),
+          String(b.gridProfitUSD),
+          String(b.floatProfitUSD),
+          String(b.totalPnlUSD),
+          String(b.totalPnlPct),
+          String(b.arbitrageNum),
+        ]);
+        filename = `native_grid_bots_${new Date().toISOString().slice(0, 10)}.csv`;
+      } else if (dataset === 'attribution' || dataset === 'attribution_archive') {
+        const archive = tradeBot.getCombinedAttributionArchive();
+        headers = [
+          'Algo_ID',
+          'Asset',
+          'Instrument',
+          'Directie',
+          'Inchis_UTC',
+          'Durata_Ore',
+          'Marja_USDT',
+          'Grid_Profit_USDT',
+          'Comision_USDT',
+          'Funding_USDT',
+          'Net_PnL_USDT',
+          'Net_PnL_Pct',
+          'Regim_Piata',
+          'Regim_Volatilitate',
+          'Scor_Final',
+          'ADX_1H',
+          'Chop_1H',
+          'Motiv_Inchidere',
+        ];
+        rows = archive.map((r) => [
+          r.algoId,
+          r.asset,
+          r.instId,
+          r.direction,
+          fmtTs(r.uTime),
+          String(r.holdHours),
+          String(r.investedMarginUSD),
+          String(r.gridProfitUSD),
+          String(r.feeUSD),
+          String(r.fundingFeeUSD),
+          String(r.totalPnlUSD),
+          String(r.totalPnlPct),
+          r.entryContext?.marketRegime || '',
+          r.entryContext?.volatilityRegime || '',
+          String(r.entryContext?.finalScore ?? ''),
+          String(r.entryContext?.adx1h ?? ''),
+          String(r.entryContext?.choppiness1h ?? ''),
+          r.closeReasonLabel || '',
+        ]);
+        filename = `attribution_archive_${new Date().toISOString().slice(0, 10)}.csv`;
       } else if (dataset === 'audit' || dataset === 'logs') {
         const logs = tradeBot.getAuditLogs();
         headers = ['ID', 'Data_UTC', 'Timestamp_MS', 'Tip_Eveniment', 'Mesaj'];
@@ -1230,7 +1314,7 @@ async function startServer() {
         filename = `audit_journal_${new Date().toISOString().slice(0, 10)}.csv`;
       } else {
         return res.status(400).json({
-          error: 'Dataset necunoscut. Valori suportate: grid_arbitrages, orders, grid_bots, grid_levels, audit',
+          error: 'Dataset necunoscut. Valori suportate: grid_arbitrages, orders, grid_bots, native_bots, attribution, grid_levels, audit',
         });
       }
 

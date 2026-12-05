@@ -3025,6 +3025,22 @@ export class TradeBot {
     return this.getSignalMonitor(asset).getFullStatus();
   }
 
+  public getNativeClosedBots() {
+    return [
+      ...(this.btcSignalMonitor?.getFullStatus()?.recentClosedBots || []),
+      ...(this.ethSignalMonitor?.getFullStatus()?.recentClosedBots || []),
+      ...(this.zecSignalMonitor?.getFullStatus()?.recentClosedBots || []),
+    ].sort((a, b) => b.uTime - a.uTime);
+  }
+
+  public getCombinedAttributionArchive() {
+    return [
+      ...this.btcSignalMonitor.getAttributionArchive(),
+      ...this.ethSignalMonitor.getAttributionArchive(),
+      ...this.zecSignalMonitor.getAttributionArchive(),
+    ].sort((a, b) => b.uTime - a.uTime);
+  }
+
   public async syncBtcSignalsBots(asset: XPerpAssetKey = 'BTC'): Promise<BtcSignalsFullStatus> {
     const monitor = this.getSignalMonitor(asset);
     await monitor.syncMonitoredBots();

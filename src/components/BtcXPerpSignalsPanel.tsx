@@ -32,6 +32,7 @@ import {
   ChevronRight,
   Clock,
   Copy,
+  Download,
   Eye,
   History,
   Layers,
@@ -195,6 +196,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
   >({});
   const [savingBotControlAlgoId, setSavingBotControlAlgoId] = useState<string | null>(null);
   const [confirmStopAlgoId, setConfirmStopAlgoId] = useState<string | null>(null);
+  const [selectedClosedBot, setSelectedClosedBot] = useState<BtcMonitoredBot | null>(null);
 
   const status = statusByAsset[selectedAsset] || null;
   const priceDecimals = selectedAsset === 'BTC' ? 1 : 2;
@@ -645,6 +647,126 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
       setTimeout(() => setCopiedParams(false), 2500);
       onNotify({ type: 'info', text: 'Parametrii manuali OKX au fost copiați în clipboard.' });
     } catch {}
+  };
+
+  const handleExportSingleBotCsv = (bot: BtcMonitoredBot) => {
+    try {
+      const esc = (val: any): string => {
+        if (val === null || val === undefined) return '';
+        const str = String(val);
+        if (str.includes(',') || str.includes('"') || str.includes('\n') || str.includes('\r')) {
+          return `"${str.replace(/"/g, '""')}"`;
+        }
+        return str;
+      };
+      const fmtTs = (ts?: number): string => (!ts || !Number.isFinite(ts) ? '' : new Date(ts).toISOString());
+      const holdHours =
+        bot.cTime && bot.uTime ? Math.max(0.01, (bot.uTime - bot.cTime) / 3_600_000).toFixed(2) : '';
+
+      const headers = [
+        'Algo_ID',
+        'Instrument',
+        'Directie',
+        'Status',
+        'Motiv_Inchidere',
+        'Creat_UTC',
+        'Inchis_UTC',
+        'Durata_Ore',
+        'Min_Px_USD',
+        'Max_Px_USD',
+        'Nr_Grile',
+        'Levier',
+        'Marja_Investita_USD',
+        'Grid_Profit_USD',
+        'Floating_PnL_USD',
+        'Comisioane_USD',
+        'Funding_USD',
+        'Total_PnL_USD',
+        'Total_PnL_Pct',
+        'Arbitraje',
+        'Trailing_TP_Armat_Pct',
+        'Trailing_TP_Pullback_Pp',
+        'Trailing_TP_Rezerva_Pct',
+        'Trailing_Shift_Count',
+        'Regim_Piata',
+        'Regim_Volatilitate',
+        'Scor_Final',
+        'ADX_1H',
+        'Chop_1H',
+        'RPI_Share_Pct',
+      ];
+
+      const row = [
+        bot.algoId,
+        bot.instId,
+        bot.direction,
+        bot.state,
+        bot.closeReasonLabel || bot.state || '',
+        fmtTs(bot.cTime),
+        fmtTs(bot.uTime),
+        holdHours,
+        String(bot.minPx || ''),
+        String(bot.maxPx || ''),
+        String(bot.gridNum || ''),
+        String(bot.lever || ''),
+        String(bot.investedMarginUSD || ''),
+        String(bot.gridProfitUSD || ''),
+        String(bot.floatProfitUSD || ''),
+        String(bot.feeUSD || ''),
+        String(bot.fundingFeeUSD || ''),
+        String(bot.totalPnlUSD || ''),
+        String(bot.totalPnlPct || ''),
+        String(bot.arbitrageNum || 0),
+        String(bot.trailingTp?.initialTpPct ?? ''),
+        String(bot.trailingTp?.pullbackPp ?? ''),
+        String(bot.trailingTp?.reserveTpPct ?? ''),
+        String(bot.rangeShiftCount ?? 0),
+        bot.entryContext?.marketRegime || '',
+        bot.entryContext?.volatilityRegime || '',
+        String(bot.entryContext?.finalScore ?? ''),
+        String(bot.entryContext?.adx1h ?? ''),
+        String(bot.entryContext?.choppiness1h ?? ''),
+        String(bot.entryContext?.rpiSharePct ?? ''),
+      ];
+
+      const csvContent = '\uFEFF' + [headers.map(esc).join(','), row.map(esc).join(',')].join('\r\n');
+      const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `bot_${bot.algoId}_${new Date().toISOString().slice(0, 10)}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      window.URL.revokeObjectURL(url);
+      onNotify({ type: 'success', text: `Datele botului #${bot.algoId} au fost salvate în fișier .CSV!` });
+    } catch (err: any) {
+      onNotify({ type: 'error', text: err?.message || 'Eroare la exportul CSV' });
+    }
+  };
+
+  const handleExportHistoryCsv = async (dataset: 'native_bots' | 'attribution') => {
+    try {
+      const res = await fetch(`/api/bot/export/${dataset}`);
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.error || `Eroare la descărcarea ${dataset}.csv`);
+      }
+      const blob = await res.blob();
+      const dateStr = new Date().toISOString().slice(0, 10);
+      const fileName = `${dataset}_${dateStr}.csv`;
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = fileName;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      window.URL.revokeObjectURL(url);
+      onNotify({ type: 'success', text: `Fișierul ${fileName} a fost descărcat cu succes!` });
+    } catch (err: any) {
+      onNotify({ type: 'error', text: err?.message || 'Eroare la exportul CSV' });
+    }
   };
 
   const rec = status?.activeRecommendation || null;
@@ -3155,6 +3277,15 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                   : status?.attributionSummary?.totalClosedBots ?? closedBots.length}
                 )
               </button>
+              <button
+                type="button"
+                onClick={() => handleExportHistoryCsv(historyTab === 'ATTRIBUTION' ? 'attribution' : 'native_bots')}
+                className="px-3 py-1.5 rounded font-bold cursor-pointer border whitespace-nowrap bg-zinc-900 hover:bg-zinc-800 text-cyan-300 border-cyan-500/40 flex items-center gap-1.5 text-xs"
+                title="Descarcă datele din acest tab în format .CSV"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Export .CSV</span>
+              </button>
             </div>
           </div>
 
@@ -3237,7 +3368,12 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                   </thead>
                   <tbody className="divide-y divide-zinc-900">
                     {closedBots.map((b: BtcMonitoredBot) => (
-                      <tr key={b.algoId} className="hover:bg-zinc-900/50">
+                      <tr
+                        key={b.algoId}
+                        onClick={() => setSelectedClosedBot(b)}
+                        className="hover:bg-zinc-900/80 cursor-pointer"
+                        title="Click pentru detalii complete"
+                      >
                         <td className="py-2 px-2 font-mono text-[11px] text-zinc-300 whitespace-nowrap">
                           <span className="inline-flex items-center gap-1">
                             <Clock className="w-3 h-3 text-zinc-500" />
@@ -3437,7 +3573,40 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                       </thead>
                       <tbody className="divide-y divide-zinc-900">
                         {records.slice(0, 40).map((r) => (
-                          <tr key={`${r.asset}-${r.algoId}`} className="hover:bg-zinc-900/50">
+                          <tr
+                            key={`${r.asset}-${r.algoId}`}
+                            onClick={() => {
+                              const found = closedBots.find((cb) => cb.algoId === r.algoId);
+                              if (found) {
+                                setSelectedClosedBot(found);
+                              } else {
+                                setSelectedClosedBot({
+                                  algoId: r.algoId,
+                                  instId: r.instId,
+                                  direction: r.direction,
+                                  state: 'stopped',
+                                  cTime: r.cTime,
+                                  uTime: r.uTime,
+                                  minPx: 0,
+                                  maxPx: 0,
+                                  gridNum: 0,
+                                  lever: 1,
+                                  investedMarginUSD: r.investedMarginUSD,
+                                  gridProfitUSD: r.gridProfitUSD,
+                                  floatProfitUSD: r.floatProfitUSD,
+                                  totalPnlUSD: r.totalPnlUSD,
+                                  totalPnlPct: r.totalPnlPct,
+                                  feeUSD: r.feeUSD,
+                                  fundingFeeUSD: r.fundingFeeUSD,
+                                  arbitrageNum: r.arbitrageNum,
+                                  closeReasonLabel: r.closeReasonLabel,
+                                  entryContext: r.entryContext,
+                                } as any);
+                              }
+                            }}
+                            className="hover:bg-zinc-900/80 cursor-pointer"
+                            title="Click pentru detalii complete"
+                          >
                             <td className="py-1.5 px-2 text-zinc-300 whitespace-nowrap">{formatRoTime(r.uTime)}</td>
                             <td className="py-1.5 px-2">
                               <span className="font-bold text-white">{r.asset}</span>{' '}
@@ -3795,6 +3964,162 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
               </section>
             );
           })()}
+        </div>
+      )}
+
+      {selectedClosedBot && (
+        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-zinc-950 border border-amber-500/50 rounded-xl max-w-2xl w-full p-5 space-y-4 shadow-2xl text-xs text-zinc-200 tabular-nums max-h-[90vh] overflow-y-auto">
+            <div className="flex items-center justify-between border-b border-zinc-800 pb-3">
+              <div>
+                <div className="font-black text-sm text-white flex items-center gap-2">
+                  <Award className="w-4 h-4 text-amber-400" />
+                  <span>Detalii Bot Închis #{selectedClosedBot.algoId}</span>
+                </div>
+                <div className="text-[11px] text-cyan-400 font-mono mt-0.5">
+                  {selectedClosedBot.instId} · Direcție: <span className={directionTextClass(selectedClosedBot.direction)}>{selectedClosedBot.direction?.toUpperCase()}</span>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedClosedBot(null)}
+                className="px-2.5 py-1 rounded bg-zinc-900 hover:bg-zinc-800 text-zinc-300 border border-zinc-700 font-bold cursor-pointer"
+              >
+                Închide ✕
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-xs">
+              <div className="bg-black/60 border border-zinc-800 rounded p-2">
+                <div className="text-[10px] text-zinc-400">Deschis la</div>
+                <div className="font-bold text-white">{formatRoTime(selectedClosedBot.cTime)}</div>
+              </div>
+              <div className="bg-black/60 border border-zinc-800 rounded p-2">
+                <div className="text-[10px] text-zinc-400">Închis la</div>
+                <div className="font-bold text-white">{formatRoTime(selectedClosedBot.uTime)}</div>
+              </div>
+              <div className="bg-black/60 border border-zinc-800 rounded p-2">
+                <div className="text-[10px] text-zinc-400">Durată rulare</div>
+                <div className="font-bold text-cyan-300">
+                  {selectedClosedBot.cTime && selectedClosedBot.uTime
+                    ? `${Math.max(0.01, (selectedClosedBot.uTime - selectedClosedBot.cTime) / 3_600_000).toFixed(1)} ore`
+                    : '—'}
+                </div>
+              </div>
+              <div className="bg-black/60 border border-zinc-800 rounded p-2">
+                <div className="text-[10px] text-zinc-400">Arbitraje Grilă</div>
+                <div className="font-bold text-amber-300">{selectedClosedBot.arbitrageNum ?? 0} execuții</div>
+              </div>
+            </div>
+
+            <div className="bg-black/60 border border-zinc-800 rounded p-3 space-y-1.5">
+              <div className="font-bold text-amber-400 text-xs">Motiv și Cauză Închidere Detectată</div>
+              <div className="text-zinc-200 text-xs">
+                {selectedClosedBot.closeReasonLabel || selectedClosedBot.state || 'Închidere normală sau manuală OKX'}
+              </div>
+              {selectedClosedBot.trailingTp && (
+                <div className="text-[11px] text-cyan-300 font-mono mt-1">
+                  ⚡ Trailing TP Config: Armat la +{selectedClosedBot.trailingTp.initialTpPct}%, Retragere {selectedClosedBot.trailingTp.pullbackPp} pp, Rezervă TP +{selectedClosedBot.trailingTp.reserveTpPct}% (Status: {selectedClosedBot.trailingTp.status})
+                </div>
+              )}
+              {typeof selectedClosedBot.rangeShiftCount === 'number' && selectedClosedBot.rangeShiftCount > 0 && (
+                <div className="text-[11px] text-amber-300 font-mono">
+                  🔄 Trailing Up/Down activat: de {selectedClosedBot.rangeShiftCount} ori (Ultima direcție: {selectedClosedBot.rangeShiftDirection || 'N/A'})
+                </div>
+              )}
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-xs">
+              <div className="bg-black/60 border border-zinc-800 rounded p-2">
+                <div className="text-[10px] text-zinc-400">Marjă Investită</div>
+                <div className="font-bold text-white">${Number(selectedClosedBot.investedMarginUSD || 0).toFixed(2)}</div>
+              </div>
+              <div className="bg-black/60 border border-zinc-800 rounded p-2">
+                <div className="text-[10px] text-zinc-400">Levier & Interval</div>
+                <div className="font-bold text-cyan-300">{selectedClosedBot.lever || 1}x · {selectedClosedBot.gridNum}g</div>
+              </div>
+              <div className="bg-black/60 border border-zinc-800 rounded p-2">
+                <div className="text-[10px] text-zinc-400">Profit din Grilă</div>
+                <div className="font-bold text-emerald-400">+${Number(selectedClosedBot.gridProfitUSD || 0).toFixed(2)}</div>
+              </div>
+              <div className="bg-black/60 border border-zinc-800 rounded p-2">
+                <div className="text-[10px] text-zinc-400">PnL Plutitor</div>
+                <div className={`font-bold ${Number(selectedClosedBot.floatProfitUSD || 0) >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                  {Number(selectedClosedBot.floatProfitUSD || 0) >= 0 ? '+' : ''}${Number(selectedClosedBot.floatProfitUSD || 0).toFixed(2)}
+                </div>
+              </div>
+            </div>
+
+            <div className="bg-black/60 border border-zinc-800 rounded p-3 space-y-2 font-mono">
+              <div className="flex justify-between text-zinc-400 text-[11px]">
+                <span>Comisioane (Fees):</span>
+                <span className="text-rose-400">-${Number(selectedClosedBot.feeUSD || 0).toFixed(3)}</span>
+              </div>
+              <div className="flex justify-between text-zinc-400 text-[11px]">
+                <span>Funding Fee:</span>
+                <span className={Number(selectedClosedBot.fundingFeeUSD || 0) <= 0 ? 'text-rose-400' : 'text-emerald-400'}>
+                  ${Number(selectedClosedBot.fundingFeeUSD || 0).toFixed(3)}
+                </span>
+              </div>
+              <div className="flex justify-between items-center border-t border-zinc-800 pt-2 font-bold text-sm">
+                <span className="text-white">PnL Net Total:</span>
+                <span className={Number(selectedClosedBot.totalPnlUSD || 0) >= 0 ? 'text-emerald-400' : 'text-rose-400'}>
+                  {Number(selectedClosedBot.totalPnlUSD || 0) >= 0 ? '+' : ''}${Number(selectedClosedBot.totalPnlUSD || 0).toFixed(2)} ({Number(selectedClosedBot.totalPnlPct || 0) >= 0 ? '+' : ''}{Number(selectedClosedBot.totalPnlPct || 0).toFixed(2)}%)
+                </span>
+              </div>
+            </div>
+
+            {selectedClosedBot.entryContext && (
+              <div className="bg-black/60 border border-zinc-800 rounded p-3 space-y-1.5 font-mono text-[11px]">
+                <div className="font-bold text-cyan-300">Context Intrare & Indicatori Atribuiți</div>
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-zinc-300">
+                  <div>Regim: <strong className="text-white">{selectedClosedBot.entryContext.marketRegime || '—'}</strong></div>
+                  <div>Volatilitate: <strong className="text-white">{selectedClosedBot.entryContext.volatilityRegime || '—'}</strong></div>
+                  <div>Scor Final: <strong className="text-amber-300">{selectedClosedBot.entryContext.finalScore ?? '—'}</strong></div>
+                  <div>ADX(14): <strong className="text-white">{selectedClosedBot.entryContext.adx1h ?? '—'}</strong></div>
+                  <div>Chop: <strong className="text-white">{selectedClosedBot.entryContext.choppiness1h ?? '—'}</strong></div>
+                  <div>RPI Intrare: <strong className="text-emerald-300">{selectedClosedBot.entryContext.rpiSharePct ?? '—'}%</strong></div>
+                </div>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-zinc-800">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleExportSingleBotCsv(selectedClosedBot)}
+                  className="px-3 py-2 rounded bg-emerald-950/80 hover:bg-emerald-900 text-emerald-300 border border-emerald-500/50 font-bold cursor-pointer text-xs flex items-center gap-1.5"
+                  title="Descarcă datele complete ale acestui bot în format .CSV"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Salvare în .CSV</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    try {
+                      navigator.clipboard.writeText(JSON.stringify(selectedClosedBot, null, 2));
+                      onNotify({ type: 'success', text: `JSON-ul detaliat pentru botul #${selectedClosedBot.algoId} a fost copiat în clipboard.` });
+                    } catch {
+                      onNotify({ type: 'error', text: 'Nu s-a putut copia JSON-ul în clipboard.' });
+                    }
+                  }}
+                  className="px-3 py-2 rounded bg-zinc-900 hover:bg-zinc-800 text-cyan-300 border border-cyan-500/40 font-bold cursor-pointer text-xs flex items-center gap-1.5"
+                  title="Copiază structura JSON completă a botului închis"
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                  <span>Copiază JSON Complet</span>
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedClosedBot(null)}
+                className="px-4 py-2 rounded bg-amber-400 hover:bg-amber-300 text-black font-bold cursor-pointer text-xs"
+              >
+                Închide Detalii
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>
