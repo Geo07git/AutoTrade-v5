@@ -2157,6 +2157,14 @@ export interface BtcMonitoredBot {
   slMarginUSD?: number;
   tpTriggerPx?: number;
   slTriggerPx?: number;
+  exactPosContracts?: number;
+  exactPosAvgPx?: number;
+  exactNotionalUSD?: number;
+  exactMgnRatio?: number;
+  exactImrUSD?: number;
+  exactMmrUSD?: number;
+  liveGridOrderCount?: number;
+  filledGridOrderCount?: number;
   gridProfitUSD: number;
   floatProfitUSD: number;
   totalPnlUSD: number;
@@ -2186,12 +2194,108 @@ export interface BtcMonitoredBot {
   rangeShiftDirection?: 'UP' | 'DOWN' | 'BOTH';
   isCounterTrendShift?: boolean;
   withdrawAdvisory?: XPerpWithdrawAdvisory;
+  inventoryAdvisory?: XPerpInventoryAdvisory;
   trailingTp?: XPerpTrailingTpState;
+  autoProtection?: XPerpBotAutoProtectionState;
   unitEconomics?: XPerpBotUnitEconomics;
   entryContext?: XPerpBotEntryContext;
   cTime: number;
   uTime: number;
   confirmedClosedAt?: number;
+}
+
+export interface XPerpBotAutoProtectionState {
+  algoId: string;
+  breakEvenArmed: boolean;
+  breakEvenFloorPct: number | null;
+  adaptiveSlTightened: boolean;
+  adaptiveSlRatioPct?: number;
+  criticalIpiConfirmations: number;
+  totalAddedMarginUSD: number;
+  lastMarginAddAt?: number;
+  lastAutoAction?: string;
+  lastAutoActionAt?: number;
+  lastError?: string;
+}
+
+export interface XPerpAutoManagementConfig {
+  autoAttachTrailingTp: boolean;
+  defaultTrailingInitialTpPct: number;
+  defaultTrailingPullbackPp: number;
+  defaultTrailingReserveTpPct: number;
+  autoBreakEvenLock: boolean;
+  breakEvenActivatePct: number;
+  breakEvenFloorPct: number;
+  autoTightenSlOnRisk: boolean;
+  adaptiveTightSlPct: number;
+  autoExitOnCriticalIpi: boolean;
+  emergencyExitConfirmations: number;
+  emergencyMinLossPct: number;
+  autoAddMarginOnLiqRisk: boolean;
+  liqGuardMinDistPct: number;
+  autoMarginAddStepUSD: number;
+  maxAutoMarginAddTotalUSD: number;
+}
+
+export type XPerpInventoryAction =
+  | 'KEEP RUNNING'
+  | 'WATCH INVENTORY'
+  | 'STOP TRAILING / REVIEW'
+  | 'PREPARE MANUAL RECENTERING'
+  | 'CRITICAL — REVIEW EXIT';
+
+export type XPerpInventoryRiskDriver =
+  | 'NONE'
+  | 'TREND'
+  | 'OVEREXPOSURE'
+  | 'VOLATILITY'
+  | 'FUNDING';
+
+export interface XPerpBotTelemetrySample {
+  ts: number;
+  px: number;
+  gridProfitUSD: number;
+  floatProfitUSD: number;
+  feeUSD: number;
+  fundingFeeUSD: number;
+  actualLever?: number;
+  ordFrozenUSD?: number;
+  availEqUSD?: number;
+}
+
+export interface XPerpInventoryAdvisoryState {
+  samples: XPerpBotTelemetrySample[];
+  currentAction: XPerpInventoryAction;
+  pendingAction?: XPerpInventoryAction;
+  pendingCount: number;
+  lastAlertAction?: XPerpInventoryAction;
+  lastAlertAt?: number;
+  lastIpi?: number;
+}
+
+export interface XPerpInventoryAdvisory {
+  ipi: number;
+  action: XPerpInventoryAction;
+  dominantRiskDriver: XPerpInventoryRiskDriver;
+  inferredInventorySide: 'LONG' | 'SHORT' | 'FLAT';
+  inventorySaturationPct: number;
+  estimatedNotionalUSD: number;
+  unpairedVelocityPctPerHour: number;
+  netGridEfficiency: number;
+  adverseDirectionalPressure: number;
+  liqDistancePct: number | null;
+  fundingDragPctOfGridProfit: number | null;
+  isCounterTrendAccumulation: boolean;
+  pullbackReadyForRecenter: boolean;
+  estimationMode: 'EXACT_OKX_POSITIONS' | 'LEVER_AND_MARGIN' | 'MARGIN_FALLBACK' | 'FLOAT_HEURISTIC';
+  reason: string;
+  factorBreakdown: {
+    saturation: number;
+    velocity: number;
+    adverseRegime: number;
+    erosion: number;
+  };
+  updatedAt: number;
 }
 
 export interface XPerpActiveBotEntry extends BtcMonitoredBot {
@@ -2208,6 +2312,7 @@ export interface BtcTelegramPreferences {
   onBotLimitReached?: boolean;
   onProfitWithdrawReady?: boolean;
   onTrailingShiftDetected?: boolean;
+  onInventoryRiskAlert?: boolean;
 }
 
 export interface BtcSignalsConfig {
@@ -2219,6 +2324,7 @@ export interface BtcSignalsConfig {
   trackedAlgoIds?: string[];
   telegramPreferences: BtcTelegramPreferences;
   rpi?: RpiConfig;
+  autoManagement?: XPerpAutoManagementConfig;
 }
 
 export interface BtcSignalHistoryEntry {

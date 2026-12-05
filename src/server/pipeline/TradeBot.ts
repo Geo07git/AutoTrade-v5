@@ -32,7 +32,11 @@ import {
   XPerpTrailingTpState,
 } from '../../shared/types';
 import { IExecutionAdapter } from '../exchange/IExecutionAdapter';
-import { OKXAdapter } from '../exchange/OKXAdapter';
+import {
+  OKXAdapter,
+  type ControlledNativeGridExecuteParams,
+  type ControlledNativeGridProbeParams,
+} from '../exchange/OKXAdapter';
 import { PaperExecutionAdapter } from '../exchange/PaperExecutionAdapter';
 import { NeutralGridEngine } from '../engine/grid/NeutralGridEngine';
 import { OKXNativeGridEngine } from '../engine/grid/OKXNativeGridEngine';
@@ -42,6 +46,7 @@ import {
   evaluateLiveEligibility,
   evaluateRpiFactor,
   rankXPerpCandidates,
+  sanitizeAutoManagementConfig,
   sanitizeRpiConfig,
   type XPerpCapitalAvailability,
   type XPerpTrailingControlPort,
@@ -407,6 +412,13 @@ export class TradeBot {
       ) => this.okxAdapter.getNativeContractGridBots(mode, isDemo, includeAllDirections, instId),
       getNativeContractGridDetails: (algoId: string, isDemo?: boolean) =>
         this.okxAdapter.getNativeContractGridDetails(algoId, isDemo),
+      getNativeContractGridPositions: (algoId: string, isDemo?: boolean) =>
+        this.okxAdapter.getNativeContractGridPositions(algoId, isDemo),
+      getNativeContractGridSubOrders: (
+        algoId: string,
+        type?: 'live' | 'filled',
+        isDemo?: boolean
+      ) => this.okxAdapter.getNativeContractGridSubOrders(algoId, type, isDemo),
       getCapitalAvailability: (requiredMarginUSD: number, forceRefresh?: boolean) =>
         this.getXPerpCapitalAvailability(requiredMarginUSD, forceRefresh),
       getFeeRates: () => {
@@ -436,6 +448,10 @@ export class TradeBot {
       amendNativeContractGrid: (p) => this.okxAdapter.amendNativeContractGrid(p),
       stopNativeContractGrid: (p) => this.okxAdapter.stopNativeContractGrid(p),
       closeNativeContractGridPosition: (p) => this.okxAdapter.closeNativeContractGridPosition(p),
+      computeNativeContractGridMarginBalance: (p) =>
+        this.okxAdapter.computeNativeContractGridMarginBalance(p),
+      adjustNativeContractGridMarginBalance: (p) =>
+        this.okxAdapter.adjustNativeContractGridMarginBalance(p),
       getTakerFeeRate: () => this.okxAdapter.getCachedFeeTierInfo().takerFeeRate,
       getFeeRates: () => {
         const info = this.okxAdapter.getCachedFeeTierInfo();
@@ -2210,8 +2226,49 @@ export class TradeBot {
     gridNum: number;
     runType: '1' | '2';
     lever: number;
+    direction?: 'neutral' | 'long' | 'short';
   }) {
     return await this.okxAdapter.calculateGridMinInvestment(params);
+  }
+
+  public async preflightControlledNativeGridProbe(params: ControlledNativeGridProbeParams) {
+    return await this.okxAdapter.inspectControlledNativeGridProbe(params);
+  }
+
+  public async executeControlledNativeGridProbe(params: ControlledNativeGridExecuteParams) {
+    if (this.isKillSwitchEngagedForMode('LIVE')) {
+      return {
+        attempted: false,
+        refusedReason: 'KILL_SWITCH_ENGAGED',
+        endpoint: '/api/v5/tradingBot/grid/order-algo',
+        httpStatus: null,
+        uncertainOutcome: false,
+        okxResponse: null,
+        sanitizedRequestBody: this.okxAdapter.buildControlledNativeGridRequestBody(params),
+        postCheckReadOnly: null,
+        error: 'Kill Switch LIVE activat — testul controlat este blocat.',
+      };
+    }
+
+    const res = await this.okxAdapter.executeControlledNativeGridSingleAttempt(params);
+    this.logAudit(
+      res.attempted ? 'CANDIDATE_SELECTED' : 'GRID_RISK_TRIGGERED',
+      `[Controlled LIVE Probe order-algo] ${params.instId}: attempted=${res.attempted}, http=${res.httpStatus ?? 'N/A'}, code=${res.okxResponse?.code ?? res.refusedReason ?? 'N/A'}, sCode=${res.okxResponse?.sCode ?? '-'}, algoId=${res.okxResponse?.algoId ?? '-'}`,
+      {
+        endpoint: res.endpoint,
+        attempted: res.attempted,
+        refusedReason: res.refusedReason,
+        httpStatus: res.httpStatus,
+        uncertainOutcome: res.uncertainOutcome,
+        okxCode: res.okxResponse?.code,
+        okxMsg: res.okxResponse?.msg,
+        sCode: res.okxResponse?.sCode,
+        sMsg: res.okxResponse?.sMsg,
+        algoId: res.okxResponse?.algoId,
+        postCheckVerified: res.postCheckReadOnly?.verified,
+      }
+    );
+    return res;
   }
 
   public async syncNativeGridBots() {
@@ -2466,6 +2523,23 @@ export class TradeBot {
       algoId,
       ...params,
     });
+  }
+
+  public async probeNativeGridReadOnly(algoId: string, instId: string) {
+    return await this.okxAdapter.probeNativeGridReadOnlyCapabilities(algoId, instId);
+  }
+
+  public async probeNativeGridSafeMutation(
+    endpoint:
+      | '/api/v5/tradingBot/grid/amend-order-algo'
+      | '/api/v5/tradingBot/grid/margin-balance'
+      | '/api/v5/tradingBot/grid/withdraw-income',
+    body: Record<string, any>
+  ) {
+    if (this.configStore.get().killSwitchEngaged) {
+      return { ok: false, error: 'Kill Switch este activ — mutația de probă a fost blocată.' };
+    }
+    return await this.okxAdapter.probeNativeGridSafeMutation({ endpoint, body });
   }
 
   public async stopNativeGridBot(algoId: string, stopType?: '1' | '2', reason?: string) {
@@ -2970,7 +3044,7 @@ export class TradeBot {
     asset: XPerpAssetKey = 'BTC'
   ): { success: boolean; config: BtcSignalsConfig; status: BtcSignalsFullStatus } {
     const monitor = this.getSignalMonitor(asset);
-    const { rpi, ...restUpdates } = updates || {};
+    const { rpi, autoManagement, ...restUpdates } = updates || {};
     let config = monitor.updateConfig(restUpdates);
 
     if (rpi && typeof rpi === 'object') {
@@ -2989,9 +3063,49 @@ export class TradeBot {
       );
     }
 
+    if (autoManagement && typeof autoManagement === 'object') {
+      const mergedAuto = sanitizeAutoManagementConfig({
+        ...(monitor.getConfig().autoManagement || {}),
+        ...autoManagement,
+      });
+      this.btcSignalMonitor.updateConfig({ autoManagement: mergedAuto });
+      this.ethSignalMonitor.updateConfig({ autoManagement: mergedAuto });
+      this.zecSignalMonitor.updateConfig({ autoManagement: mergedAuto });
+      config = monitor.getConfig();
+      this.logAudit(
+        'CONFIG_UPDATED',
+        `[BTC/ETH/ZEC AUTO-MGMT] Reguli automatizare post-creare actualizate (autoTrail=${mergedAuto.autoAttachTrailingTp}, breakEven=${mergedAuto.autoBreakEvenLock}, adaptSL=${mergedAuto.autoTightenSlOnRisk}, autoExitIPI=${mergedAuto.autoExitOnCriticalIpi}, autoMargin=${mergedAuto.autoAddMarginOnLiqRisk}).`,
+        { autoManagement: mergedAuto }
+      );
+    }
+
     return {
       success: true,
       config,
+      status: monitor.getFullStatus(),
+    };
+  }
+
+  public async controlXPerpBot(params: {
+    asset: XPerpAssetKey;
+    algoId: string;
+    action: 'amend_tp_sl' | 'add_margin' | 'stop';
+    tpMarginPct?: number;
+    slMarginPct?: number;
+    addMarginUSD?: number;
+    stopType?: '1' | '2';
+  }): Promise<{ success: boolean; message?: string; status: BtcSignalsFullStatus; error?: string }> {
+    const monitor = this.getSignalMonitor(params.asset);
+    const res = await monitor.controlActiveBot({
+      algoId: params.algoId,
+      action: params.action,
+      tpMarginPct: params.tpMarginPct,
+      slMarginPct: params.slMarginPct,
+      addMarginUSD: params.addMarginUSD,
+      stopType: params.stopType,
+    });
+    return {
+      ...res,
       status: monitor.getFullStatus(),
     };
   }

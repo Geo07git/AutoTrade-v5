@@ -352,6 +352,63 @@ async function startServer() {
     }
   });
 
+  app.post('/api/bot/native-grid/controlled-live-test/preflight', async (req, res) => {
+    try {
+      const b = req.body && typeof req.body === 'object' ? req.body : {};
+      const result = await tradeBot.preflightControlledNativeGridProbe({
+        instId: String(b.instId || ''),
+        direction: b.direction === 'long' ? 'long' : b.direction === 'short' ? 'short' : 'neutral',
+        minPx: Number(b.minPx),
+        maxPx: Number(b.maxPx),
+        gridNum: Number(b.gridNum),
+        runType: b.runType === '2' ? '2' : '1',
+        lever: Number(b.lever),
+        sz: Number(b.sz),
+        tpRatio: b.tpRatio !== undefined ? Number(b.tpRatio) : undefined,
+        slRatio: b.slRatio !== undefined ? Number(b.slRatio) : undefined,
+        maxAllowedMarginUSD: Number(b.maxAllowedMarginUSD ?? b.sz ?? 0),
+        maxAllowedLeverage: Number(b.maxAllowedLeverage ?? b.lever ?? 0),
+      });
+      res.json({ success: true, ...result });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Eroare la verificarea preflight pentru testul LIVE controlat',
+      });
+    }
+  });
+
+  app.post('/api/bot/native-grid/controlled-live-test/execute', requireControlAuth, async (req, res) => {
+    try {
+      const b = req.body && typeof req.body === 'object' ? req.body : {};
+      const result = await tradeBot.executeControlledNativeGridProbe({
+        instId: String(b.instId || ''),
+        direction: b.direction === 'long' ? 'long' : b.direction === 'short' ? 'short' : 'neutral',
+        minPx: Number(b.minPx),
+        maxPx: Number(b.maxPx),
+        gridNum: Number(b.gridNum),
+        runType: b.runType === '2' ? '2' : '1',
+        lever: Number(b.lever),
+        sz: Number(b.sz),
+        tpRatio: b.tpRatio !== undefined ? Number(b.tpRatio) : undefined,
+        slRatio: b.slRatio !== undefined ? Number(b.slRatio) : undefined,
+        maxAllowedMarginUSD: Number(b.maxAllowedMarginUSD ?? 0),
+        maxAllowedLeverage: Number(b.maxAllowedLeverage ?? 0),
+        confirmOperatorApproved: b.confirmOperatorApproved === true,
+        timeoutMs: b.timeoutMs !== undefined ? Number(b.timeoutMs) : undefined,
+      });
+      if (!result.attempted && result.refusedReason) {
+        return res.status(400).json({ success: false, ...result });
+      }
+      res.json({ success: true, ...result });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Eroare la execuția testului LIVE controlat',
+      });
+    }
+  });
+
   app.post('/api/bot/native-grid/create', requireControlAuth, async (req, res) => {
     try {
       const result = await tradeBot.createNativeGridBot(req.body || {});
@@ -388,6 +445,39 @@ async function startServer() {
       res.status(500).json({
         success: false,
         error: err.message || 'Eroare la modificarea botului nativ OKX',
+      });
+    }
+  });
+
+  app.post('/api/bot/native-grid/:algoId/probe-capabilities', requireControlAuth, async (req, res) => {
+    try {
+      const algoId = String(req.params.algoId || '').trim();
+      const b = req.body && typeof req.body === 'object' ? req.body : {};
+      if (b.mode === 'mutation') {
+        const endpoint = String(b.endpoint || '').trim();
+        if (
+          endpoint !== '/api/v5/tradingBot/grid/amend-order-algo' &&
+          endpoint !== '/api/v5/tradingBot/grid/margin-balance' &&
+          endpoint !== '/api/v5/tradingBot/grid/withdraw-income'
+        ) {
+          return res.status(400).json({
+            success: false,
+            error: 'Endpoint nepermis pentru proba sigură.',
+          });
+        }
+        const result = await tradeBot.probeNativeGridSafeMutation(
+          endpoint,
+          b.body && typeof b.body === 'object' ? b.body : {}
+        );
+        return res.json({ success: true, mode: 'mutation', result });
+      }
+      const instId = String(b.instId || 'ZEC-USD_UM_XPERP-310530').trim();
+      const result = await tradeBot.probeNativeGridReadOnly(algoId, instId);
+      res.json({ success: true, mode: 'readonly', ...result });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Eroare la verificarea capabilităților OKX',
       });
     }
   });
@@ -1861,6 +1951,28 @@ async function startServer() {
         patch.rpi = cleanRpi;
       }
 
+      if (body.autoManagement && typeof body.autoManagement === 'object') {
+        const a = body.autoManagement;
+        const cleanAuto: Record<string, any> = {};
+        if (typeof a.autoAttachTrailingTp === 'boolean') cleanAuto.autoAttachTrailingTp = a.autoAttachTrailingTp;
+        if (a.defaultTrailingInitialTpPct !== undefined) cleanAuto.defaultTrailingInitialTpPct = Number(a.defaultTrailingInitialTpPct);
+        if (a.defaultTrailingPullbackPp !== undefined) cleanAuto.defaultTrailingPullbackPp = Number(a.defaultTrailingPullbackPp);
+        if (a.defaultTrailingReserveTpPct !== undefined) cleanAuto.defaultTrailingReserveTpPct = Number(a.defaultTrailingReserveTpPct);
+        if (typeof a.autoBreakEvenLock === 'boolean') cleanAuto.autoBreakEvenLock = a.autoBreakEvenLock;
+        if (a.breakEvenActivatePct !== undefined) cleanAuto.breakEvenActivatePct = Number(a.breakEvenActivatePct);
+        if (a.breakEvenFloorPct !== undefined) cleanAuto.breakEvenFloorPct = Number(a.breakEvenFloorPct);
+        if (typeof a.autoTightenSlOnRisk === 'boolean') cleanAuto.autoTightenSlOnRisk = a.autoTightenSlOnRisk;
+        if (a.adaptiveTightSlPct !== undefined) cleanAuto.adaptiveTightSlPct = Number(a.adaptiveTightSlPct);
+        if (typeof a.autoExitOnCriticalIpi === 'boolean') cleanAuto.autoExitOnCriticalIpi = a.autoExitOnCriticalIpi;
+        if (a.emergencyExitConfirmations !== undefined) cleanAuto.emergencyExitConfirmations = Number(a.emergencyExitConfirmations);
+        if (a.emergencyMinLossPct !== undefined) cleanAuto.emergencyMinLossPct = Number(a.emergencyMinLossPct);
+        if (typeof a.autoAddMarginOnLiqRisk === 'boolean') cleanAuto.autoAddMarginOnLiqRisk = a.autoAddMarginOnLiqRisk;
+        if (a.liqGuardMinDistPct !== undefined) cleanAuto.liqGuardMinDistPct = Number(a.liqGuardMinDistPct);
+        if (a.autoMarginAddStepUSD !== undefined) cleanAuto.autoMarginAddStepUSD = Number(a.autoMarginAddStepUSD);
+        if (a.maxAutoMarginAddTotalUSD !== undefined) cleanAuto.maxAutoMarginAddTotalUSD = Number(a.maxAutoMarginAddTotalUSD);
+        patch.autoManagement = cleanAuto;
+      }
+
       const result = tradeBot.updateBtcSignalsConfig(patch, asset);
       const appStatus = tradeBot.getStatus();
       res.json({
@@ -1958,6 +2070,54 @@ async function startServer() {
       res.status(500).json({
         success: false,
         error: err?.message || 'Eroare la configurarea Trailing TP pentru botul X-PERP.',
+      });
+    }
+  });
+
+  app.post('/api/bot/btc-signals/bot-control', requireControlAuth, async (req, res) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const asset = parseXPerpAsset(body.asset ?? req.query.asset);
+      const algoId = String(body.algoId || '').trim();
+      if (!/^\d{4,32}$/.test(algoId)) {
+        return res.status(400).json({
+          success: false,
+          error: 'Bot ID invalid (algoId numeric așteptat).',
+        });
+      }
+      const action = String(body.action || '').trim();
+      if (action !== 'amend_tp_sl' && action !== 'add_margin' && action !== 'stop') {
+        return res.status(400).json({
+          success: false,
+          error: 'Acțiune invalidă (permis: amend_tp_sl, add_margin, stop).',
+        });
+      }
+      const result = await tradeBot.controlXPerpBot({
+        asset,
+        algoId,
+        action,
+        tpMarginPct: body.tpMarginPct !== undefined ? Number(body.tpMarginPct) : undefined,
+        slMarginPct: body.slMarginPct !== undefined ? Number(body.slMarginPct) : undefined,
+        addMarginUSD: body.addMarginUSD !== undefined ? Number(body.addMarginUSD) : undefined,
+        stopType: body.stopType === '2' ? '2' : '1',
+      });
+      const appStatus = tradeBot.getStatus();
+      const payload = {
+        ...result,
+        asset,
+        summaries: tradeBot.getXPerpSummaries(),
+        ...tradeBot.getXPerpRankingOverview(),
+        executionMode: appStatus.executionMode,
+        killSwitchEngaged: Boolean(appStatus.config?.killSwitchEngaged),
+      };
+      if (!result.success) {
+        return res.status(400).json(payload);
+      }
+      res.json(payload);
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Eroare la controlul botului X-PERP.',
       });
     }
   });

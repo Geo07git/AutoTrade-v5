@@ -13,6 +13,8 @@ import {
   XPerpAssetKey,
   XPerpAttributionRecord,
   XPerpAttributionSummary,
+  XPerpAutoManagementConfig,
+  XPerpInventoryAction,
   XPerpLiveExecutionRecord,
   XPerpMarketRegime,
   XPerpPortfolioRiskSnapshot,
@@ -115,6 +117,22 @@ const volatilityRegimeBadgeClass = (regime?: XPerpVolatilityRegime): string => {
   return 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300';
 };
 
+const inventoryActionBadgeClass = (action?: XPerpInventoryAction): string => {
+  if (action === 'CRITICAL — REVIEW EXIT') return 'bg-rose-500/20 border-rose-500/60 text-rose-300';
+  if (action === 'PREPARE MANUAL RECENTERING') return 'bg-amber-500/20 border-amber-500/60 text-amber-300';
+  if (action === 'STOP TRAILING / REVIEW') return 'bg-orange-500/20 border-orange-500/60 text-orange-300';
+  if (action === 'WATCH INVENTORY') return 'bg-cyan-500/15 border-cyan-500/50 text-cyan-300';
+  return 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300';
+};
+
+const shortInventoryActionLabel = (action?: XPerpInventoryAction): string => {
+  if (action === 'CRITICAL — REVIEW EXIT') return 'CRITICAL';
+  if (action === 'PREPARE MANUAL RECENTERING') return 'RECENTER';
+  if (action === 'STOP TRAILING / REVIEW') return 'STOP TRAIL';
+  if (action === 'WATCH INVENTORY') return 'WATCH';
+  return 'OK';
+};
+
 const corrCellClass = (corr: number | null): string => {
   if (corr === null) return 'text-zinc-500';
   if (corr >= 0.8) return 'text-rose-400 font-bold';
@@ -172,6 +190,11 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
     Record<string, { initialTpPct: string; pullbackPp: string }>
   >({});
   const [savingTrailingAlgoId, setSavingTrailingAlgoId] = useState<string | null>(null);
+  const [botControlDrafts, setBotControlDrafts] = useState<
+    Record<string, { tpPct: string; slPct: string; addMarginUsd: string }>
+  >({});
+  const [savingBotControlAlgoId, setSavingBotControlAlgoId] = useState<string | null>(null);
+  const [confirmStopAlgoId, setConfirmStopAlgoId] = useState<string | null>(null);
 
   const status = statusByAsset[selectedAsset] || null;
   const priceDecimals = selectedAsset === 'BTC' ? 1 : 2;
@@ -383,6 +406,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
     trackedAlgoIds?: string[];
     telegramPreferences?: Partial<BtcTelegramPreferences>;
     rpi?: Partial<RpiConfig>;
+    autoManagement?: Partial<XPerpAutoManagementConfig>;
   }) => {
     const targetAsset = selectedAsset;
     setIsSavingConfig(true);
@@ -399,7 +423,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
       applyServerOverview(data);
       if (data?.success && data.status) {
         setStatusByAsset((prev) => ({ ...prev, [targetAsset]: data.status }));
-        onNotify({ type: 'success', text: `Preferințele ${targetAsset} / RPI au fost salvate.` });
+        onNotify({ type: 'success', text: `Preferințele ${targetAsset} / Automatizare au fost salvate.` });
         onRefreshParent?.();
       } else {
         onNotify({ type: 'error', text: data?.error || 'Eroare la salvarea configurației.' });
@@ -408,6 +432,52 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
       onNotify({ type: 'error', text: err?.message || 'Eroare de rețea la salvare.' });
     } finally {
       setIsSavingConfig(false);
+    }
+  };
+
+  const handleControlActiveBot = async (
+    bot: XPerpActiveBotEntry,
+    action: 'amend_tp_sl' | 'add_margin' | 'stop'
+  ) => {
+    const draft = botControlDrafts[bot.algoId];
+    const tpMarginPct = draft?.tpPct !== undefined ? Number(draft.tpPct) : bot.tpMarginPct;
+    const slMarginPct = draft?.slPct !== undefined ? Number(draft.slPct) : bot.slMarginPct;
+    const addMarginUSD = draft?.addMarginUsd !== undefined ? Number(draft.addMarginUsd) : 5;
+
+    setSavingBotControlAlgoId(bot.algoId);
+    try {
+      const res = await fetch('/api/bot/btc-signals/bot-control', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-bot-token': controlToken,
+        },
+        body: JSON.stringify({
+          asset: bot.asset,
+          algoId: bot.algoId,
+          action,
+          tpMarginPct: action === 'amend_tp_sl' ? tpMarginPct : undefined,
+          slMarginPct: action === 'amend_tp_sl' ? slMarginPct : undefined,
+          addMarginUSD: action === 'add_margin' ? addMarginUSD : undefined,
+          stopType: '1',
+        }),
+      });
+      const data = await res.json();
+      applyServerOverview(data);
+      if (data?.status) {
+        setStatusByAsset((prev) => ({ ...prev, [bot.asset]: data.status }));
+      }
+      if (data?.success) {
+        setConfirmStopAlgoId(null);
+        onNotify({ type: 'success', text: data.message || `Acțiune executată pe #${bot.algoId}.` });
+        onRefreshParent?.();
+      } else {
+        onNotify({ type: 'error', text: data?.error || 'Operațiunea a fost respinsă de OKX.' });
+      }
+    } catch (err: any) {
+      onNotify({ type: 'error', text: err?.message || 'Eroare de rețea la controlul botului.' });
+    } finally {
+      setSavingBotControlAlgoId(null);
     }
   };
 
@@ -1424,6 +1494,23 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                             )}
                           </div>
                         )}
+                        {bot.inventoryAdvisory && (
+                          <div className="mt-1 flex justify-end">
+                            <span
+                              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-bold ${inventoryActionBadgeClass(
+                                bot.inventoryAdvisory.action
+                              )}`}
+                              title={bot.inventoryAdvisory.reason}
+                            >
+                              <span>IPI {bot.inventoryAdvisory.ipi.toFixed(0)}</span>
+                              <span>·</span>
+                              <span>{shortInventoryActionLabel(bot.inventoryAdvisory.action)}</span>
+                              {bot.inventoryAdvisory.dominantRiskDriver !== 'NONE' && (
+                                <span className="opacity-80">({bot.inventoryAdvisory.dominantRiskDriver})</span>
+                              )}
+                            </span>
+                          </div>
+                        )}
                       </td>
 
                       <td className="py-2.5 px-2 align-top min-w-[110px]">
@@ -1648,7 +1735,214 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                                 Retragere profit: {bot.withdrawAdvisory.reason}
                               </span>
                             )}
+                            {bot.exactPosContracts !== undefined && (
+                              <span className="text-cyan-200">
+                                OKX Poziție exactă: <strong>{bot.exactPosContracts} ctr</strong>
+                                {bot.exactPosAvgPx ? ` @ ${formatUsd(bot.exactPosAvgPx, botPriceDecimals)}` : ''}
+                                {bot.exactNotionalUSD !== undefined ? ` ($${bot.exactNotionalUSD.toFixed(2)})` : ''}
+                                {bot.liveGridOrderCount !== undefined
+                                  ? ` · Ordine live/fill: ${bot.liveGridOrderCount}/${bot.filledGridOrderCount ?? 0}`
+                                  : ''}
+                              </span>
+                            )}
                           </div>
+                          {bot.autoProtection && (
+                            <div className="mt-2 pt-2 border-t border-zinc-800/80 flex flex-wrap items-center gap-x-4 gap-y-1 text-[10px]">
+                              <span className="text-emerald-300 font-bold">Auto-Protecție TB5:</span>
+                              <span>
+                                Break-Even:{' '}
+                                <strong className={bot.autoProtection.breakEvenArmed ? 'text-emerald-300' : 'text-zinc-400'}>
+                                  {bot.autoProtection.breakEvenArmed
+                                    ? `Armat (prag +${(bot.autoProtection.breakEvenFloorPct ?? 0.5).toFixed(1)}%)`
+                                    : 'În așteptare'}
+                                </strong>
+                              </span>
+                              <span>
+                                SL Adaptiv:{' '}
+                                <strong className={bot.autoProtection.adaptiveSlTightened ? 'text-amber-300' : 'text-zinc-400'}>
+                                  {bot.autoProtection.adaptiveSlTightened
+                                    ? `Strâns la -${bot.autoProtection.adaptiveSlRatioPct}%`
+                                    : 'Normal'}
+                                </strong>
+                              </span>
+                              {bot.autoProtection.totalAddedMarginUSD > 0 && (
+                                <span className="text-cyan-300">
+                                  Marjă suplimentată: +${bot.autoProtection.totalAddedMarginUSD.toFixed(2)}
+                                </span>
+                              )}
+                              {bot.autoProtection.lastAutoAction && (
+                                <span className="text-zinc-300">· {bot.autoProtection.lastAutoAction}</span>
+                              )}
+                            </div>
+                          )}
+                          {bot.state === 'running' && (() => {
+                            const cDraft = botControlDrafts[bot.algoId];
+                            const tpVal = cDraft?.tpPct ?? String(bot.tpMarginPct ?? 5);
+                            const slVal = cDraft?.slPct ?? String(bot.slMarginPct ?? 2.5);
+                            const addMgnVal = cDraft?.addMarginUsd ?? '5';
+                            const isBusyCtrl = savingBotControlAlgoId === bot.algoId;
+                            return (
+                              <div className="mt-2 pt-2 border-t border-zinc-800/80 flex flex-wrap items-center gap-2 text-[10px]">
+                                <span className="text-amber-300 font-bold">Control Direct OKX:</span>
+                                <label className="flex items-center gap-1 bg-black border border-zinc-800 rounded px-1.5 py-0.5">
+                                  <span className="text-zinc-500">TP%</span>
+                                  <input
+                                    type="number"
+                                    step="0.5"
+                                    min={0.5}
+                                    max={200}
+                                    value={tpVal}
+                                    onChange={(e) =>
+                                      setBotControlDrafts((prev) => ({
+                                        ...prev,
+                                        [bot.algoId]: { tpPct: e.target.value, slPct: slVal, addMarginUsd: addMgnVal },
+                                      }))
+                                    }
+                                    className="w-10 bg-transparent text-white text-right focus:outline-none"
+                                  />
+                                </label>
+                                <label className="flex items-center gap-1 bg-black border border-zinc-800 rounded px-1.5 py-0.5">
+                                  <span className="text-zinc-500">SL%</span>
+                                  <input
+                                    type="number"
+                                    step="0.5"
+                                    min={0.5}
+                                    max={50}
+                                    value={slVal}
+                                    onChange={(e) =>
+                                      setBotControlDrafts((prev) => ({
+                                        ...prev,
+                                        [bot.algoId]: { tpPct: tpVal, slPct: e.target.value, addMarginUsd: addMgnVal },
+                                      }))
+                                    }
+                                    className="w-10 bg-transparent text-white text-right focus:outline-none"
+                                  />
+                                </label>
+                                <button
+                                  type="button"
+                                  disabled={isBusyCtrl}
+                                  onClick={() => void handleControlActiveBot(bot, 'amend_tp_sl')}
+                                  className="px-2 py-0.5 rounded bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 text-cyan-200 font-bold cursor-pointer disabled:opacity-40"
+                                >
+                                  Aplică TP/SL OKX
+                                </button>
+                                <label className="flex items-center gap-1 bg-black border border-zinc-800 rounded px-1.5 py-0.5 ml-2">
+                                  <span className="text-zinc-500">+$ Marjă</span>
+                                  <input
+                                    type="number"
+                                    step="1"
+                                    min={1}
+                                    max={5000}
+                                    value={addMgnVal}
+                                    onChange={(e) =>
+                                      setBotControlDrafts((prev) => ({
+                                        ...prev,
+                                        [bot.algoId]: { tpPct: tpVal, slPct: slVal, addMarginUsd: e.target.value },
+                                      }))
+                                    }
+                                    className="w-10 bg-transparent text-white text-right focus:outline-none"
+                                  />
+                                </label>
+                                <button
+                                  type="button"
+                                  disabled={isBusyCtrl}
+                                  onClick={() => void handleControlActiveBot(bot, 'add_margin')}
+                                  className="px-2 py-0.5 rounded bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-200 font-bold cursor-pointer disabled:opacity-40"
+                                >
+                                  Adaugă Marjă
+                                </button>
+                                {confirmStopAlgoId === bot.algoId ? (
+                                  <span className="inline-flex items-center gap-1 ml-2">
+                                    <button
+                                      type="button"
+                                      disabled={isBusyCtrl}
+                                      onClick={() => void handleControlActiveBot(bot, 'stop')}
+                                      className="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white font-bold cursor-pointer"
+                                    >
+                                      Confirmă Oprire OKX
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmStopAlgoId(null)}
+                                      className="px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-300 cursor-pointer"
+                                    >
+                                      Anulează
+                                    </button>
+                                  </span>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    disabled={isBusyCtrl}
+                                    onClick={() => setConfirmStopAlgoId(bot.algoId)}
+                                    className="px-2 py-0.5 rounded bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 text-rose-300 font-bold cursor-pointer ml-2"
+                                  >
+                                    Oprește Bot
+                                  </button>
+                                )}
+                              </div>
+                            );
+                          })()}
+                          {bot.inventoryAdvisory && (
+                            <div className="mt-2 pt-2 border-t border-zinc-800/80 space-y-1">
+                              <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                                <span
+                                  className={`px-1.5 py-0.5 rounded border text-[10px] font-bold ${inventoryActionBadgeClass(
+                                    bot.inventoryAdvisory.action
+                                  )}`}
+                                >
+                                  IA-ASG (Read-Only): {bot.inventoryAdvisory.action}
+                                </span>
+                                <span>
+                                  IPI: <strong className="text-white">{bot.inventoryAdvisory.ipi}/100</strong>
+                                </span>
+                                <span>
+                                  Inventar est.:{' '}
+                                  <strong className="text-cyan-300">
+                                    {bot.inventoryAdvisory.inferredInventorySide}
+                                  </strong>{' '}
+                                  ({bot.inventoryAdvisory.inventorySaturationPct}% · ~$
+                                  {bot.inventoryAdvisory.estimatedNotionalUSD.toFixed(0)})
+                                </span>
+                                <span>
+                                  Viteză Unpaired:{' '}
+                                  <strong
+                                    className={
+                                      bot.inventoryAdvisory.unpairedVelocityPctPerHour < -0.5
+                                        ? 'text-rose-300'
+                                        : 'text-emerald-300'
+                                    }
+                                  >
+                                    {bot.inventoryAdvisory.unpairedVelocityPctPerHour >= 0 ? '+' : ''}
+                                    {bot.inventoryAdvisory.unpairedVelocityPctPerHour.toFixed(1)}%/h
+                                  </strong>
+                                </span>
+                                <span>
+                                  Eficiență η:{' '}
+                                  <strong
+                                    className={
+                                      bot.inventoryAdvisory.netGridEfficiency >= 1
+                                        ? 'text-emerald-300'
+                                        : bot.inventoryAdvisory.netGridEfficiency >= 0.5
+                                        ? 'text-amber-300'
+                                        : 'text-rose-300'
+                                    }
+                                  >
+                                    {bot.inventoryAdvisory.netGridEfficiency.toFixed(2)}
+                                  </strong>
+                                </span>
+                                <span>
+                                  Risc dominant:{' '}
+                                  <strong className="text-amber-300">
+                                    {bot.inventoryAdvisory.dominantRiskDriver}
+                                  </strong>
+                                </span>
+                                <span className="text-zinc-500">
+                                  Mod: {bot.inventoryAdvisory.estimationMode}
+                                </span>
+                              </div>
+                              <div className="text-zinc-400">{bot.inventoryAdvisory.reason}</div>
+                            </div>
+                          )}
                         </td>
                       </tr>
                     )}
@@ -3210,6 +3504,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                   ['onBotLimitReached', 'Alertă atingere / ieșire din limitele botului (+ recomandare limite noi)'],
                   ['onProfitWithdrawReady', 'Alertă profit disponibil sigur pentru retragere manuală în OKX'],
                   ['onTrailingShiftDetected', 'Alertă deplasare interval bot (Trailing Up / Down detectat)'],
+                  ['onInventoryRiskAlert', 'Alertă IA-ASG risc inventar / Unpaired PnL (STOP TRAILING / RECENTRAJ / CRITIC)'],
                 ] as Array<[keyof BtcTelegramPreferences, string]>
               ).map(([key, label]) => {
                 const checked = cfg?.telegramPreferences?.[key] ?? true;
@@ -3347,6 +3642,159 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
               </div>
             </div>
           </section>
+
+          {(() => {
+            const auto = cfg?.autoManagement;
+            const allEnabled = Boolean(
+              auto?.autoAttachTrailingTp &&
+                auto?.autoBreakEvenLock &&
+                auto?.autoTightenSlOnRisk &&
+                auto?.autoExitOnCriticalIpi &&
+                auto?.autoAddMarginOnLiqRisk
+            );
+            return (
+              <section className="lg:col-span-12 bg-zinc-950 border border-zinc-800 rounded p-4 space-y-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 pb-2">
+                  <div className="flex items-center gap-2">
+                    <ShieldCheck className="w-4 h-4 text-emerald-400" />
+                    <h3 className="font-bold text-sm text-white">
+                      Automatizări Post-Creare Boți Nativi OKX EEA (_UM_XPERP — BTC / ETH / ZEC)
+                    </h3>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isSavingConfig}
+                    onClick={() =>
+                      void handleUpdateConfig({
+                        autoManagement: {
+                          autoAttachTrailingTp: !allEnabled,
+                          autoBreakEvenLock: !allEnabled,
+                          autoTightenSlOnRisk: !allEnabled,
+                          autoExitOnCriticalIpi: !allEnabled,
+                          autoAddMarginOnLiqRisk: !allEnabled,
+                        },
+                      })
+                    }
+                    className={`px-3 py-1.5 rounded text-xs font-bold cursor-pointer ${
+                      allEnabled
+                        ? 'bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border border-zinc-600'
+                        : 'bg-emerald-500 hover:bg-emerald-400 text-black'
+                    }`}
+                  >
+                    {allEnabled ? 'Dezactivează Automatizările' : 'Activează Automatizare Optimă Completă'}
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                  <label className="flex items-center justify-between gap-2 bg-black/60 border border-zinc-800 rounded px-3 py-2 cursor-pointer">
+                    <div>
+                      <div className="text-zinc-200 font-semibold">Auto-Trailing TP pe bot nou</div>
+                      <div className="text-[10px] text-zinc-400">
+                        Armează la +{auto?.defaultTrailingInitialTpPct ?? 5}%, retragere -{auto?.defaultTrailingPullbackPp ?? 1} pp, ridică TP OKX la +{auto?.defaultTrailingReserveTpPct ?? 15}%
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(auto?.autoAttachTrailingTp)}
+                      disabled={isSavingConfig}
+                      onChange={(e) =>
+                        void handleUpdateConfig({
+                          autoManagement: { autoAttachTrailingTp: e.target.checked },
+                        })
+                      }
+                      className="accent-emerald-400 w-4 h-4 cursor-pointer"
+                    />
+                  </label>
+
+                  <label className="flex items-center justify-between gap-2 bg-black/60 border border-zinc-800 rounded px-3 py-2 cursor-pointer">
+                    <div>
+                      <div className="text-zinc-200 font-semibold">Auto Break-Even Lock</div>
+                      <div className="text-[10px] text-zinc-400">
+                        După +{auto?.breakEvenActivatePct ?? 2.5}% net, protejează minim +{auto?.breakEvenFloorPct ?? 0.5}%
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(auto?.autoBreakEvenLock)}
+                      disabled={isSavingConfig}
+                      onChange={(e) =>
+                        void handleUpdateConfig({
+                          autoManagement: { autoBreakEvenLock: e.target.checked },
+                        })
+                      }
+                      className="accent-cyan-400 w-4 h-4 cursor-pointer"
+                    />
+                  </label>
+
+                  <label className="flex items-center justify-between gap-2 bg-black/60 border border-zinc-800 rounded px-3 py-2 cursor-pointer">
+                    <div>
+                      <div className="text-zinc-200 font-semibold">Strângere SL Adaptiv pe OKX</div>
+                      <div className="text-[10px] text-zinc-400">
+                        Reduce automat SL OKX la -{auto?.adaptiveTightSlPct ?? 1.5}% când IA-ASG cere Recentraj/Critic
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(auto?.autoTightenSlOnRisk)}
+                      disabled={isSavingConfig}
+                      onChange={(e) =>
+                        void handleUpdateConfig({
+                          autoManagement: { autoTightenSlOnRisk: e.target.checked },
+                        })
+                      }
+                      className="accent-amber-400 w-4 h-4 cursor-pointer"
+                    />
+                  </label>
+
+                  <label className="flex items-center justify-between gap-2 bg-black/60 border border-zinc-800 rounded px-3 py-2 cursor-pointer">
+                    <div>
+                      <div className="text-zinc-200 font-semibold">Auto-Exit Urgență IA-ASG</div>
+                      <div className="text-[10px] text-zinc-400">
+                        Oprește botul la CRITICAL persistent ({auto?.emergencyExitConfirmations ?? 2}x) și PnL ≤ -{auto?.emergencyMinLossPct ?? 1.5}%
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(auto?.autoExitOnCriticalIpi)}
+                      disabled={isSavingConfig}
+                      onChange={(e) =>
+                        void handleUpdateConfig({
+                          autoManagement: { autoExitOnCriticalIpi: e.target.checked },
+                        })
+                      }
+                      className="accent-rose-400 w-4 h-4 cursor-pointer"
+                    />
+                  </label>
+
+                  <label className="flex items-center justify-between gap-2 bg-black/60 border border-zinc-800 rounded px-3 py-2 cursor-pointer">
+                    <div>
+                      <div className="text-zinc-200 font-semibold">Gardă Lichidare (Auto-Marjă)</div>
+                      <div className="text-[10px] text-zinc-400">
+                        Dacă Liq &lt; {auto?.liqGuardMinDistPct ?? 15}%, adaugă +${auto?.autoMarginAddStepUSD ?? 5}/pas (max ${auto?.maxAutoMarginAddTotalUSD ?? 15})
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(auto?.autoAddMarginOnLiqRisk)}
+                      disabled={isSavingConfig}
+                      onChange={(e) =>
+                        void handleUpdateConfig({
+                          autoManagement: { autoAddMarginOnLiqRisk: e.target.checked },
+                        })
+                      }
+                      className="accent-emerald-400 w-4 h-4 cursor-pointer"
+                    />
+                  </label>
+
+                  <div className="bg-black/40 border border-zinc-800/80 rounded px-3 py-2 text-[10px] text-zinc-400">
+                    <strong className="text-zinc-200">Limite OKX EEA verificate:</strong> TP/SL, Trailing TP,
+                    poziții/sub-ordine exacte și suplimentare marjă sunt 100% automatizabile; deschiderea
+                    inițială, modificarea benzii (min/max) și retragerea de profit necesită acțiune în OKX UI.
+                  </div>
+                </div>
+              </section>
+            );
+          })()}
         </div>
       )}
     </div>

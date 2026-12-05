@@ -102,6 +102,20 @@ on OKX plus a local supervisor.
 If a task seems to require a native bot, refuse and offer the AUTO-LIMIT
 equivalent.
 
+### Temporary Strictly Delimited Exception — Single Controlled LIVE Probe
+
+All general security rules, secret prohibitions (`.env*`, `.data/`, keys), and
+the AUTO-LIMIT production policy above remain **strictly in force** across the
+entire project. The ONLY authorized exception is **one** manual, single-attempt
+controlled LIVE verification test with the following hard boundaries:
+
+- **Endpoint allowed:** exclusively `POST /api/v5/tradingBot/grid/order-algo`.
+- **Instrument:** exclusively one explicit operator-chosen `_UM_XPERP` contract (no auto-selection).
+- **Attempt cap:** strictly **1** creation request (zero automatic retries on timeout/error, zero parameter sweeps, zero continuous automation).
+- **Operator confirmation gate:** must present full parameters, margin, max exposure, and exact sanitized request body and wait for explicit operator confirmation before sending.
+- **No side effects:** no other trading operations, no fallback to AUTO-LIMIT `/api/v5/trade/order`, no withdrawals/transfers, and no modification of existing bots.
+- **Post-call verification:** immediately inspect exact OKX response (`code`, `msg`, `sCode`, `sMsg`, `algoId`) and confirm via read-only endpoints (`orders-algo-pending`, `orders-algo-details`, `orders-algo-history`).
+
 ## Deployment (production impact)
 
 **Current state: automatic deploy is PAUSED.** In `.github/workflows/deploy.yml`

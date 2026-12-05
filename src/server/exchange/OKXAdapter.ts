@@ -20,6 +20,115 @@ export interface ContractNotionalSpec {
   instType?: string;
 }
 
+export interface ControlledNativeGridProbeParams {
+  instId: string;
+  direction: 'neutral' | 'long' | 'short';
+  minPx: number;
+  maxPx: number;
+  gridNum: number;
+  runType?: '1' | '2';
+  lever: number;
+  sz: number;
+  tpRatio?: number;
+  slRatio?: number;
+  maxAllowedMarginUSD: number;
+  maxAllowedLeverage: number;
+}
+
+export interface ControlledNativeGridPreflightResult {
+  ready: boolean;
+  blockingReasons: string[];
+  warnings: string[];
+  environment: {
+    isLiveMode: boolean;
+    isDemo: boolean;
+    region: string;
+    restBaseUrl: string;
+    hasCredentials: boolean;
+    singleAttemptUsed: boolean;
+  };
+  accountConfig: {
+    authenticated: boolean;
+    perm?: string;
+    hasTradePermission: boolean;
+    acctLv?: string;
+    posMode?: string;
+    error?: string;
+  };
+  accountBalance: {
+    totalEqUSD: number;
+    availBalUSD: number;
+    frozenMarginUSD: number;
+    currencies: Array<{ ccy: string; cashBal: number; availBal: number; eqUsd: number }>;
+  };
+  instrument: {
+    instId: string;
+    isUmXperp: boolean;
+    state: string;
+    ctVal: number;
+    minSz: number;
+    lotSz: number;
+    tickSz: number;
+    maxLever: number;
+    settleCcy: string;
+    error?: string;
+  };
+  currentPrice: number | null;
+  activeBotsCheck: {
+    activeContractGridCount: number;
+    hasDuplicateForInstrument: boolean;
+    activeAlgoIds: string[];
+    error?: string;
+  };
+  minInvestment: {
+    ok: boolean;
+    minInvestmentUSDT: number;
+    ccy: string;
+    singleAmt: number;
+    error?: string;
+  };
+  exposureEstimate: {
+    marginUSD: number;
+    maxExposureUSD: number;
+    leverage: number;
+    approxGridStepUSD: number;
+    estContractsTotal: number;
+  };
+  sanitizedRequestBody: Record<string, string>;
+}
+
+export interface ControlledNativeGridExecuteParams extends ControlledNativeGridProbeParams {
+  confirmOperatorApproved: boolean;
+  timeoutMs?: number;
+}
+
+export interface ControlledNativeGridExecuteResult {
+  attempted: boolean;
+  refusedReason?: string;
+  endpoint: string;
+  httpStatus: number | null;
+  uncertainOutcome: boolean;
+  okxResponse: {
+    code?: string;
+    msg?: string;
+    sCode?: string;
+    sMsg?: string;
+    algoId?: string;
+    raw?: any;
+  } | null;
+  sanitizedRequestBody: Record<string, string>;
+  postCheckReadOnly: {
+    verified: boolean;
+    foundInPending: boolean;
+    foundInDetails: boolean;
+    foundInHistory: boolean;
+    botState?: string;
+    effectiveParams?: any;
+    error?: string;
+  } | null;
+  error?: string;
+}
+
 /**
  * Computes USD notional for an OKX order-book level using actual OKX contract specs.
  * - SPOT: px * qty
@@ -2972,6 +3081,7 @@ export class OKXAdapter implements IExecutionAdapter {
     gridNum: number;
     runType: '1' | '2';
     lever: number;
+    direction?: 'neutral' | 'long' | 'short';
   }): Promise<{
     minInvestmentUSDT: number;
     ccy: string;
@@ -2979,6 +3089,8 @@ export class OKXAdapter implements IExecutionAdapter {
     error?: string;
   }> {
     const instId = this.normalizeSymbol(params.instId);
+    const direction =
+      params.direction === 'long' || params.direction === 'short' ? params.direction : 'neutral';
     const body = {
       instId,
       algoOrdType: 'contract_grid',
@@ -2986,7 +3098,7 @@ export class OKXAdapter implements IExecutionAdapter {
       minPx: String(params.minPx),
       gridNum: String(Math.max(2, Math.round(params.gridNum))),
       runType: params.runType === '2' ? '2' : '1',
-      direction: 'neutral',
+      direction,
       lever: String(Math.max(1, Math.round(params.lever))),
     };
 
@@ -3099,35 +3211,59 @@ export class OKXAdapter implements IExecutionAdapter {
 
     let res = await tryStop(instId, primaryStopType);
     let item = res?.data?.[0];
-    if (res?.code === '0' && (!item?.sCode || item.sCode === '0')) {
-      return true;
-    }
+    let success = res?.code === '0' && (!item?.sCode || item.sCode === '0');
 
-    // If stopType '1' (close position) fails (e.g. stagnant bot has 0 open position on OKX),
-    // automatically retry with stopType '2' to cancel the grid algo and release locked margin.
-    if (primaryStopType === '1') {
-      const fallbackRes = await tryStop(instId, '2').catch(() => null);
-      const fallbackItem = fallbackRes?.data?.[0];
-      if (fallbackRes?.code === '0' && (!fallbackItem?.sCode || fallbackItem.sCode === '0')) {
-        return true;
-      }
-    }
+    // If primary stop failed and target was stopType '1' (close position), check if 0 position exists
+    if (!success && primaryStopType === '1') {
+      const positions = await this.getNativeContractGridPositions(params.algoId, params.isDemo).catch(() => []);
+      const posRow = positions[0];
+      const currentPos = posRow ? parseFloat(posRow.pos || '0') : 0;
+      if (Math.abs(currentPos) === 0) {
+        // No open position; safe to retry with stopType '2' to cancel grid algo and release margin
+        const fallbackRes = await tryStop(instId, '2').catch(() => null);
+        const fallbackItem = fallbackRes?.data?.[0];
+        if (fallbackRes?.code === '0' && (!fallbackItem?.sCode || fallbackItem.sCode === '0')) {
+          success = true;
+        }
+      } else {
+        // Position is still open! Explicitly invoke close-position endpoint
+        const closeOk = await this.closeNativeContractGridPosition({
+          algoId: params.algoId,
+          mktClose: true,
+          isDemo: params.isDemo,
+        }).catch(() => false);
 
-    // Also check if stripping any trailing numeric suffix from instId is needed by stop-order-algo
-    const baseUmInstId = instId.replace(/(_UM_XPERP)-\d+$/, '$1');
-    if (baseUmInstId !== instId) {
-      const retryBase = await tryStop(baseUmInstId, primaryStopType).catch(() => null);
-      const retryBaseItem = retryBase?.data?.[0];
-      if (retryBase?.code === '0' && (!retryBaseItem?.sCode || retryBaseItem.sCode === '0')) {
-        return true;
-      }
-      if (primaryStopType === '1') {
-        const retryBase2 = await tryStop(baseUmInstId, '2').catch(() => null);
-        const retryBase2Item = retryBase2?.data?.[0];
-        if (retryBase2?.code === '0' && (!retryBase2Item?.sCode || retryBase2Item.sCode === '0')) {
-          return true;
+        // Also ensure stop-order-algo is executed (stopType '2' to cancel algo orders)
+        await tryStop(instId, '2').catch(() => {});
+
+        // Re-verify position via grid/positions
+        const verifyPos = await this.getNativeContractGridPositions(params.algoId, params.isDemo).catch(() => []);
+        const verifyRow = verifyPos[0];
+        const verifyVal = verifyRow ? parseFloat(verifyRow.pos || '0') : 0;
+        if (closeOk && Math.abs(verifyVal) === 0) {
+          success = true;
+        } else {
+          throw new Error(
+            `OKX stop-order-algo and close-position failed: position still open (pos = ${verifyVal}) for bot #${params.algoId}`
+          );
         }
       }
+    }
+
+    // Also check base um instId retry if needed
+    if (!success) {
+      const baseUmInstId = instId.replace(/(_UM_XPERP)-\d+$/, '$1');
+      if (baseUmInstId !== instId) {
+        const retryBase = await tryStop(baseUmInstId, primaryStopType).catch(() => null);
+        const retryBaseItem = retryBase?.data?.[0];
+        if (retryBase?.code === '0' && (!retryBaseItem?.sCode || retryBaseItem.sCode === '0')) {
+          success = true;
+        }
+      }
+    }
+
+    if (success) {
+      return true;
     }
 
     throw new Error(
@@ -3248,6 +3384,142 @@ export class OKXAdapter implements IExecutionAdapter {
     return null;
   }
 
+  /**
+   * 8. Fetch exact live positions held by a Native Contract Grid Bot on OKX:
+   * GET /api/v5/tradingBot/grid/positions?algoOrdType=contract_grid&algoId=...
+   */
+  public async getNativeContractGridPositions(algoId: string, isDemo?: boolean): Promise<any[]> {
+    if (
+      !this.hasCredentials() ||
+      this.credentialsPermanentlyFailed ||
+      this.ipWhitelistFailed ||
+      !algoId
+    ) {
+      return [];
+    }
+    try {
+      const res = await this.requestWithEnvOverride(
+        'GET',
+        `/api/v5/tradingBot/grid/positions?algoOrdType=contract_grid&algoId=${encodeURIComponent(algoId)}`,
+        undefined,
+        true,
+        isDemo
+      );
+      if (res?.code === '0' && Array.isArray(res.data)) {
+        return res.data;
+      }
+    } catch {}
+    return [];
+  }
+
+  /**
+   * 9. Fetch live or filled sub-orders of a Native Contract Grid Bot on OKX:
+   * GET /api/v5/tradingBot/grid/sub-orders?algoOrdType=contract_grid&algoId=...&type=live|filled
+   */
+  public async getNativeContractGridSubOrders(
+    algoId: string,
+    type: 'live' | 'filled' = 'live',
+    isDemo?: boolean
+  ): Promise<any[]> {
+    if (
+      !this.hasCredentials() ||
+      this.credentialsPermanentlyFailed ||
+      this.ipWhitelistFailed ||
+      !algoId
+    ) {
+      return [];
+    }
+    try {
+      const res = await this.requestWithEnvOverride(
+        'GET',
+        `/api/v5/tradingBot/grid/sub-orders?algoOrdType=contract_grid&algoId=${encodeURIComponent(algoId)}&type=${type}`,
+        undefined,
+        true,
+        isDemo
+      );
+      if (res?.code === '0' && Array.isArray(res.data)) {
+        return res.data;
+      }
+    } catch {}
+    return [];
+  }
+
+  /**
+   * 10. Compute max addable / reducible margin balance on OKX Contract Grid:
+   * POST /api/v5/tradingBot/grid/compute-margin-balance
+   */
+  public async computeNativeContractGridMarginBalance(params: {
+    algoId: string;
+    type: 'add' | 'reduce';
+    amt: number;
+    isDemo?: boolean;
+  }): Promise<{ ok: boolean; maxAmt?: number; lever?: number; liqPx?: number; code?: string; error?: string }> {
+    try {
+      const res = await this.requestWithEnvOverride(
+        'POST',
+        '/api/v5/tradingBot/grid/compute-margin-balance',
+        {
+          algoId: String(params.algoId),
+          type: params.type,
+          amt: String(params.amt),
+        },
+        true,
+        params.isDemo
+      );
+      const row = Array.isArray(res?.data) ? res.data[0] : undefined;
+      if (res?.code === '0' && row) {
+        return {
+          ok: true,
+          code: '0',
+          maxAmt: parseFloat(row.maxAmt || '0') || 0,
+          lever: parseFloat(row.lever || '0') || undefined,
+          liqPx: parseFloat(row.liqPx || '0') || undefined,
+        };
+      }
+      return {
+        ok: false,
+        code: res?.code ? String(res.code) : undefined,
+        error: res?.msg || 'OKX compute-margin-balance rejected',
+      };
+    } catch (err: any) {
+      return { ok: false, error: err?.message || 'Eroare OKX compute-margin-balance' };
+    }
+  }
+
+  /**
+   * 11. Adjust margin balance on an active OKX Contract Grid Bot:
+   * POST /api/v5/tradingBot/grid/margin-balance
+   */
+  public async adjustNativeContractGridMarginBalance(params: {
+    algoId: string;
+    type: 'add' | 'reduce';
+    amt: number;
+    isDemo?: boolean;
+  }): Promise<{ ok: boolean; code?: string; msg?: string }> {
+    try {
+      const res = await this.requestWithEnvOverride(
+        'POST',
+        '/api/v5/tradingBot/grid/margin-balance',
+        {
+          algoId: String(params.algoId),
+          type: params.type,
+          amt: String(params.amt),
+        },
+        true,
+        params.isDemo
+      );
+      const item = Array.isArray(res?.data) ? res.data[0] : undefined;
+      const ok = res?.code === '0' && (!item?.sCode || item.sCode === '0');
+      return {
+        ok,
+        code: item?.sCode || res?.code,
+        msg: item?.sMsg || res?.msg,
+      };
+    } catch (err: any) {
+      return { ok: false, msg: err?.message || 'Eroare OKX margin-balance' };
+    }
+  }
+
   // =========================================================================
   // OKX RPI (RETAIL PRICE IMPROVEMENT) STREAM & REST — SCOPED TO BTC/ETH/ZEC
   // Uses port 443 public WS (avoiding deprecated 8443 notice 64010) and
@@ -3262,6 +3534,636 @@ export class OKXAdapter implements IExecutionAdapter {
   private rpiBookBuffers: Map<string, RpiBookBuffer> = new Map();
   private rpiRestInFlight: Map<string, Promise<RpiSnapshot>> = new Map();
   private isClosingAdapter: boolean = false;
+  private controlledNativeGridAttemptUsed: boolean = false;
+
+  public buildControlledNativeGridRequestBody(
+    params: Pick<
+      ControlledNativeGridProbeParams,
+      'instId' | 'direction' | 'minPx' | 'maxPx' | 'gridNum' | 'runType' | 'lever' | 'sz' | 'tpRatio' | 'slRatio'
+    >
+  ): Record<string, string> {
+    const cleanInstId = String(params.instId || '').trim().toUpperCase();
+    const body: Record<string, string> = {
+      algoOrdType: 'contract_grid',
+      instId: cleanInstId,
+      direction: params.direction,
+      maxPx: String(params.maxPx),
+      minPx: String(params.minPx),
+      gridNum: String(Math.round(params.gridNum)),
+      runType: params.runType === '2' ? '2' : '1',
+      lever: String(Math.round(params.lever)),
+      sz: String(params.sz),
+    };
+    if (params.tpRatio !== undefined && Number.isFinite(params.tpRatio) && params.tpRatio > 0) {
+      body.tpRatio = String(params.tpRatio);
+    }
+    if (params.slRatio !== undefined && Number.isFinite(params.slRatio) && params.slRatio > 0) {
+      body.slRatio = String(params.slRatio);
+    }
+    return body;
+  }
+
+  /**
+   * Read-only preflight check before any controlled single-attempt LIVE test on
+   * POST /api/v5/tradingBot/grid/order-algo for an explicit _UM_XPERP instrument.
+   * Never logs or exposes API keys, secrets, or passphrases.
+   */
+  public async inspectControlledNativeGridProbe(
+    params: ControlledNativeGridProbeParams
+  ): Promise<ControlledNativeGridPreflightResult> {
+    const blockingReasons: string[] = [];
+    const warnings: string[] = [];
+
+    const rawInstId = String(params.instId || '').trim().toUpperCase();
+    const isUmXperp = rawInstId.includes('_UM_XPERP');
+    if (!rawInstId || !isUmXperp) {
+      blockingReasons.push('Instrument explicit _UM_XPERP obligatoriu (fără selecție automată).');
+    }
+
+    if (this.isDemo) {
+      blockingReasons.push('Adaptorul este în modul DEMO/Testnet; testul necesită contul LIVE principal.');
+    }
+    if (!this.restBaseUrl.includes('eea.okx.com')) {
+      blockingReasons.push(`Domeniu neașteptat (${this.restBaseUrl}); testul este restricționat strict la https://eea.okx.com.`);
+    }
+    if (!this.hasCredentials()) {
+      blockingReasons.push('Acreditările OKX nu sunt disponibile în mediul de execuție.');
+    }
+    if (this.controlledNativeGridAttemptUsed) {
+      blockingReasons.push('Limita de o singură încercare LIVE a fost deja consumată în această sesiune.');
+    }
+
+    const sanitizedRequestBody = this.buildControlledNativeGridRequestBody(params);
+
+    if (!Number.isFinite(params.minPx) || !Number.isFinite(params.maxPx) || params.minPx <= 0 || params.maxPx <= params.minPx) {
+      blockingReasons.push('Interval de preț invalid (minPx <= 0 sau maxPx <= minPx).');
+    }
+    if (!Number.isFinite(params.gridNum) || params.gridNum < 2 || params.gridNum > 100) {
+      blockingReasons.push('Număr de grile invalid (permis 2..100).');
+    }
+    if (!Number.isFinite(params.lever) || params.lever < 1 || params.lever > params.maxAllowedLeverage) {
+      blockingReasons.push(`Levierul (${params.lever}x) depășește limita maximă configurată (${params.maxAllowedLeverage}x).`);
+    }
+    if (!Number.isFinite(params.sz) || params.sz <= 0 || params.sz > params.maxAllowedMarginUSD) {
+      blockingReasons.push(`Marja solicitată ($${params.sz}) depășește limita maximă aprobată ($${params.maxAllowedMarginUSD}).`);
+    }
+
+    // 1. Account config & Trade permissions (READ-ONLY)
+    const accountConfig: ControlledNativeGridPreflightResult['accountConfig'] = {
+      authenticated: false,
+      hasTradePermission: false,
+    };
+    if (this.hasCredentials()) {
+      try {
+        const cfgRes = await this.request('GET', '/api/v5/account/config', undefined, true);
+        const item = cfgRes?.data?.[0];
+        if (cfgRes?.code === '0' && item) {
+          const perm = String(item.perm || '');
+          accountConfig.authenticated = true;
+          accountConfig.perm = perm;
+          accountConfig.hasTradePermission = perm.toLowerCase().includes('trade');
+          accountConfig.acctLv = String(item.acctLv || '');
+          accountConfig.posMode = String(item.posMode || '');
+          if (!accountConfig.hasTradePermission) {
+            blockingReasons.push(`Cheia API nu raportează permisiunea 'trade' (perm='${perm}').`);
+          }
+        } else {
+          accountConfig.error = cfgRes?.msg || 'Nu s-a putut citi /api/v5/account/config.';
+          blockingReasons.push(accountConfig.error);
+        }
+      } catch (err: any) {
+        accountConfig.error = err?.message || 'Eroare la citirea /api/v5/account/config.';
+        blockingReasons.push(accountConfig.error);
+      }
+    }
+
+    // 2. Account Balance (READ-ONLY)
+    const accountBalance: ControlledNativeGridPreflightResult['accountBalance'] = {
+      totalEqUSD: 0,
+      availBalUSD: 0,
+      frozenMarginUSD: 0,
+      currencies: [],
+    };
+    if (this.hasCredentials()) {
+      try {
+        const balRaw = await this.request('GET', '/api/v5/account/balance', undefined, true);
+        const balData = balRaw?.data?.[0];
+        const details: any[] = Array.isArray(balData?.details) ? balData.details : [];
+        accountBalance.totalEqUSD = parseFloat(balData?.totalEq || '0') || 0;
+        let availSum = 0;
+        let frozenSum = 0;
+        for (const d of details) {
+          const ccy = String(d.ccy || '');
+          const cashBal = parseFloat(d.cashBal || '0') || 0;
+          const availBal = parseFloat(d.availBal || d.availEq || '0') || 0;
+          const eqUsd = parseFloat(d.eqUsd || d.eq || '0') || 0;
+          const frozenBal = parseFloat(d.frozenBal || '0') || 0;
+          if (Math.abs(cashBal) > 0 || Math.abs(eqUsd) > 0 || Math.abs(availBal) > 0) {
+            accountBalance.currencies.push({
+              ccy,
+              cashBal: parseFloat(cashBal.toFixed(4)),
+              availBal: parseFloat(availBal.toFixed(4)),
+              eqUsd: parseFloat(eqUsd.toFixed(4)),
+            });
+          }
+          if (['USDC', 'USDT', 'USD', 'USDG'].includes(ccy.toUpperCase())) {
+            availSum += availBal;
+            frozenSum += frozenBal;
+          }
+        }
+        accountBalance.availBalUSD = parseFloat((availSum > 0 ? availSum : accountBalance.totalEqUSD).toFixed(4));
+        accountBalance.frozenMarginUSD = parseFloat(frozenSum.toFixed(4));
+      } catch (err: any) {
+        blockingReasons.push(`Eroare la citirea balanței OKX: ${err?.message || 'necunoscută'}`);
+      }
+    }
+
+    // 3. Instrument metadata (READ-ONLY)
+    const instrument: ControlledNativeGridPreflightResult['instrument'] = {
+      instId: rawInstId,
+      isUmXperp,
+      state: 'unknown',
+      ctVal: 0,
+      minSz: 0,
+      lotSz: 0,
+      tickSz: 0,
+      maxLever: 0,
+      settleCcy: '',
+    };
+    try {
+      const instRes = await this.request(
+        'GET',
+        `/api/v5/public/instruments?instType=FUTURES&instId=${encodeURIComponent(rawInstId)}`,
+        undefined,
+        false
+      );
+      const item = instRes?.data?.[0];
+      if (!item) {
+        instrument.error = `Instrumentul ${rawInstId} nu a fost găsit ca FUTURES live pe OKX EEA.`;
+        blockingReasons.push(instrument.error);
+      } else {
+        instrument.state = String(item.state || 'unknown');
+        instrument.ctVal = parseFloat(item.ctVal || '0') || 0;
+        instrument.minSz = parseFloat(item.minSz || '0') || 0;
+        instrument.lotSz = parseFloat(item.lotSz || '0') || 0;
+        instrument.tickSz = parseFloat(item.tickSz || '0') || 0;
+        instrument.maxLever = parseFloat(item.lever || '0') || 0;
+        instrument.settleCcy = String(item.settleCcy || '');
+        if (instrument.state !== 'live') {
+          blockingReasons.push(`Instrumentul ${rawInstId} nu este live (state=${instrument.state}).`);
+        }
+      }
+    } catch (err: any) {
+      instrument.error = err?.message || 'Eroare la verificarea instrumentului OKX.';
+      blockingReasons.push(instrument.error);
+    }
+
+    // 4. Current market price
+    const currentPrice = await this.getTickerPrice(rawInstId).catch(() => null);
+    if (currentPrice && (currentPrice <= params.minPx || currentPrice >= params.maxPx)) {
+      warnings.push(
+        `Prețul curent ($${currentPrice}) se află în afara intervalului propus ($${params.minPx}–$${params.maxPx}).`
+      );
+    }
+
+    // 5. Check active Contract Grid bots (prevent duplicate)
+    const activeBotsCheck: ControlledNativeGridPreflightResult['activeBotsCheck'] = {
+      activeContractGridCount: 0,
+      hasDuplicateForInstrument: false,
+      activeAlgoIds: [],
+    };
+    if (this.hasCredentials()) {
+      try {
+        const pending = await this.getNativeContractGridBots('pending', false, true);
+        activeBotsCheck.activeContractGridCount = pending.length;
+        activeBotsCheck.activeAlgoIds = pending.map((b) => String(b?.algoId || '')).filter(Boolean);
+        activeBotsCheck.hasDuplicateForInstrument = pending.some(
+          (b) => String(b?.instId || '').toUpperCase() === rawInstId
+        );
+        if (activeBotsCheck.hasDuplicateForInstrument) {
+          blockingReasons.push(`Există deja un bot Contract Grid activ pentru ${rawInstId}.`);
+        }
+      } catch (err: any) {
+        activeBotsCheck.error = err?.message || 'Eroare la citirea boților activi.';
+        blockingReasons.push(activeBotsCheck.error);
+      }
+    }
+
+    // 6. Verify OKX min-investment endpoint
+    const minInvestment = isUmXperp
+      ? await this.calculateGridMinInvestment({
+          instId: rawInstId,
+          maxPx: params.maxPx,
+          minPx: params.minPx,
+          gridNum: params.gridNum,
+          runType: params.runType === '2' ? '2' : '1',
+          lever: params.lever,
+          direction: params.direction,
+        })
+      : { minInvestmentUSDT: 0, ccy: 'USD', singleAmt: 0, error: 'Instrument invalid.' };
+
+    const minInvOk = !minInvestment.error && minInvestment.minInvestmentUSDT > 0;
+    if (!minInvOk) {
+      blockingReasons.push(
+        `OKX min-investment indisponibil: ${minInvestment.error || 'răspuns invalid'}`
+      );
+    } else {
+      if (minInvestment.minInvestmentUSDT > params.maxAllowedMarginUSD) {
+        blockingReasons.push(
+          `Investiția minimă OKX ($${minInvestment.minInvestmentUSDT}) depășește plafonul configurat ($${params.maxAllowedMarginUSD}).`
+        );
+      }
+      if (params.sz < minInvestment.minInvestmentUSDT) {
+        blockingReasons.push(
+          `Marja propusă ($${params.sz}) este sub investiția minimă OKX ($${minInvestment.minInvestmentUSDT}).`
+        );
+      }
+    }
+
+    if (accountBalance.availBalUSD > 0 && params.sz > accountBalance.availBalUSD) {
+      blockingReasons.push(
+        `Marja propusă ($${params.sz}) depășește balanța disponibilă ($${accountBalance.availBalUSD}).`
+      );
+    }
+
+    const maxExposureUSD = parseFloat((params.sz * params.lever).toFixed(2));
+    const approxGridStepUSD =
+      params.gridNum > 0 ? parseFloat(((params.maxPx - params.minPx) / params.gridNum).toFixed(4)) : 0;
+    const estContractsTotal =
+      currentPrice && currentPrice > 0 && instrument.ctVal > 0
+        ? Math.floor(maxExposureUSD / (currentPrice * instrument.ctVal))
+        : 0;
+
+    return {
+      ready: blockingReasons.length === 0,
+      blockingReasons,
+      warnings,
+      environment: {
+        isLiveMode: !this.isDemo,
+        isDemo: this.isDemo,
+        region: this.region,
+        restBaseUrl: this.restBaseUrl,
+        hasCredentials: this.hasCredentials(),
+        singleAttemptUsed: this.controlledNativeGridAttemptUsed,
+      },
+      accountConfig,
+      accountBalance,
+      instrument,
+      currentPrice,
+      activeBotsCheck,
+      minInvestment: {
+        ok: minInvOk,
+        minInvestmentUSDT: minInvestment.minInvestmentUSDT,
+        ccy: minInvestment.ccy,
+        singleAmt: minInvestment.singleAmt,
+        error: minInvestment.error,
+      },
+      exposureEstimate: {
+        marginUSD: params.sz,
+        maxExposureUSD,
+        leverage: params.lever,
+        approxGridStepUSD,
+        estContractsTotal,
+      },
+      sanitizedRequestBody,
+    };
+  }
+
+  /**
+   * Executes AT MOST ONE controlled LIVE POST /api/v5/tradingBot/grid/order-algo request.
+   * Zero retries on HTTP error/timeout, zero fallback to limit orders, and immediate READ-ONLY verification.
+   */
+  public async executeControlledNativeGridSingleAttempt(
+    params: ControlledNativeGridExecuteParams
+  ): Promise<ControlledNativeGridExecuteResult> {
+    const endpoint = '/api/v5/tradingBot/grid/order-algo';
+    const sanitizedRequestBody = this.buildControlledNativeGridRequestBody(params);
+
+    if (params.confirmOperatorApproved !== true) {
+      return {
+        attempted: false,
+        refusedReason: 'CONFIRMATION_REQUIRED',
+        endpoint,
+        httpStatus: null,
+        uncertainOutcome: false,
+        okxResponse: null,
+        sanitizedRequestBody,
+        postCheckReadOnly: null,
+        error: 'Execuția LIVE necesită confirmarea explicită a operatorului (confirmOperatorApproved=true).',
+      };
+    }
+
+    if (this.controlledNativeGridAttemptUsed) {
+      return {
+        attempted: false,
+        refusedReason: 'SINGLE_ATTEMPT_ALREADY_CONSUMED',
+        endpoint,
+        httpStatus: null,
+        uncertainOutcome: false,
+        okxResponse: null,
+        sanitizedRequestBody,
+        postCheckReadOnly: null,
+        error: 'O singură încercare LIVE este permisă; această probă a fost deja executată în sesiune.',
+      };
+    }
+
+    const preflight = await this.inspectControlledNativeGridProbe(params);
+    if (!preflight.ready) {
+      return {
+        attempted: false,
+        refusedReason: 'PREFLIGHT_BLOCKED',
+        endpoint,
+        httpStatus: null,
+        uncertainOutcome: false,
+        okxResponse: null,
+        sanitizedRequestBody,
+        postCheckReadOnly: null,
+        error: preflight.blockingReasons.join(' | '),
+      };
+    }
+
+    // Consume single-attempt latch BEFORE sending so no second request can be sent under any error path.
+    this.controlledNativeGridAttemptUsed = true;
+
+    const timestamp = new Date().toISOString();
+    const bodyStr = JSON.stringify(sanitizedRequestBody);
+    const sign = this.generateSignature(timestamp, 'POST', endpoint, bodyStr);
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      'OK-ACCESS-KEY': this.apiKey,
+      'OK-ACCESS-SIGN': sign,
+      'OK-ACCESS-TIMESTAMP': timestamp,
+      'OK-ACCESS-PASSPHRASE': this.passphrase,
+    };
+
+    const timeoutMs = Math.max(5000, Math.min(20000, Number(params.timeoutMs) || 15000));
+    const url = `${this.restBaseUrl}${endpoint}`;
+    let httpStatus: number | null = null;
+    let rawJson: any = null;
+    let uncertainOutcome = false;
+    let transportError: string | undefined;
+
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers,
+        body: bodyStr,
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      httpStatus = res.status;
+      const text = await res.text();
+      try {
+        rawJson = JSON.parse(text);
+      } catch {
+        rawJson = { rawText: text };
+        uncertainOutcome = true;
+      }
+    } catch (err: any) {
+      uncertainOutcome = true;
+      transportError = err?.message || 'Timeout / eroare de transport fără răspuns cert OKX.';
+    }
+
+    const firstItem = Array.isArray(rawJson?.data) ? rawJson.data[0] : undefined;
+    const okxResponse = rawJson
+      ? {
+          code: rawJson.code !== undefined ? String(rawJson.code) : undefined,
+          msg: rawJson.msg !== undefined ? String(rawJson.msg) : undefined,
+          sCode: firstItem?.sCode !== undefined ? String(firstItem.sCode) : undefined,
+          sMsg: firstItem?.sMsg !== undefined ? String(firstItem.sMsg) : undefined,
+          algoId: firstItem?.algoId ? String(firstItem.algoId) : undefined,
+          raw: rawJson,
+        }
+      : null;
+
+    // Immediate READ-ONLY verification on OKX regardless of success, rejection, or timeout
+    let postCheckReadOnly: ControlledNativeGridExecuteResult['postCheckReadOnly'] = null;
+    try {
+      const targetAlgoId = okxResponse?.algoId;
+      const pending = await this.getNativeContractGridBots('pending', false, true);
+      const pendingMatch = pending.find((b) =>
+        targetAlgoId
+          ? String(b?.algoId || '') === targetAlgoId
+          : String(b?.instId || '').toUpperCase() === sanitizedRequestBody.instId
+      );
+      const details = targetAlgoId
+        ? await this.getNativeContractGridDetails(targetAlgoId, false).catch(() => null)
+        : pendingMatch?.algoId
+        ? await this.getNativeContractGridDetails(String(pendingMatch.algoId), false).catch(() => null)
+        : null;
+      const history = !pendingMatch && !details
+        ? await this.getNativeContractGridBots('history', false, true).catch(() => [])
+        : [];
+      const historyMatch = targetAlgoId
+        ? history.find((b) => String(b?.algoId || '') === targetAlgoId)
+        : undefined;
+
+      const resolved = details || pendingMatch || historyMatch;
+      postCheckReadOnly = {
+        verified: Boolean(resolved),
+        foundInPending: Boolean(pendingMatch),
+        foundInDetails: Boolean(details),
+        foundInHistory: Boolean(historyMatch),
+        botState: resolved?.state ? String(resolved.state) : undefined,
+        effectiveParams: resolved
+          ? {
+              algoId: resolved.algoId,
+              instId: resolved.instId,
+              direction: resolved.direction,
+              state: resolved.state,
+              minPx: resolved.minPx,
+              maxPx: resolved.maxPx,
+              gridNum: resolved.gridNum,
+              runType: resolved.runType,
+              lever: resolved.lever,
+              investment: resolved.investment || resolved.sz,
+            }
+          : undefined,
+      };
+    } catch (verifyErr: any) {
+      postCheckReadOnly = {
+        verified: false,
+        foundInPending: false,
+        foundInDetails: false,
+        foundInHistory: false,
+        error: verifyErr?.message || 'Eroare la verificarea READ-ONLY după apel.',
+      };
+    }
+
+    return {
+      attempted: true,
+      endpoint,
+      httpStatus,
+      uncertainOutcome,
+      okxResponse,
+      sanitizedRequestBody,
+      postCheckReadOnly,
+      error: transportError,
+    };
+  }
+
+  private async rawSignedOkxProbe(
+    method: 'GET' | 'POST',
+    endpoint: string,
+    body?: Record<string, any> | any[]
+  ): Promise<{
+    httpStatus: number | null;
+    code?: string;
+    msg?: string;
+    sCode?: string;
+    sMsg?: string;
+    raw: any;
+    error?: string;
+  }> {
+    if (!this.hasCredentials()) {
+      return { httpStatus: null, raw: null, error: 'Missing OKX credentials' };
+    }
+    const timestamp = new Date().toISOString();
+    const bodyStr = body !== undefined ? JSON.stringify(body) : '';
+    const sign = this.generateSignature(timestamp, method, endpoint, bodyStr);
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+      'OK-ACCESS-KEY': this.apiKey,
+      'OK-ACCESS-SIGN': sign,
+      'OK-ACCESS-TIMESTAMP': timestamp,
+      'OK-ACCESS-PASSPHRASE': this.passphrase,
+    };
+    if (method === 'POST') {
+      headers['Content-Type'] = 'application/json';
+    }
+    try {
+      const res = await fetch(`${this.restBaseUrl}${endpoint}`, {
+        method,
+        headers,
+        body: method === 'POST' ? bodyStr : undefined,
+        signal: AbortSignal.timeout(12000),
+      });
+      const text = await res.text();
+      let raw: any = null;
+      try {
+        raw = JSON.parse(text);
+      } catch {
+        raw = { rawText: text };
+      }
+      const firstItem = Array.isArray(raw?.data) ? raw.data[0] : undefined;
+      return {
+        httpStatus: res.status,
+        code: raw?.code !== undefined ? String(raw.code) : undefined,
+        msg: raw?.msg !== undefined ? String(raw.msg) : undefined,
+        sCode: firstItem?.sCode !== undefined ? String(firstItem.sCode) : undefined,
+        sMsg: firstItem?.sMsg !== undefined ? String(firstItem.sMsg) : undefined,
+        raw,
+      };
+    } catch (err: any) {
+      return {
+        httpStatus: null,
+        raw: null,
+        error: err?.message || 'Transport error during OKX probe',
+      };
+    }
+  }
+
+  public async probeNativeGridReadOnlyCapabilities(algoId: string, instId: string) {
+    const cleanAlgoId = String(algoId || '').trim();
+    const cleanInstId = this.normalizeSymbol(instId);
+    const checks: Array<{ name: string; method: 'GET' | 'POST'; endpoint: string; body?: any }> = [
+      {
+        name: 'orders-algo-pending',
+        method: 'GET',
+        endpoint: `/api/v5/tradingBot/grid/orders-algo-pending?algoOrdType=contract_grid`,
+      },
+      {
+        name: 'orders-algo-details',
+        method: 'GET',
+        endpoint: `/api/v5/tradingBot/grid/orders-algo-details?algoOrdType=contract_grid&algoId=${encodeURIComponent(cleanAlgoId)}`,
+      },
+      {
+        name: 'sub-orders-live',
+        method: 'GET',
+        endpoint: `/api/v5/tradingBot/grid/sub-orders?algoOrdType=contract_grid&algoId=${encodeURIComponent(cleanAlgoId)}&type=live`,
+      },
+      {
+        name: 'sub-orders-filled',
+        method: 'GET',
+        endpoint: `/api/v5/tradingBot/grid/sub-orders?algoOrdType=contract_grid&algoId=${encodeURIComponent(cleanAlgoId)}&type=filled`,
+      },
+      {
+        name: 'grid-positions',
+        method: 'GET',
+        endpoint: `/api/v5/tradingBot/grid/positions?algoOrdType=contract_grid&algoId=${encodeURIComponent(cleanAlgoId)}`,
+      },
+      {
+        name: 'compute-margin-balance-add',
+        method: 'POST',
+        endpoint: '/api/v5/tradingBot/grid/compute-margin-balance',
+        body: { algoId: cleanAlgoId, type: 'add', amt: '1' },
+      },
+      {
+        name: 'compute-margin-balance-reduce',
+        method: 'POST',
+        endpoint: '/api/v5/tradingBot/grid/compute-margin-balance',
+        body: { algoId: cleanAlgoId, type: 'reduce', amt: '1' },
+      },
+      {
+        name: 'ai-param',
+        method: 'GET',
+        endpoint: `/api/v5/tradingBot/grid/ai-param?algoOrdType=contract_grid&instId=${encodeURIComponent(cleanInstId)}&direction=long`,
+      },
+      {
+        name: 'account-positions-inst',
+        method: 'GET',
+        endpoint: `/api/v5/account/positions?instId=${encodeURIComponent(cleanInstId)}`,
+      },
+      {
+        name: 'trade-orders-pending-inst',
+        method: 'GET',
+        endpoint: `/api/v5/trade/orders-pending?instId=${encodeURIComponent(cleanInstId)}`,
+      },
+    ];
+
+    const results: Record<string, any> = {};
+    for (const c of checks) {
+      const r = await this.rawSignedOkxProbe(c.method, c.endpoint, c.body);
+      results[c.name] = {
+        method: c.method,
+        endpoint: c.endpoint,
+        httpStatus: r.httpStatus,
+        code: r.code,
+        msg: r.msg,
+        sCode: r.sCode,
+        sMsg: r.sMsg,
+        dataCount: Array.isArray(r.raw?.data) ? r.raw.data.length : undefined,
+        raw: r.raw,
+        error: r.error,
+      };
+    }
+    return { algoId: cleanAlgoId, instId: cleanInstId, results };
+  }
+
+  public async probeNativeGridSafeMutation(params: {
+    endpoint:
+      | '/api/v5/tradingBot/grid/amend-order-algo'
+      | '/api/v5/tradingBot/grid/margin-balance'
+      | '/api/v5/tradingBot/grid/withdraw-income';
+    body: Record<string, any>;
+  }) {
+    const allowed = new Set([
+      '/api/v5/tradingBot/grid/amend-order-algo',
+      '/api/v5/tradingBot/grid/margin-balance',
+      '/api/v5/tradingBot/grid/withdraw-income',
+    ]);
+    if (!allowed.has(params.endpoint)) {
+      return { ok: false, error: `Endpoint nepermis în proba sigură: ${params.endpoint}` };
+    }
+    const r = await this.rawSignedOkxProbe('POST', params.endpoint, params.body);
+    return {
+      ok: r.code === '0' && (!r.sCode || r.sCode === '0'),
+      endpoint: params.endpoint,
+      sanitizedBody: params.body,
+      ...r,
+    };
+  }
+
 
   private getRpiWsUrl(): string {
     return this.region === 'GLOBAL'

@@ -2688,6 +2688,356 @@ test('neutral grid telegram header, raw bias history persistence & 30m expiry be
 });
 
 // ---------------------------------------------------------------------------
+// 25. IA-ASG Native Grid Advisor READ-ONLY integration in syncMonitoredBots
+// ---------------------------------------------------------------------------
+test('syncMonitoredBots: computes READ-ONLY IA-ASG advisory, persists state, and alerts Telegram on risk escalation', async () => {
+  const dir = makeTempDir();
+  try {
+    let floatProfit = '-0.30';
+    let gridProfit = '0.60';
+    let actualLever = '1.8';
+    let currentPx = 90000;
+    let minPx = 89500;
+    let maxPx = 90500;
+    let availEq = '12.00';
+    let ordFrozen = '8.00';
+    let liqPx = '81000';
+
+    const okxPort: BtcReadOnlyOkxPort = {
+      hasCredentials: () => true,
+      isCredentialsPermanentlyFailed: () => false,
+      resolveLiveInstrumentId: async () => 'BTC-USD_UM_XPERP-310530',
+      getKlines: async () => [],
+      getTickerPrice: async () => currentPx,
+      fetchMarketIntelligenceExtras: async () => ({
+        openInterestUSD: 300_000_000,
+        fundingRatePct: 0.01,
+        nextFundingRatePct: 0.01,
+        orderBookImbalance: 0,
+        orderBookDepthUSD: 2_000_000,
+        spreadBps: 1.0,
+      }),
+      getNativeContractGridBots: async (mode) =>
+        mode === 'pending'
+          ? [
+              {
+                algoId: 'IA_ASG_BTC_1',
+                instId: 'BTC-USD_UM_XPERP-310530',
+                direction: 'long',
+                state: 'running',
+                minPx: String(minPx),
+                maxPx: String(maxPx),
+                gridNum: '10',
+                lever: '5',
+                actualLever,
+                investment: '20',
+                investmentCcy: 'USDC',
+                availEq,
+                ordFrozen,
+                liqPx,
+                tpRatio: '0.05',
+                slRatio: '0.025',
+                gridProfit,
+                floatProfit,
+                totalPnl: String(Number(gridProfit) + Number(floatProfit)),
+                arbitrageNum: '4',
+                cTime: String(Date.now() - 1800_000),
+                uTime: String(Date.now()),
+              },
+            ]
+          : [],
+      getNativeContractGridDetails: async () => null,
+    };
+
+    const messages: string[] = [];
+    const tgPort: BtcTelegramPort = {
+      isConfigured: () => true,
+      isNotificationsEnabled: () => true,
+      sendMessage: async (text) => {
+        messages.push(text);
+        return true;
+      },
+    };
+
+    const monitor = new BtcXPerpSignalMonitor(okxPort, { dataDir: dir, telegramPort: tgPort });
+    // Cycle 1: healthy running bot -> KEEP RUNNING, zero IA-ASG alerts
+    const res1 = await monitor.syncMonitoredBots();
+    eq(res1.activeBots.length, 1, 'tracks 1 active bot');
+    const adv1 = res1.activeBots[0].inventoryAdvisory;
+    ok(adv1 !== undefined, 'populates inventoryAdvisory on active bot');
+    eq(adv1!.action, 'KEEP RUNNING', 'healthy bot starts as KEEP RUNNING');
+    eq(messages.filter((m) => m.includes('IA-ASG')).length, 0, 'no IA-ASG alert on healthy bot');
+
+    // Cycle 2: deteriorate floatProfit + push price below band & near SL -> CRITICAL — REVIEW EXIT
+    minPx = 90050;
+    maxPx = 91050; // counter-trend LONG shift
+    currentPx = 88900;
+    floatProfit = '-1.10';
+    gridProfit = '0.62';
+    actualLever = '4.6';
+    availEq = '1.00';
+    ordFrozen = '1.50';
+    liqPx = '86000';
+
+    const res2 = await monitor.syncMonitoredBots();
+    const adv2 = res2.activeBots[0].inventoryAdvisory!;
+    ok(adv2.ipi >= 70, `deteriorated bot produces elevated IPI (got ${adv2.ipi})`);
+    ok(
+      adv2.action === 'CRITICAL — REVIEW EXIT' || adv2.action === 'PREPARE MANUAL RECENTERING' || adv2.action === 'STOP TRAILING / REVIEW',
+      `escalates action on adverse inventory risk (got ${adv2.action})`
+    );
+    const iaAlerts = messages.filter((m) => m.includes('IA-ASG'));
+    eq(iaAlerts.length, 1, 'dispatches exactly 1 Telegram IA-ASG alert on risk escalation');
+    ok(iaAlerts[0].includes('IPI'), 'Telegram alert includes IPI score');
+
+    // Cycle 3: steady critical state -> no duplicate Telegram spam
+    const res3 = await monitor.syncMonitoredBots();
+    ok(res3.activeBots[0].inventoryAdvisory !== undefined, 'advisory remains present');
+    eq(messages.filter((m) => m.includes('IA-ASG')).length, 1, 'cooldown suppresses duplicate IA-ASG alert');
+
+    // Restart persistence check
+    const reloaded = new BtcXPerpSignalMonitor(okxPort, { dataDir: dir, telegramPort: tgPort });
+    const statusAfterReload = reloaded.getFullStatus();
+    ok(
+      statusAfterReload.activeBots[0]?.inventoryAdvisory?.ipi !== undefined,
+      'persists activeBot inventoryAdvisory cleanly across restart'
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 26. Post-Creation Auto-Management & Direct OKX Control (amend, margin, stop)
+// ---------------------------------------------------------------------------
+test('post-creation autoManagement & controlActiveBot: exact positions, auto-Trailing TP, Break-Even Lock, SL tighten, margin guard & manual stop', async () => {
+  const dir = makeTempDir();
+  try {
+    let algoId = '4159407545976885248';
+    let botState: 'running' | 'stopped' = 'running';
+    let lastPx = '800';
+    let tpRatio = '0.05';
+    let slRatio = '0.025';
+    let totalPnl = '0.0';
+    let floatProfit = '0.0';
+    let gridProfit = '0.0';
+    let liqPx = '435.3';
+    let investment = '20';
+    let actualLever = '2.0';
+    let exactNotional = '40';
+    let exactPos = '0.5';
+
+    const amendLog: Array<{ algoId: string; tpRatio?: number; slRatio?: number }> = [];
+    const marginAddLog: number[] = [];
+    const stopLog: Array<{ algoId: string; stopType: '1' | '2' }> = [];
+    const messages: string[] = [];
+
+    const makeBotRaw = () => ({
+      algoId,
+      instId: 'ZEC-USD_UM_XPERP-310530',
+      direction: 'long',
+      state: botState,
+      last: lastPx,
+      minPx: '780',
+      maxPx: '840',
+      gridNum: '10',
+      lever: '5',
+      actualLever,
+      investment,
+      investmentCcy: 'USDC',
+      liqPx,
+      tpRatio,
+      slRatio,
+      totalPnl,
+      gridProfit,
+      floatProfit,
+      fee: '0',
+      fundingFee: '0',
+      arbitrageNum: '2',
+      cTime: String(Date.now() - 3600_000),
+      uTime: String(Date.now()),
+    });
+
+    const okxPort: BtcReadOnlyOkxPort = {
+      hasCredentials: () => true,
+      isCredentialsPermanentlyFailed: () => false,
+      resolveLiveInstrumentId: async () => 'ZEC-USD_UM_XPERP-310530',
+      getKlines: async () => [],
+      getTickerPrice: async () => Number(lastPx),
+      fetchMarketIntelligenceExtras: async () => ({
+        openInterestUSD: 15_000_000,
+        fundingRatePct: 0.01,
+        nextFundingRatePct: 0.01,
+        orderBookImbalance: 0,
+        orderBookDepthUSD: 300_000,
+        spreadBps: 2,
+      }),
+      getNativeContractGridBots: async (mode) =>
+        mode === 'pending'
+          ? botState === 'running'
+            ? [makeBotRaw()]
+            : []
+          : botState === 'stopped'
+          ? [makeBotRaw()]
+          : [],
+      getNativeContractGridDetails: async () => makeBotRaw(),
+      getNativeContractGridPositions: async () => [
+        { pos: exactPos, avgPx: '800', notionalUsd: exactNotional, mgnRatio: '12.5', imr: '8', mmr: '0.8' },
+      ],
+      getNativeContractGridSubOrders: async (_algoId, type) =>
+        type === 'live' ? new Array(8).fill({ ordId: '1' }) : new Array(3).fill({ ordId: '2' }),
+    };
+
+    const controlPort: XPerpTrailingControlPort = {
+      amendNativeContractGrid: async (p) => {
+        amendLog.push({ algoId: p.algoId, tpRatio: p.tpRatio, slRatio: p.slRatio });
+        if (p.tpRatio !== undefined) tpRatio = String(p.tpRatio);
+        if (p.slRatio !== undefined) slRatio = String(p.slRatio);
+        return true;
+      },
+      stopNativeContractGrid: async (p) => {
+        stopLog.push({ algoId: p.algoId, stopType: p.stopType });
+        botState = 'stopped';
+        return true;
+      },
+      closeNativeContractGridPosition: async () => true,
+      computeNativeContractGridMarginBalance: async () => ({ ok: true, maxAmt: 50 }),
+      adjustNativeContractGridMarginBalance: async (p) => {
+        marginAddLog.push(p.amt);
+        investment = String(Number(investment) + p.amt);
+        return { ok: true, code: '0' };
+      },
+      getTakerFeeRate: () => 0.0005,
+    };
+
+    const monitor = new BtcXPerpSignalMonitor(okxPort, {
+      asset: 'ZEC',
+      dataDir: dir,
+      telegramPort: {
+        isConfigured: () => true,
+        isNotificationsEnabled: () => true,
+        sendMessage: async (text) => {
+          messages.push(text);
+          return true;
+        },
+      },
+      trailingControlPort: controlPort,
+    });
+
+    // Enable full auto-management
+    monitor.updateConfig({
+      autoManagement: {
+        autoAttachTrailingTp: true,
+        defaultTrailingInitialTpPct: 5,
+        defaultTrailingPullbackPp: 1,
+        defaultTrailingReserveTpPct: 15,
+        autoBreakEvenLock: true,
+        breakEvenActivatePct: 2.5,
+        breakEvenFloorPct: 0.5,
+        autoTightenSlOnRisk: true,
+        adaptiveTightSlPct: 2.0,
+        autoExitOnCriticalIpi: true,
+        emergencyExitConfirmations: 2,
+        emergencyMinLossPct: 1.5,
+        autoAddMarginOnLiqRisk: true,
+        liqGuardMinDistPct: 12,
+        autoMarginAddStepUSD: 10,
+        maxAutoMarginAddTotalUSD: 25,
+      },
+    });
+    eq(monitor.getFullStatus().readOnlyGuaranteed, false, 'readOnlyGuaranteed reflects enabled autoManagement');
+
+    // Sync 1: enriches exact positions & orders, and auto-attaches Trailing TP + raises reserve TP to 15%
+    const s1 = await monitor.syncMonitoredBots();
+    const b1 = s1.activeBots[0];
+    eq(b1.exactPosContracts, 0.5, 'enriches exactPosContracts from OKX grid/positions');
+    eq(b1.exactNotionalUSD, 40, 'enriches exactNotionalUSD from OKX grid/positions');
+    eq(b1.liveGridOrderCount, 8, 'enriches liveGridOrderCount from sub-orders');
+    eq(b1.filledGridOrderCount, 3, 'enriches filledGridOrderCount from sub-orders');
+    eq(b1.inventoryAdvisory?.estimationMode, 'EXACT_OKX_POSITIONS', 'IA-ASG upgrades to EXACT_OKX_POSITIONS');
+    eq(b1.trailingTp?.enabled, true, 'autoAttachTrailingTp activates Trailing TP automatically');
+    eq(b1.trailingTp?.reserveTpPct, 15, 'autoAttachTrailingTp sets reserve TP to 15%');
+    eq(amendLog[0].tpRatio, 0.15, 'amends OKX reserve tpRatio to 0.15');
+
+    // Manual disable of Trailing TP MUST prevent auto-reattach on subsequent syncs
+    const disRes = await monitor.configureBotTrailingTp({ algoId, enabled: false });
+    eq(disRes.success, true, 'disables Trailing TP manually');
+    const sAfterDisable = await monitor.syncMonitoredBots();
+    eq(sAfterDisable.activeBots[0].trailingTp, undefined, 'respects manual opt-out and does not re-attach Trailing TP');
+
+    // Break-Even Lock: climb to +2.8% net (2.8 - ~0.15 exit buffer) -> arms Break-Even, then drop to +0.3% -> closes bot
+    totalPnl = '0.58'; // +2.90% gross on $20 -> ~+2.75% net >= 2.5%
+    gridProfit = '0.58';
+    const sBeArm = await monitor.syncMonitoredBots();
+    eq(sBeArm.activeBots[0].autoProtection?.breakEvenArmed, true, 'arms Break-Even Lock once net PnL >= +2.5%');
+
+    totalPnl = '0.06'; // +0.30% gross <= +0.50% floor
+    gridProfit = '0.58';
+    floatProfit = '-0.52';
+    await monitor.syncMonitoredBots();
+    eq(stopLog.length, 1, 'Break-Even Lock closes bot when net PnL falls back to +0.5% floor');
+
+    // Bot #2: test Liquidation Guard, Adaptive SL Tighten, manual controlActiveBot, and 2-cycle Critical IPI Auto-Exit
+    algoId = '4159407545976885249';
+    botState = 'running';
+    lastPx = '800';
+    totalPnl = '-0.30'; // -1.5% on $20
+    floatProfit = '-0.60';
+    gridProfit = '0.30';
+    slRatio = '0.05'; // 5% SL initially -> > 2.0% adaptive target
+    liqPx = '745'; // (800 - 745) / 800 = 6.9% -> < 12% guard AND < 8% CRITICAL IPI
+    actualLever = '4.8';
+    exactNotional = '96';
+    const sLiq = await monitor.syncMonitoredBots();
+    ok(marginAddLog.length === 1 && marginAddLog[0] === 10, 'Liquidation Guard auto-adds +$10 margin when liq distance < 12%');
+    eq(sLiq.activeBots[0].autoProtection?.adaptiveSlTightened, true, 'Adaptive SL Tighten reduces SL to 2.0% on CRITICAL/RECENTER risk');
+    ok(amendLog.some((a) => a.algoId === algoId && a.slRatio === 0.02), 'sent slRatio=0.02 via amendNativeContractGrid');
+
+    // 2nd consecutive CRITICAL cycle (loss deepens to -1.83% on $30 margin) triggers emergency auto-exit
+    totalPnl = '-0.55';
+    floatProfit = '-0.85';
+    await monitor.syncMonitoredBots();
+    eq(stopLog.length, 2, 'Emergency auto-exit stops bot after 2 consecutive CRITICAL IPI confirmations');
+
+    // Bot #3: manual controlActiveBot (amend_tp_sl, add_margin, stop)
+    algoId = '4159407545976885250';
+    botState = 'running';
+    liqPx = '435.3';
+    totalPnl = '0.0';
+    floatProfit = '0.0';
+    exactNotional = '20';
+    await monitor.syncMonitoredBots();
+
+    const ctrlAmend = await monitor.controlActiveBot({
+      algoId,
+      action: 'amend_tp_sl',
+      tpMarginPct: 8,
+      slMarginPct: 3,
+    });
+    eq(ctrlAmend.success, true, 'controlActiveBot amend_tp_sl succeeds');
+    ok(amendLog.some((a) => a.algoId === algoId && a.tpRatio === 0.08 && a.slRatio === 0.03), 'sent exact tpRatio 0.08 & slRatio 0.03');
+
+    const ctrlMargin = await monitor.controlActiveBot({
+      algoId,
+      action: 'add_margin',
+      addMarginUSD: 5,
+    });
+    eq(ctrlMargin.success, true, 'controlActiveBot add_margin succeeds');
+    eq(marginAddLog[marginAddLog.length - 1], 5, 'manual margin add calls adjustNativeContractGridMarginBalance(5)');
+
+    const ctrlStop = await monitor.controlActiveBot({
+      algoId,
+      action: 'stop',
+      stopType: '1',
+    });
+    eq(ctrlStop.success, true, 'controlActiveBot stop succeeds');
+    eq(stopLog[stopLog.length - 1].stopType, '1', 'manual stop invokes stopNativeContractGrid stopType=1');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
 const run = async (): Promise<void> => {
