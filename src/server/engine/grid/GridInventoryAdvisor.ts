@@ -348,8 +348,8 @@ export function evaluateNativeBotInventoryAdvisory(params: {
   const rpiComponent = market.rapidRpiWithdrawal ? 0.20 : 0;
 
   const atAdverseBandEdge =
-    bot.limitStatus === 'OUT_LOW' ||
-    bot.limitStatus === 'OUT_HIGH' ||
+    (bot.limitStatus === 'OUT_LOW' && (inferredInventorySide !== 'SHORT' || bot.floatProfitUSD < 0)) ||
+    (bot.limitStatus === 'OUT_HIGH' && (inferredInventorySide !== 'LONG' || bot.floatProfitUSD < 0)) ||
     (bot.bandPositionPct !== null &&
       ((inferredInventorySide === 'LONG' && bot.bandPositionPct <= 15 && unpairedVelocityPctPerHour < 0) ||
         (inferredInventorySide === 'SHORT' && bot.bandPositionPct >= 85 && unpairedVelocityPctPerHour < 0)));
@@ -452,6 +452,10 @@ export function evaluateNativeBotInventoryAdvisory(params: {
     bot.limitStatus === 'OUT_HIGH' ||
     (bot.totalPnlUSD < 0 && Math.abs(bot.floatProfitUSD) >= 0.02 * marginUSD);
 
+  const counterTrendTwoGridsActivated =
+    Boolean(bot.isCounterTrendShift) &&
+    ((bot.counterTrendGrids ?? bot.rangeShiftGrids ?? bot.rangeShiftCount ?? 0) >= 1.85 ||
+      (bot.rangeShiftCount ?? 0) >= 2);
   let targetAction: XPerpInventoryAction = 'KEEP RUNNING';
   if (ipi >= IA_ASG_THRESHOLDS.criticalIpi || nearLiq || nearSlTrigger) {
     targetAction = 'CRITICAL — REVIEW EXIT';
@@ -462,7 +466,7 @@ export function evaluateNativeBotInventoryAdvisory(params: {
   ) {
     targetAction = 'PREPARE MANUAL RECENTERING';
   } else if (
-    (bot.isCounterTrendShift &&
+    (counterTrendTwoGridsActivated &&
       (ipi >= IA_ASG_THRESHOLDS.watchIpi || bot.floatProfitUSD <= -0.015 * marginUSD)) ||
     (ipi >= IA_ASG_THRESHOLDS.stopTrailingIpi && (aAdv >= 0.45 || isCounterTrendAccumulation))
   ) {

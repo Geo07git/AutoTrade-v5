@@ -1951,6 +1951,11 @@ export interface XPerpAttributionRecord {
   fundingFeeUSD: number;
   arbitrageNum: number;
   closeReasonLabel?: string;
+  trailingTp?: XPerpTrailingTpState;
+  rangeShiftCount?: number;
+  rangeShiftDirection?: 'UP' | 'DOWN' | 'BOTH';
+  previousMinPx?: number;
+  previousMaxPx?: number;
   entryContext?: XPerpBotEntryContext;
 }
 
@@ -2188,6 +2193,9 @@ export interface BtcMonitoredBot {
     gridStepUSD: number;
   };
   rangeShiftCount?: number;
+  rangeShiftGrids?: number;
+  counterTrendGrids?: number;
+  bandWidenedCount?: number;
   lastRangeShiftAt?: number;
   previousMinPx?: number;
   previousMaxPx?: number;

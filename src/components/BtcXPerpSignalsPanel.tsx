@@ -46,6 +46,7 @@ import {
   Square,
   TrendingDown,
   TrendingUp,
+  Zap,
 } from 'lucide-react';
 
 interface BtcXPerpSignalsPanelProps {
@@ -672,8 +673,10 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
         'Creat_UTC',
         'Inchis_UTC',
         'Durata_Ore',
-        'Min_Px_USD',
-        'Max_Px_USD',
+        'Initial_Min_Px_USD',
+        'Initial_Max_Px_USD',
+        'Final_Min_Px_USD',
+        'Final_Max_Px_USD',
         'Nr_Grile',
         'Levier',
         'Marja_Investita_USD',
@@ -684,10 +687,15 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
         'Total_PnL_USD',
         'Total_PnL_Pct',
         'Arbitraje',
-        'Trailing_TP_Armat_Pct',
+        'Trailing_TP_Status',
+        'Trailing_TP_Start_Pct',
+        'Trailing_TP_Peak_Pct',
+        'Trailing_TP_Floor_Pct',
         'Trailing_TP_Pullback_Pp',
         'Trailing_TP_Rezerva_Pct',
         'Trailing_Shift_Count',
+        'Trailing_Shift_Direction',
+        'BreakEven_Armed',
         'Regim_Piata',
         'Regim_Volatilitate',
         'Scor_Final',
@@ -705,6 +713,8 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
         fmtTs(bot.cTime),
         fmtTs(bot.uTime),
         holdHours,
+        String(bot.previousMinPx ?? ''),
+        String(bot.previousMaxPx ?? ''),
         String(bot.minPx || ''),
         String(bot.maxPx || ''),
         String(bot.gridNum || ''),
@@ -717,10 +727,15 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
         String(bot.totalPnlUSD || ''),
         String(bot.totalPnlPct || ''),
         String(bot.arbitrageNum || 0),
+        bot.trailingTp?.status || '',
         String(bot.trailingTp?.initialTpPct ?? ''),
+        String(bot.trailingTp?.peakPnlPct ?? ''),
+        String(bot.trailingTp?.floorPnlPct ?? ''),
         String(bot.trailingTp?.pullbackPp ?? ''),
         String(bot.trailingTp?.reserveTpPct ?? ''),
         String(bot.rangeShiftCount ?? 0),
+        bot.rangeShiftDirection || '',
+        bot.autoProtection?.breakEvenArmed ? 'YES' : 'NO',
         bot.entryContext?.marketRegime || '',
         bot.entryContext?.volatilityRegime || '',
         String(bot.entryContext?.finalScore ?? ''),
@@ -3370,7 +3385,21 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                     {closedBots.map((b: BtcMonitoredBot) => (
                       <tr
                         key={b.algoId}
-                        onClick={() => setSelectedClosedBot(b)}
+                        onClick={() => {
+                          const matchingArchived = (status?.attributionRecords || []).find((r: any) => r.algoId === b.algoId);
+                          setSelectedClosedBot({
+                            ...b,
+                            closeReasonLabel: (matchingArchived?.closeReasonLabel && !matchingArchived.closeReasonLabel.startsWith('Închidere manuală') && b.closeReasonLabel?.startsWith('Închidere manuală'))
+                              ? matchingArchived.closeReasonLabel
+                              : (b.closeReasonLabel || matchingArchived?.closeReasonLabel),
+                            trailingTp: b.trailingTp || matchingArchived?.trailingTp,
+                            rangeShiftCount: b.rangeShiftCount ?? matchingArchived?.rangeShiftCount,
+                            rangeShiftDirection: b.rangeShiftDirection || matchingArchived?.rangeShiftDirection,
+                            previousMinPx: b.previousMinPx ?? matchingArchived?.previousMinPx,
+                            previousMaxPx: b.previousMaxPx ?? matchingArchived?.previousMaxPx,
+                            entryContext: b.entryContext || matchingArchived?.entryContext,
+                          });
+                        }}
                         className="hover:bg-zinc-900/80 cursor-pointer"
                         title="Click pentru detalii complete"
                       >
@@ -3578,7 +3607,18 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                             onClick={() => {
                               const found = closedBots.find((cb) => cb.algoId === r.algoId);
                               if (found) {
-                                setSelectedClosedBot(found);
+                                setSelectedClosedBot({
+                                  ...found,
+                                  closeReasonLabel: (r.closeReasonLabel && !r.closeReasonLabel.startsWith('Închidere manuală') && found.closeReasonLabel?.startsWith('Închidere manuală'))
+                                    ? r.closeReasonLabel
+                                    : (found.closeReasonLabel || r.closeReasonLabel),
+                                  trailingTp: found.trailingTp || r.trailingTp,
+                                  rangeShiftCount: found.rangeShiftCount ?? r.rangeShiftCount,
+                                  rangeShiftDirection: found.rangeShiftDirection || r.rangeShiftDirection,
+                                  previousMinPx: found.previousMinPx ?? r.previousMinPx,
+                                  previousMaxPx: found.previousMaxPx ?? r.previousMaxPx,
+                                  entryContext: found.entryContext || r.entryContext,
+                                });
                               } else {
                                 setSelectedClosedBot({
                                   algoId: r.algoId,
@@ -3600,6 +3640,11 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                                   fundingFeeUSD: r.fundingFeeUSD,
                                   arbitrageNum: r.arbitrageNum,
                                   closeReasonLabel: r.closeReasonLabel,
+                                  trailingTp: r.trailingTp,
+                                  rangeShiftCount: r.rangeShiftCount,
+                                  rangeShiftDirection: r.rangeShiftDirection,
+                                  previousMinPx: r.previousMinPx,
+                                  previousMaxPx: r.previousMaxPx,
                                   entryContext: r.entryContext,
                                 } as any);
                               }
@@ -4012,19 +4057,116 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
               </div>
             </div>
 
-            <div className="bg-black/60 border border-zinc-800 rounded p-3 space-y-1.5">
-              <div className="font-bold text-amber-400 text-xs">Motiv și Cauză Închidere Detectată</div>
-              <div className="text-zinc-200 text-xs">
-                {selectedClosedBot.closeReasonLabel || selectedClosedBot.state || 'Închidere normală sau manuală OKX'}
+            <div className="bg-black/60 border border-zinc-800 rounded p-3.5 space-y-3 font-mono">
+              <div>
+                <div className="font-bold text-amber-400 text-xs uppercase tracking-wide flex items-center justify-between">
+                  <span>Motiv și Cauză Închidere Detectată</span>
+                  {selectedClosedBot.cancelType && (
+                    <span className="text-[10px] text-zinc-500 font-normal">
+                      cancelType: {selectedClosedBot.cancelType}
+                    </span>
+                  )}
+                </div>
+                <div className="text-sm font-semibold text-white mt-1">
+                  {selectedClosedBot.closeReasonLabel || selectedClosedBot.state || 'Închidere normală sau manuală OKX'}
+                </div>
               </div>
+
               {selectedClosedBot.trailingTp && (
-                <div className="text-[11px] text-cyan-300 font-mono mt-1">
-                  ⚡ Trailing TP Config: Armat la +{selectedClosedBot.trailingTp.initialTpPct}%, Retragere {selectedClosedBot.trailingTp.pullbackPp} pp, Rezervă TP +{selectedClosedBot.trailingTp.reserveTpPct}% (Status: {selectedClosedBot.trailingTp.status})
+                <div className="bg-cyan-950/30 border border-cyan-800/40 rounded p-2.5 space-y-1.5 text-[11px]">
+                  <div className="flex items-center justify-between text-cyan-300 font-bold">
+                    <span className="flex items-center gap-1.5">
+                      <Zap className="w-3.5 h-3.5 text-cyan-400" />
+                      <span>Trailing Take Profit TB5</span>
+                    </span>
+                    <span className={`px-1.5 py-0.5 rounded text-[10px] uppercase font-black ${
+                      selectedClosedBot.trailingTp.status === 'CLOSED'
+                        ? 'bg-emerald-900/60 text-emerald-300 border border-emerald-700/50'
+                        : selectedClosedBot.trailingTp.status === 'ARMED'
+                        ? 'bg-amber-900/60 text-amber-300 border border-amber-700/50'
+                        : 'bg-zinc-800 text-zinc-300'
+                    }`}>
+                      Status: {selectedClosedBot.trailingTp.status}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1 text-zinc-300 text-[10px]">
+                    <div>
+                      <div className="text-zinc-500">Prag Pornire:</div>
+                      <div className="font-bold text-white">+{selectedClosedBot.trailingTp.initialTpPct}%</div>
+                    </div>
+                    <div>
+                      <div className="text-zinc-500">Vârf Atins (Peak):</div>
+                      <div className="font-bold text-amber-300">
+                        {selectedClosedBot.trailingTp.peakPnlPct !== null && selectedClosedBot.trailingTp.peakPnlPct !== undefined
+                          ? `+${Number(selectedClosedBot.trailingTp.peakPnlPct).toFixed(2)}%`
+                          : '—'}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-zinc-500">Prag Ieșire (Floor):</div>
+                      <div className="font-bold text-emerald-300">
+                        {selectedClosedBot.trailingTp.floorPnlPct !== null && selectedClosedBot.trailingTp.floorPnlPct !== undefined
+                          ? `+${Number(selectedClosedBot.trailingTp.floorPnlPct).toFixed(2)}%`
+                          : '—'}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-zinc-500">Retragere Permisă:</div>
+                      <div className="font-bold text-white">{selectedClosedBot.trailingTp.pullbackPp} pp</div>
+                    </div>
+                  </div>
+                  <div className="text-[10px] text-zinc-400 pt-0.5 flex items-center justify-between">
+                    <span>Rezervă Venue OKX: +{selectedClosedBot.trailingTp.reserveTpPct}%</span>
+                    <span>PnL Net la Ieșire: {Number(selectedClosedBot.totalPnlPct || 0) >= 0 ? '+' : ''}{Number(selectedClosedBot.totalPnlPct || 0).toFixed(2)}%</span>
+                  </div>
                 </div>
               )}
+
               {typeof selectedClosedBot.rangeShiftCount === 'number' && selectedClosedBot.rangeShiftCount > 0 && (
-                <div className="text-[11px] text-amber-300 font-mono">
-                  🔄 Trailing Up/Down activat: de {selectedClosedBot.rangeShiftCount} ori (Ultima direcție: {selectedClosedBot.rangeShiftDirection || 'N/A'})
+                <div className="bg-amber-950/20 border border-amber-800/40 rounded p-2.5 space-y-1.5 text-[11px]">
+                  <div className="flex items-center justify-between text-amber-300 font-bold">
+                    <span className="flex items-center gap-1.5">
+                      <RefreshCw className="w-3.5 h-3.5 text-amber-400" />
+                      <span>Trailing Up/Down (Deplasare Interval Grilă)</span>
+                    </span>
+                    <span className="px-1.5 py-0.5 rounded text-[10px] uppercase font-bold bg-amber-900/50 text-amber-300 border border-amber-700/50">
+                      {selectedClosedBot.rangeShiftCount} Deplasări
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 pt-1 text-zinc-300 text-[10px]">
+                    <div>
+                      <div className="text-zinc-500">Ultima Direcție:</div>
+                      <div className="font-bold text-amber-400">{selectedClosedBot.rangeShiftDirection || 'N/A'}</div>
+                    </div>
+                    <div>
+                      <div className="text-zinc-500">Interval Inițial:</div>
+                      <div className="font-bold text-zinc-300">
+                        {selectedClosedBot.previousMinPx && selectedClosedBot.previousMaxPx
+                          ? `$${selectedClosedBot.previousMinPx} – $${selectedClosedBot.previousMaxPx}`
+                          : '—'}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-zinc-500">Interval Final:</div>
+                      <div className="font-bold text-white">
+                        {selectedClosedBot.minPx && selectedClosedBot.maxPx
+                          ? `$${selectedClosedBot.minPx} – $${selectedClosedBot.maxPx}`
+                          : '—'}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {selectedClosedBot.autoProtection?.breakEvenArmed && (
+                <div className="bg-blue-950/20 border border-blue-800/40 rounded p-2 text-[11px] flex items-center justify-between text-blue-300">
+                  <span className="flex items-center gap-1.5">
+                    <ShieldCheck className="w-3.5 h-3.5 text-blue-400" />
+                    <span>Break-Even Auto-Protect: ARMAT</span>
+                  </span>
+                  <span className="font-bold text-white">
+                    Garantat min +{selectedClosedBot.autoProtection.breakEvenFloorPct ?? 0.5}% net
+                  </span>
                 </div>
               )}
             </div>

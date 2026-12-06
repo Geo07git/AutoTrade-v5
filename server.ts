@@ -1227,8 +1227,10 @@ async function startServer() {
           'Motiv_Oprire',
           'Creat_UTC',
           'Inchis_UTC',
-          'Min_Px_USD',
-          'Max_Px_USD',
+          'Initial_Min_Px_USD',
+          'Initial_Max_Px_USD',
+          'Final_Min_Px_USD',
+          'Final_Max_Px_USD',
           'Nr_Grile',
           'Marja_Investita_USDT',
           'Levier',
@@ -1237,6 +1239,11 @@ async function startServer() {
           'Total_PnL_USDT',
           'Total_PnL_Pct',
           'Arbitraje',
+          'Trailing_TP_Status',
+          'Trailing_TP_Peak_Pct',
+          'Trailing_TP_Floor_Pct',
+          'Trailing_Shift_Count',
+          'Trailing_Shift_Direction',
         ];
         rows = closed.map((b) => [
           b.algoId,
@@ -1246,6 +1253,8 @@ async function startServer() {
           b.closeReasonLabel || '',
           fmtTs(b.cTime),
           fmtTs(b.uTime),
+          String(b.previousMinPx ?? ''),
+          String(b.previousMaxPx ?? ''),
           String(b.minPx),
           String(b.maxPx),
           String(b.gridNum),
@@ -1256,6 +1265,11 @@ async function startServer() {
           String(b.totalPnlUSD),
           String(b.totalPnlPct),
           String(b.arbitrageNum),
+          b.trailingTp?.status || '',
+          String(b.trailingTp?.peakPnlPct ?? ''),
+          String(b.trailingTp?.floorPnlPct ?? ''),
+          String(b.rangeShiftCount ?? 0),
+          b.rangeShiftDirection || '',
         ]);
         filename = `native_grid_bots_${new Date().toISOString().slice(0, 10)}.csv`;
       } else if (dataset === 'attribution' || dataset === 'attribution_archive') {
@@ -1278,6 +1292,11 @@ async function startServer() {
           'Scor_Final',
           'ADX_1H',
           'Chop_1H',
+          'Trailing_TP_Status',
+          'Trailing_TP_Peak_Pct',
+          'Trailing_TP_Floor_Pct',
+          'Trailing_Shift_Count',
+          'Trailing_Shift_Direction',
           'Motiv_Inchidere',
         ];
         rows = archive.map((r) => [
@@ -1298,6 +1317,11 @@ async function startServer() {
           String(r.entryContext?.finalScore ?? ''),
           String(r.entryContext?.adx1h ?? ''),
           String(r.entryContext?.choppiness1h ?? ''),
+          r.trailingTp?.status || '',
+          String(r.trailingTp?.peakPnlPct ?? ''),
+          String(r.trailingTp?.floorPnlPct ?? ''),
+          String(r.rangeShiftCount ?? 0),
+          r.rangeShiftDirection || '',
           r.closeReasonLabel || '',
         ]);
         filename = `attribution_archive_${new Date().toISOString().slice(0, 10)}.csv`;

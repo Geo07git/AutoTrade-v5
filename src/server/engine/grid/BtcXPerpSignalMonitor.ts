@@ -418,6 +418,11 @@ interface PersistedBtcSignalsState {
       minPx: number;
       maxPx: number;
       shiftCount: number;
+      shiftedGrids?: number;
+      counterTrendShiftCount?: number;
+      counterTrendGrids?: number;
+      bandWidenedCount?: number;
+      lastBandWidenedAt?: number;
       lastShiftAt?: number;
       prevMinPx?: number;
       prevMaxPx?: number;
@@ -2614,29 +2619,40 @@ export class BtcXPerpSignalMonitor {
           )
         : 0;
 
-    const trailingState = this.state.botTrailingTpStates?.[algoId];
+    const trailingState = this.state.botTrailingTpStates?.[algoId] || raw.trailingTp;
+    const protectState = this.state.botAutoProtectStates?.[algoId] || raw.autoProtection;
     const cancelType = raw.cancelType ? String(raw.cancelType) : undefined;
-    let closeReasonLabel: string | undefined;
+    let closeReasonLabel: string | undefined = raw.closeReasonLabel;
     if (state === 'stopped' || state === 'no_close_position') {
       const ct = (cancelType || '').toLowerCase();
-      if (trailingState?.status === 'CLOSED') {
-        closeReasonLabel = 'Trailing TP declanșat (TB5)';
-      } else if (ct.includes('tp') || ct === '2' || (tpMarginPct && totalPnlPct >= tpMarginPct * 0.9)) {
-        closeReasonLabel = 'Take Profit atins (OKX)';
-      } else if (
-        ct.includes('sl') ||
-        ct === '3' ||
-        (slMarginPct && totalPnlPct <= -slMarginPct * 0.9)
-      ) {
-        closeReasonLabel = 'Stop Loss atins (OKX)';
-      } else if (ct === '1' || ct.includes('manual')) {
-        closeReasonLabel = 'Închidere manuală (OKX)';
-      } else if (state === 'no_close_position') {
-        closeReasonLabel = 'Oprit (poziție păstrată pe OKX)';
-      } else {
-        closeReasonLabel = cancelType
-          ? `Închis pe OKX (cod ${cancelType})`
-          : 'Oprit / Închis pe OKX';
+      if (!closeReasonLabel || closeReasonLabel === 'Închidere manuală (OKX)' || closeReasonLabel === 'Oprit / Închis pe OKX' || closeReasonLabel.startsWith('Închis pe OKX (cod')) {
+        if (trailingState?.status === 'CLOSED') {
+          const peak = trailingState.peakPnlPct !== null && trailingState.peakPnlPct !== undefined ? ` (Peak +${trailingState.peakPnlPct.toFixed(2)}%)` : '';
+          const floor = trailingState.floorPnlPct !== null && trailingState.floorPnlPct !== undefined ? ` · Prag ieșire +${trailingState.floorPnlPct.toFixed(2)}%` : '';
+          closeReasonLabel = `Trailing TP declanșat${peak}${floor} · Retragere ${trailingState.pullbackPp ?? 1} pp (TB5)`;
+        } else if (protectState?.lastAutoAction && protectState.lastAutoAction.includes('Break-Even declanșat')) {
+          closeReasonLabel = protectState.lastAutoAction;
+        } else if (protectState?.lastAutoAction && protectState.lastAutoAction.includes('Ieșire de urgență')) {
+          closeReasonLabel = protectState.lastAutoAction;
+        } else if (ct.includes('tp') || ct === '2' || (tpMarginPct && totalPnlPct >= tpMarginPct * 0.9)) {
+          closeReasonLabel = `Take Profit atins pe OKX (+${tpMarginPct || totalPnlPct.toFixed(2)}%)`;
+        } else if (ct.includes('sl') || ct === '3' || (slMarginPct && totalPnlPct <= -slMarginPct * 0.9)) {
+          closeReasonLabel = `Stop Loss atins pe OKX (-${slMarginPct || Math.abs(totalPnlPct).toFixed(2)}%)`;
+        } else if (trailingState?.status === 'ARMED') {
+          const peak = trailingState.peakPnlPct !== null && trailingState.peakPnlPct !== undefined ? `+${trailingState.peakPnlPct.toFixed(2)}%` : `+${trailingState.initialTpPct}%`;
+          const floor = trailingState.floorPnlPct !== null && trailingState.floorPnlPct !== undefined ? `+${trailingState.floorPnlPct.toFixed(2)}%` : '';
+          closeReasonLabel = `Închis pe OKX cu Trailing TP ARMAT la ${peak}${floor ? ` (Prag ${floor}, retragere ${trailingState.pullbackPp ?? 1} pp)` : ''} · PnL final ${totalPnlPct >= 0 ? '+' : ''}${totalPnlPct.toFixed(2)}%`;
+        } else if (protectState?.breakEvenArmed) {
+          closeReasonLabel = `Închis pe OKX cu Break-Even ARMAT (Prag +${protectState.breakEvenFloorPct ?? 0.5}%) · PnL final ${totalPnlPct >= 0 ? '+' : ''}${totalPnlPct.toFixed(2)}%`;
+        } else if (ct === '1' || ct.includes('manual')) {
+          closeReasonLabel = `Închidere manuală / API pe OKX (cancelType 1 · PnL ${totalPnlPct >= 0 ? '+' : ''}${totalPnlPct.toFixed(2)}%)`;
+        } else if (state === 'no_close_position') {
+          closeReasonLabel = 'Oprit fără închidere poziție pe OKX';
+        } else if (cancelType) {
+          closeReasonLabel = `Închis pe OKX (cod ${cancelType} · PnL ${totalPnlPct >= 0 ? '+' : ''}${totalPnlPct.toFixed(2)}%)`;
+        } else {
+          closeReasonLabel = `Oprit / Închis pe OKX (PnL ${totalPnlPct >= 0 ? '+' : ''}${totalPnlPct.toFixed(2)}%)`;
+        }
       }
     }
 
@@ -2681,13 +2697,101 @@ export class BtcXPerpSignalMonitor {
       bandPositionPct,
       tpProgressPct,
       slProgressPct,
-      trailingTp: trailingState ? { ...trailingState } : undefined,
-      autoProtection: this.state.botAutoProtectStates?.[algoId]
-        ? { ...this.state.botAutoProtectStates[algoId] }
+      trailingTp: trailingState ? { ...trailingState } : raw.trailingTp ? { ...raw.trailingTp } : undefined,
+      autoProtection: (this.state.botAutoProtectStates?.[algoId] || raw.autoProtection)
+        ? { ...(this.state.botAutoProtectStates?.[algoId] || raw.autoProtection) }
         : undefined,
+      rangeShiftCount: this.state.botRangeHistory?.[algoId]?.shiftCount ?? raw.rangeShiftCount,
+      rangeShiftGrids: this.state.botRangeHistory?.[algoId]?.shiftedGrids ?? raw.rangeShiftGrids,
+      counterTrendGrids: this.state.botRangeHistory?.[algoId]?.counterTrendGrids ?? raw.counterTrendGrids,
+      bandWidenedCount: this.state.botRangeHistory?.[algoId]?.bandWidenedCount ?? raw.bandWidenedCount,
+      rangeShiftDirection: this.state.botRangeHistory?.[algoId]?.shiftDirection ?? raw.rangeShiftDirection,
+      previousMinPx: this.state.botRangeHistory?.[algoId]?.prevMinPx ?? raw.previousMinPx,
+      previousMaxPx: this.state.botRangeHistory?.[algoId]?.prevMaxPx ?? raw.previousMaxPx,
       cTime: parseInt(raw.cTime || String(Date.now()), 10) || Date.now(),
       uTime: parseInt(raw.uTime || String(Date.now()), 10) || Date.now(),
     };
+  }
+
+  private enrichClosedBotMetadata(bot: BtcMonitoredBot): BtcMonitoredBot {
+    const algoId = bot.algoId;
+    const archived = this.state.attributionArchive?.find((r) => r.algoId === algoId);
+
+    if (!bot.trailingTp) {
+      const liveTrailing = this.state.botTrailingTpStates?.[algoId];
+      if (liveTrailing) {
+        bot.trailingTp = { ...liveTrailing };
+      } else if (archived?.trailingTp) {
+        bot.trailingTp = { ...archived.trailingTp };
+      }
+    }
+    const rangeHist = this.state.botRangeHistory?.[algoId];
+    if (rangeHist) {
+      if (bot.rangeShiftCount === undefined) bot.rangeShiftCount = rangeHist.shiftCount;
+      if (bot.rangeShiftDirection === undefined) bot.rangeShiftDirection = rangeHist.shiftDirection;
+      if (bot.previousMinPx === undefined) bot.previousMinPx = rangeHist.prevMinPx;
+      if (bot.previousMaxPx === undefined) bot.previousMaxPx = rangeHist.prevMaxPx;
+    } else if (archived) {
+      if (bot.rangeShiftCount === undefined && archived.rangeShiftCount !== undefined) bot.rangeShiftCount = archived.rangeShiftCount;
+      if (bot.rangeShiftDirection === undefined && archived.rangeShiftDirection !== undefined) bot.rangeShiftDirection = archived.rangeShiftDirection;
+      if (bot.previousMinPx === undefined && archived.previousMinPx !== undefined) bot.previousMinPx = archived.previousMinPx;
+      if (bot.previousMaxPx === undefined && archived.previousMaxPx !== undefined) bot.previousMaxPx = archived.previousMaxPx;
+    }
+    if (!bot.autoProtection) {
+      const autoProt = this.state.botAutoProtectStates?.[algoId];
+      if (autoProt) {
+        bot.autoProtection = { ...autoProt };
+      }
+    }
+
+    const trailing = bot.trailingTp;
+    const protect = bot.autoProtection;
+    const ct = String(bot.cancelType || '').toLowerCase();
+    const tpMarginPct = bot.tpMarginPct || (bot.tpRatio ? bot.tpRatio * 100 : undefined);
+    const slMarginPct = bot.slMarginPct || (bot.slRatio ? bot.slRatio * 100 : undefined);
+    const totalPnlPct = bot.totalPnlPct || 0;
+
+    const isGenericReason =
+      !bot.closeReasonLabel ||
+      bot.closeReasonLabel === 'Închidere manuală (OKX)' ||
+      bot.closeReasonLabel === 'Oprit / Închis pe OKX' ||
+      bot.closeReasonLabel.startsWith('Închis pe OKX (cod') ||
+      bot.closeReasonLabel.startsWith('Închidere manuală') ||
+      bot.closeReasonLabel.includes('cancelType 1');
+
+    if (isGenericReason) {
+      if (archived?.closeReasonLabel && !archived.closeReasonLabel.startsWith('Închidere manuală') && !archived.closeReasonLabel.startsWith('Oprit / Închis pe OKX')) {
+        bot.closeReasonLabel = archived.closeReasonLabel;
+      } else if (trailing?.status === 'CLOSED') {
+        const peak = trailing.peakPnlPct !== null && trailing.peakPnlPct !== undefined ? ` (Peak +${trailing.peakPnlPct.toFixed(2)}%)` : '';
+        const floor = trailing.floorPnlPct !== null && trailing.floorPnlPct !== undefined ? ` · Prag ieșire +${trailing.floorPnlPct.toFixed(2)}%` : '';
+        bot.closeReasonLabel = `Trailing TP declanșat${peak}${floor} · Retragere ${trailing.pullbackPp ?? 1} pp (TB5)`;
+      } else if (protect?.lastAutoAction && protect.lastAutoAction.includes('Break-Even declanșat')) {
+        bot.closeReasonLabel = protect.lastAutoAction;
+      } else if (protect?.lastAutoAction && protect.lastAutoAction.includes('Ieșire de urgență')) {
+        bot.closeReasonLabel = protect.lastAutoAction;
+      } else if (ct.includes('tp') || ct === '2' || (tpMarginPct && totalPnlPct >= tpMarginPct * 0.9)) {
+        bot.closeReasonLabel = `Take Profit atins pe OKX (+${tpMarginPct || totalPnlPct.toFixed(2)}%)`;
+      } else if (ct.includes('sl') || ct === '3' || (slMarginPct && totalPnlPct <= -slMarginPct * 0.9)) {
+        bot.closeReasonLabel = `Stop Loss atins pe OKX (-${slMarginPct || Math.abs(totalPnlPct).toFixed(2)}%)`;
+      } else if (trailing?.status === 'ARMED') {
+        const peak = trailing.peakPnlPct !== null && trailing.peakPnlPct !== undefined ? `+${trailing.peakPnlPct.toFixed(2)}%` : `+${trailing.initialTpPct}%`;
+        const floor = trailing.floorPnlPct !== null && trailing.floorPnlPct !== undefined ? `+${trailing.floorPnlPct.toFixed(2)}%` : '';
+        bot.closeReasonLabel = `Închis pe OKX cu Trailing TP ARMAT la ${peak}${floor ? ` (Prag ${floor}, retragere ${trailing.pullbackPp ?? 1} pp)` : ''} · PnL final ${totalPnlPct >= 0 ? '+' : ''}${totalPnlPct.toFixed(2)}%`;
+      } else if (protect?.breakEvenArmed) {
+        bot.closeReasonLabel = `Închis pe OKX cu Break-Even ARMAT (Prag +${protect.breakEvenFloorPct ?? 0.5}%) · PnL final ${totalPnlPct >= 0 ? '+' : ''}${totalPnlPct.toFixed(2)}%`;
+      } else if (ct === '1' || ct.includes('manual')) {
+        bot.closeReasonLabel = `Închidere manuală / API pe OKX (cancelType 1 · PnL ${totalPnlPct >= 0 ? '+' : ''}${totalPnlPct.toFixed(2)}%)`;
+      } else if (bot.state === 'no_close_position') {
+        bot.closeReasonLabel = 'Oprit fără închidere poziție pe OKX';
+      }
+    }
+
+    if (!bot.unitEconomics) {
+      bot.unitEconomics = computeBotUnitEconomics({ bot, nowMs: bot.uTime || Date.now() });
+    }
+
+    return bot;
   }
 
   /**
@@ -2857,7 +2961,7 @@ export class BtcXPerpSignalMonitor {
           this.state.currentPrice
         );
         closedBot.confirmedClosedAt = Date.now();
-        newlyClosedBots.push(closedBot);
+        newlyClosedBots.push(this.enrichClosedBotMetadata(closedBot));
       }
 
       // Build clean recent closed bots list from history + newly confirmed closures
@@ -2866,14 +2970,16 @@ export class BtcXPerpSignalMonitor {
         closedMap.set(cb.algoId, cb);
       }
       for (const h of [...btcHistoryRaw, ...extraClosedFromTracked]) {
-        const mapped = this.mapRawBot({ ...h, state: h.state || 'stopped' }, this.state.currentPrice);
+        const mapped = this.enrichClosedBotMetadata(
+          this.mapRawBot({ ...h, state: h.state || 'stopped' }, this.state.currentPrice)
+        );
         if (!closedMap.has(mapped.algoId)) {
           closedMap.set(mapped.algoId, mapped);
         }
       }
       for (const prevClosed of this.state.recentClosedBots) {
         if (!closedMap.has(prevClosed.algoId)) {
-          closedMap.set(prevClosed.algoId, prevClosed);
+          closedMap.set(prevClosed.algoId, this.enrichClosedBotMetadata(prevClosed));
         }
       }
 
@@ -2893,7 +2999,9 @@ export class BtcXPerpSignalMonitor {
         await this.evaluateAutoProtectionForBot(bot, freshTelemetryIds.has(bot.algoId));
       }
 
-      const mergedClosedBots = Array.from(closedMap.values()).sort((a, b) => b.uTime - a.uTime);
+      const mergedClosedBots = Array.from(closedMap.values())
+        .map((cb) => this.enrichClosedBotMetadata(cb))
+        .sort((a, b) => b.uTime - a.uTime);
       for (const cb of mergedClosedBots) {
         this.recordClosedBotAttribution(cb);
       }
@@ -3219,36 +3327,101 @@ export class BtcXPerpSignalMonitor {
           shiftCount: 0,
         };
       } else {
+        const prevSpan = Math.max(eps, hist.maxPx - hist.minPx);
+        const newSpan = Math.max(eps, bot.maxPx - bot.minPx);
+        const spanDelta = newSpan - prevSpan;
         const minDelta = bot.minPx - hist.minPx;
         const maxDelta = bot.maxPx - hist.maxPx;
+        const gridStep = Math.max(eps, prevSpan / Math.max(2, bot.gridNum || 10));
+
         if (Math.abs(minDelta) > eps || Math.abs(maxDelta) > eps) {
-          let shiftDirection: 'UP' | 'DOWN' | 'BOTH' = 'BOTH';
-          if (minDelta > eps && maxDelta >= -eps) {
-            shiftDirection = 'UP';
-          } else if (maxDelta > eps && Math.abs(minDelta) <= eps) {
-            shiftDirection = 'UP';
-          } else if (minDelta < -eps && maxDelta <= eps) {
-            shiftDirection = 'DOWN';
-          } else if (maxDelta < -eps && Math.abs(minDelta) <= eps) {
-            shiftDirection = 'DOWN';
+          // A real Trailing Up/Down shift moves the band in one direction while preserving
+          // grid span (within ~35% of 1 grid step). When the operator widens the band width
+          // (upper limit increases while lower stays/drops, lower decreases while upper stays/rises,
+          // or total span expands by > 35% of a grid step), record it as band widening — NOT Trailing.
+          const isSingleEdgeOrSymmetricWidening =
+            spanDelta > eps &&
+            ((maxDelta > eps && minDelta <= eps) || (minDelta < -eps && maxDelta >= -eps));
+          const isSignificantWidthExpansion = spanDelta > gridStep * 0.35;
+          const isBandWidening = isSingleEdgeOrSymmetricWidening || isSignificantWidthExpansion;
+
+          if (isBandWidening) {
+            const gridDec = this.assetSpec.gridDecimals;
+            const prevBandStr = `$${hist.minPx.toFixed(gridDec)} – $${hist.maxPx.toFixed(gridDec)}`;
+            const newBandStr = `$${bot.minPx.toFixed(gridDec)} – $${bot.maxPx.toFixed(gridDec)}`;
+            hist.prevMinPx = hist.minPx;
+            hist.prevMaxPx = hist.maxPx;
+            hist.minPx = bot.minPx;
+            hist.maxPx = bot.maxPx;
+            hist.bandWidenedCount = (hist.bandWidenedCount || 0) + 1;
+            hist.lastBandWidenedAt = Date.now();
+            this.onAuditEvent?.(
+              'SCAN_COMPLETED',
+              `[Lățire Bandă ${this.assetSpec.asset}] Bot #${bot.algoId} (${bot.direction.toUpperCase()}) ajustare lățime interval: ${prevBandStr} -> ${newBandStr} (nu este treaptă Trailing Up/Down)`,
+              {
+                algoId: bot.algoId,
+                direction: bot.direction,
+                previousMinPx: hist.prevMinPx,
+                previousMaxPx: hist.prevMaxPx,
+                minPx: bot.minPx,
+                maxPx: bot.maxPx,
+                bandWidenedCount: hist.bandWidenedCount,
+              }
+            );
+          } else {
+            let shiftDirection: 'UP' | 'DOWN' | 'BOTH' = 'BOTH';
+            if (minDelta > eps && maxDelta >= -eps) {
+              shiftDirection = 'UP';
+            } else if (maxDelta > eps && Math.abs(minDelta) <= eps) {
+              shiftDirection = 'UP';
+            } else if (minDelta < -eps && maxDelta <= eps) {
+              shiftDirection = 'DOWN';
+            } else if (maxDelta < -eps && Math.abs(minDelta) <= eps) {
+              shiftDirection = 'DOWN';
+            }
+
+            const movedUSD =
+              shiftDirection === 'UP'
+                ? minDelta > eps && maxDelta > eps
+                  ? (minDelta + maxDelta) / 2
+                  : Math.max(0, minDelta, maxDelta)
+                : shiftDirection === 'DOWN'
+                ? minDelta < -eps && maxDelta < -eps
+                  ? (-minDelta - maxDelta) / 2
+                  : Math.max(0, -minDelta, -maxDelta)
+                : Math.max(Math.abs(minDelta), Math.abs(maxDelta));
+            const movedGrids = gridStep > 0 ? movedUSD / gridStep : 1;
+
+            const isDirectionCounterTrend =
+              (bot.direction === 'short' && (shiftDirection === 'UP' || shiftDirection === 'BOTH')) ||
+              (bot.direction === 'long' && (shiftDirection === 'DOWN' || shiftDirection === 'BOTH'));
+
+            hist.prevMinPx = hist.minPx;
+            hist.prevMaxPx = hist.maxPx;
+            hist.minPx = bot.minPx;
+            hist.maxPx = bot.maxPx;
+            hist.shiftCount += 1;
+            hist.shiftedGrids = parseFloat(((hist.shiftedGrids || 0) + movedGrids).toFixed(2));
+            if (isDirectionCounterTrend) {
+              hist.counterTrendShiftCount = (hist.counterTrendShiftCount || 0) + 1;
+              hist.counterTrendGrids = parseFloat(((hist.counterTrendGrids || 0) + movedGrids).toFixed(2));
+            }
+            hist.lastShiftAt = Date.now();
+            hist.shiftDirection = shiftDirection;
+            // Require at least 2 trailing grids (or 2 steps) activated before flagging contra-trend STOP TRAILING
+            hist.isCounterTrendShift =
+              isDirectionCounterTrend &&
+              ((hist.counterTrendGrids || 0) >= 1.85 || (hist.counterTrendShiftCount || 0) >= 2);
           }
-
-          const isCounterTrendShift =
-            (bot.direction === 'short' && (shiftDirection === 'UP' || shiftDirection === 'BOTH')) ||
-            (bot.direction === 'long' && (shiftDirection === 'DOWN' || shiftDirection === 'BOTH'));
-
-          hist.prevMinPx = hist.minPx;
-          hist.prevMaxPx = hist.maxPx;
-          hist.minPx = bot.minPx;
-          hist.maxPx = bot.maxPx;
-          hist.shiftCount += 1;
-          hist.lastShiftAt = Date.now();
-          hist.shiftDirection = shiftDirection;
-          hist.isCounterTrendShift = isCounterTrendShift;
         }
 
+        if (hist.bandWidenedCount && hist.bandWidenedCount > 0) {
+          bot.bandWidenedCount = hist.bandWidenedCount;
+        }
         if (hist.shiftCount > 0) {
           bot.rangeShiftCount = hist.shiftCount;
+          bot.rangeShiftGrids = hist.shiftedGrids;
+          bot.counterTrendGrids = hist.counterTrendGrids;
           bot.lastRangeShiftAt = hist.lastShiftAt;
           bot.previousMinPx = hist.prevMinPx;
           bot.previousMaxPx = hist.prevMaxPx;

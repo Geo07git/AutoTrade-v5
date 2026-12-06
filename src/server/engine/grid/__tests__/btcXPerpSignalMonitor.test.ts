@@ -394,7 +394,10 @@ test('monitor & continuity: tracks LONG/SHORT/NEUTRAL read-only, confirms close,
     const sync2a = await monitor.syncMonitoredBots();
     eq(sync2a.newlyClosedBots.length, 1, 'must confirm BTC_SHORT_1 closed on OKX');
     eq(sync2a.newlyClosedBots[0].algoId, 'BTC_SHORT_1', 'closed algoId matches BTC_SHORT_1');
-    eq(sync2a.newlyClosedBots[0].closeReasonLabel, 'Take Profit atins (OKX)', 'detects TP close reason');
+    ok(
+      sync2a.newlyClosedBots[0].closeReasonLabel?.includes('Take Profit atins'),
+      `detects TP close reason (got: ${sync2a.newlyClosedBots[0].closeReasonLabel})`
+    );
     eq(sync2a.activeBots.length, 1, 'remaining BTC_NEUTRAL_2 still active');
 
     const postClose1Messages = messages.slice(msgsAfterStartup);
@@ -1289,6 +1292,141 @@ test('syncMonitoredBots: tracks trailing minPx/maxPx shifts, actualLever/availEq
   }
 });
 
+test('syncMonitoredBots: manual band widening is not counted as trailing & STOP TRAILING waits for 2 trailing grids', async () => {
+  const dir = makeTempDir();
+  try {
+    const klines1h = makeOscillatingBtcKlines(180, 795);
+    const klines15m = klines1h.slice(-120);
+    const klines4h = klines1h.slice(-80);
+    let currentPx = 816; // near upper bound of 775..820
+    let minPx = 775;
+    let maxPx = 820;
+    let floatProfit = '-0.55';
+    let gridProfit = '0.90';
+
+    const okxPort: BtcReadOnlyOkxPort = {
+      hasCredentials: () => true,
+      isCredentialsPermanentlyFailed: () => false,
+      resolveLiveInstrumentId: async () => 'ZEC-USD_UM_XPERP-310530',
+      getKlines: async (_sym, interval) =>
+        interval === '15m' ? klines15m : interval === '4H' ? klines4h : klines1h,
+      getTickerPrice: async () => currentPx,
+      fetchMarketIntelligenceExtras: async () => ({
+        openInterestUSD: 120_000_000,
+        fundingRatePct: 0.005,
+        nextFundingRatePct: 0.005,
+        orderBookImbalance: 0.05,
+        orderBookDepthUSD: 900_000,
+        spreadBps: 1.5,
+      }),
+      getNativeContractGridBots: async (mode) =>
+        mode === 'pending'
+          ? [
+              {
+                algoId: 'ZEC_WIDEN_TEST',
+                instId: 'ZEC-USD_UM_XPERP-310530',
+                direction: 'short',
+                state: 'running',
+                minPx: String(minPx),
+                maxPx: String(maxPx),
+                gridNum: '10',
+                lever: '5',
+                actualLever: '2.5',
+                investment: '30',
+                investmentCcy: 'USDC',
+                availEq: '18',
+                ordFrozen: '12',
+                liqPx: '950',
+                tpRatio: '0.05',
+                slRatio: '0.025',
+                gridProfit,
+                floatProfit,
+                totalPnl: String((Number(gridProfit) + Number(floatProfit)).toFixed(2)),
+                arbitrageNum: '10',
+                cTime: String(Date.now() - 3600_000),
+                uTime: String(Date.now()),
+              },
+            ]
+          : [],
+      getNativeContractGridDetails: async () => null,
+    };
+
+    const messages: string[] = [];
+    const auditEvents: Array<{ type: string; msg: string }> = [];
+    const tgPort: BtcTelegramPort = {
+      isConfigured: () => true,
+      isNotificationsEnabled: () => true,
+      sendMessage: async (text) => {
+        messages.push(text);
+        return true;
+      },
+    };
+
+    const monitor = new BtcXPerpSignalMonitor(okxPort, {
+      asset: 'ZEC',
+      dataDir: dir,
+      telegramPort: tgPort,
+      onAuditEvent: (type, msg) => auditEvents.push({ type, msg }),
+    });
+
+    // 1. Baseline poll (775 - 820, 10 grids -> gridStep = 4.5)
+    const s1 = await monitor.syncMonitoredBots();
+    eq(s1.activeBots[0].rangeShiftCount ?? 0, 0, 'baseline shiftCount is 0');
+
+    // 2. Operator widens upper limit only (775 - 820 -> 775 - 824.5) after limit warning
+    maxPx = 824.5;
+    currentPx = 819;
+    const s2 = await monitor.syncMonitoredBots();
+    const b2 = s2.activeBots[0];
+    eq(b2.rangeShiftCount ?? 0, 0, 'widening upper limit must NOT increment trailing rangeShiftCount');
+    eq(b2.bandWidenedCount, 1, 'records band widening count');
+    eq(Boolean(b2.isCounterTrendShift), false, 'band widening must NOT set isCounterTrendShift');
+    ok(
+      !messages.some((m) => m.includes('TRAILING CONTRA-TREND') || m.includes('OPREȘTE TRAILING')),
+      'band widening must NOT dispatch trailing contra-trend or STOP TRAILING Telegram alerts'
+    );
+    ok(
+      auditEvents.some((e) => e.msg.includes('Lățire Bandă')),
+      'logs explicit Lățire Bandă audit event instead of Trailing step'
+    );
+
+    // 3. Operator widens both limits after recommendation (775 - 824.5 -> 780 - 840, span 49.5 -> 60)
+    minPx = 780;
+    maxPx = 840;
+    const s3 = await monitor.syncMonitoredBots();
+    eq(s3.activeBots[0].rangeShiftCount ?? 0, 0, 'significant band-width expansion must NOT count as trailing shift');
+    eq(Boolean(s3.activeBots[0].isCounterTrendShift), false, 'expanded band stays non-counter-trend');
+
+    // 4. First true 1-grid Trailing Up shift (780 - 840 -> 786 - 846, span=60 -> gridStep=6, moved 1.0 grid)
+    minPx = 786;
+    maxPx = 846;
+    const s4 = await monitor.syncMonitoredBots();
+    const b4 = s4.activeBots[0];
+    eq(b4.rangeShiftCount, 1, 'real 1-grid rigid shift increments rangeShiftCount to 1');
+    eq(b4.rangeShiftGrids, 1, 'records 1.0 grid shifted');
+    eq(Boolean(b4.isCounterTrendShift), false, 'only 1 trailing grid (< 2) must NOT flag counter-trend STOP TRAILING');
+    ok(
+      b4.inventoryAdvisory?.action !== 'STOP TRAILING / REVIEW',
+      `1 trailing grid must NOT activate STOP TRAILING / REVIEW (got ${b4.inventoryAdvisory?.action})`
+    );
+
+    // 5. Second 1-grid Trailing Up shift (786 - 846 -> 792 - 852, cumulative = 2.0 grids)
+    minPx = 792;
+    maxPx = 852;
+    const s5 = await monitor.syncMonitoredBots();
+    const b5 = s5.activeBots[0];
+    eq(b5.rangeShiftCount, 2, '2nd 1-grid shift increments rangeShiftCount to 2');
+    eq(b5.rangeShiftGrids, 2, 'cumulative trailing grids reaches 2.0');
+    eq(b5.isCounterTrendShift, true, '2 trailing grids activated triggers isCounterTrendShift = true');
+    ok(
+      messages.some((m) => m.includes('TRAILING CONTRA-TREND DETECTAT')),
+      'dispatches TRAILING CONTRA-TREND alert once 2 grids are activated'
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // ---------------------------------------------------------------------------
 // 10. Equity occupied suppression + auto-resume on capital release + open-bot alerts preserved
 // ---------------------------------------------------------------------------
@@ -1653,7 +1791,12 @@ test('trailingTp lifecycle: net PnL arming, peak ratchet, restart persistence, s
     // Subsequent sync sees bot in history as closed via Trailing TP and prunes active trailing map
     const sFinal = await monitorAfterRestart.syncMonitoredBots();
     eq(sFinal.activeBots.length, 0, 'closed bot removed from activeBots');
-    eq(sFinal.newlyClosedBots[0].closeReasonLabel, 'Trailing TP declanșat (TB5)', 'tags closure reason');
+    ok(
+      sFinal.newlyClosedBots[0].closeReasonLabel?.includes('Trailing TP declanșat') &&
+        sFinal.newlyClosedBots[0].closeReasonLabel?.includes('Peak +7.20%') &&
+        sFinal.newlyClosedBots[0].closeReasonLabel?.includes('Prag ieșire +6.20%'),
+      `tags rich Trailing TP closure reason (got: ${sFinal.newlyClosedBots[0].closeReasonLabel})`
+    );
     eq(stopCalls.length, 1, 'never triggers duplicate close calls');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
