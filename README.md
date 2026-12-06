@@ -1,15 +1,19 @@
-# TradeBot v5 (TB5) — Neutral Grid Desk pe OKX EEA X-Perp
+# TradeBot v5 (TB5) — Terminal Algoritmic & Grid Desk pe OKX EEA X-Perp
 
-Terminal de trading algoritmic în stil Bloomberg pentru **grid neutru (market-neutral) pe contracte perpetue OKX EEA X-Perp** (`*_UM_XPERP`), cu motor de execuție dublu (grid TB5 + grid nativ OKX), scanner de univers, research istoric, modul fiscal ANAF și **agent autonom DeepSeek** care decide ce griduri se deschid sau se opresc.
+Terminal de trading algoritmic în stil Bloomberg pentru **contracte perpetue OKX EEA X-Perp** (`*_UM_XPERP`), cu:
+- **Modul dedicat `BTC / ETH / ZEC Signals`** (analiză multi-timeframe, lichiditate RPI, scor probabilistic calibrat istoric, execuție LIVE controlată, Trailing TP TB5, IA-ASG și atribuire post-trade);
+- **Motor principal AUTO-LIMIT** (`NeutralGridEngine` + `GridRiskManager` + `GridIntentJournal` + `GridReconciler`) pentru execuția de grile prin ordine limit proprii;
+- **Scanner de univers `_UM_XPERP`**, research istoric cu backtest/walk-forward, modul fiscal **ANAF (Declarația Unică)** și **agent autonom DeepSeek** cu validator determinist și guardrails dure.
 
 > **Starea configurației de azi (citește înainte de orice):**
 >
 > | Element | Stare |
 > |---|---|
-> | Mod de execuție implicit | `PAPER` (bani virtuali, 500 USDT) |
-> | Agent AI | `OFF` — nu rulează nimic până îl pornești explicit |
+> | Mod de execuție implicit | `PAPER` (capital virtual inițial 500 USDT, resetabil la $200 USDT) |
+> | Execuție Grid pe `_UM_XPERP` | **AUTO-LIMIT** (scară proprie de ordine limit + supervisor local TB5; boții nativi `contract_grid` sunt compatibilitate legacy / monitorizare X-Perp) |
+> | Agent AI (`DeepSeekAgent`) | `OFF` — nu rulează nicio acțiune autonomă până nu îl pornești explicit |
 > | Deploy automat OCI | **În pauză** — trigger-ul `push` din `.github/workflows/deploy.yml` este comentat (serverul OCI a fost șters la 2026-11-01). Un push pe `main` **nu** mai deployează nimic. |
-> | Rulare | local (`npm run dev`) sau manual pe un server provisionat de la zero |
+> | Rulare | local (`npm run dev` pe port `3000`) sau manual pe un server provisionat de la zero |
 
 ---
 
@@ -17,126 +21,216 @@ Terminal de trading algoritmic în stil Bloomberg pentru **grid neutru (market-n
 
 **Ce este**
 
-- Un desk care câștigă din **round-trips în interiorul unui range**: cumpără jos / vinde sus, de N ori, pe un contract perpetuu, cu direcție `neutral` (fără bias long/short).
-- Potrivit pentru piață **laterală / choppy**. Când piața tinde, gridul pierde — de aceea există filtre de regim, guardrails dure și oprire automată.
-- Are un strat AI (`DeepSeekAgent`) care **nu execută niciodată orb**: fiecare propunere trece printr-un validator determinist, iar un set de guardrails rulează complet independent de model.
+- Un desk complet pentru **grid trading market-neutral și direcțional controlat** pe contracte perpetue OKX EEA (`*_UM_XPERP`):
+  - **Tab-ul `BTC / ETH / ZEC Signals`**: monitorizează continuu `BTC-USD_UM_XPERP`, `ETH-USD_UM_XPERP` și `ZEC-USD_UM_XPERP`, combină analiza multi-timeframe (`4H`/`1H`/`15m`) cu adâncimea de orderbook **RPI** (`books-rpi` / `bbo-rpi-tbt`), calculează intervale optime, supraveghează boții activi OKX cu **Trailing Take Profit TB5**, **IA-ASG (Inventory Advisor)** și automatizări post-creare, și păstrează arhiva completă de atribuire post-trade.
+  - **Desk-ul General Grid**: scanează tot universul `_UM_XPERP`, generează trepte de grid prin **AUTO-LIMIT** (`NeutralGridEngine`), verifică intențiile în jurnal (`GridIntentJournal`) și reconciliază starea cu OKX (`GridReconciler`).
+- Are un strat AI (`DeepSeekAgent`) care **nu execută niciodată orb**: fiecare propunere trece printr-un validator determinist, iar guardrails-urile dure rulează complet independent de model.
 
 **Ce NU este**
 
-- Nu este trend-following, nu deschide poziții direcționale, nu ține poziții „sperând”.
-- Nu este martingale agresiv. `MartingaleEngine` există, dar este **opțional și implicit dezactivat**.
-- Agentul AI **nu** schimbă modul de execuție, **nu** atinge kill switch-ul, credențialele, levierul global sau Autopilot-ul nativ OKX.
+- Nu deschide boți nativi OKX pe `_UM_XPERP` din motorul general (gateway-ul OKX `/api/v5/tradingBot/grid/order-algo` respinge id-urile `_UM_XPERP` cu eroarea `51000` — calea de execuție a aplicației pentru grile generale este **AUTO-LIMIT**).
+- Nu este martingale agresiv (`MartingaleEngine` este opțional și implicit dezactivat).
+- Agentul AI **nu** schimbă modul de execuție (`PAPER`/`LIVE`), **nu** atinge kill switch-ul, credențialele, levierul global sau Autopilot-ul.
 
 ---
 
 ## 2. Arhitectură
 
 ```
-┌──────────────────────────────────────────────────────────────────────────┐
-│  UI: React + Tailwind (terminal 8 tab-uri)  ←→  /api/bot/*  (Express)   │
-└───────────────┬──────────────────────────────────────────────────────────┘
-                │
-        ┌───────▼────────┐
-        │   TradeBot     │  pipeline/TradeBot.ts — stare, config, mod execuție
-        └───┬────┬────┬──┘
-            │    │    └──────────────► TelegramService (comenzi + rapoarte)
-            │    └───────────────────► AnafTaxEngine (raport fiscal RON)
-            │
-   ┌────────▼─────────┐   ┌──────────────────────┐   ┌─────────────────────┐
-   │ NeutralGridEngine│   │ OKXNativeGridEngine  │   │ DeepSeekAgent       │
-   │ (grid TB5,       │   │ (contract_grid nativ │   │ (decide CE griduri  │
-   │  PAPER + LIVE)   │   │  OKX, doar LIVE)     │   │  se deschid/opresc) │
-   └────────┬─────────┘   └──────────┬───────────┘   └──────────┬──────────┘
-            │                        │                          │
-            └────────┬───────────────┴──────────┬───────────────┘
-                     │                          │
-            ┌────────▼────────┐        ┌────────▼─────────┐
-            │  OKXAdapter     │        │ Scanner/Universe │
-            │ (REST + WS v5)  │        │ + Research       │
-            └─────────────────┘        └──────────────────┘
+┌──────────────────────────────────────────────────────────────────────────────────┐
+│  UI: React 19 + Tailwind CSS v4 (9 tab-uri principale + DASHBOARD/CONFIG)        │
+│                         ↕ HTTP / JSON / CSV (/api/bot/*, /api/research/*)        │
+└───────────────────────────────────────┬──────────────────────────────────────────┘
+                                        │
+                            ┌───────────▼───────────┐
+                            │       TradeBot        │  pipeline/TradeBot.ts
+                            │  stare, mod, orchestr.│
+                            └───┬───────┬───────┬───┘
+                                │       │       └────► TelegramService (alerte + comenzi)
+                                │       └────────────► AnafTaxEngine (raport fiscal RON)
+                                │
+   ┌────────────────────┬───────▼───────────┬─────────────────────┬────────────────────┐
+   ▼                    ▼                   ▼                     ▼                    ▼
+BtcXPerpSignal     NeutralGridEngine   OKXNativeGridEngine   DeepSeekAgent       Research &
+Monitor            (AUTO-LIMIT +       (sync/monitorizare    (decizii JSON +     UniverseManager
+(BTC/ETH/ZEC +      Risk + Journal +    & compatibilitate     validator +        (scanner, backtest,
+ RPI + IA-ASG +     Reconciler)         legacy SWAP)          guardrails dure)    walk-forward)
+ Trailing TP TB5)
+   │                    │                   │                     │
+   └────────────────────┴─────────┬─────────┴─────────────────────┘
+                                  ▼
+                       OKXAdapter / PaperAdapter
+                    (REST v5 + WS privat & RPI books)
 ```
 
-| Componentă | Fișier | Rol |
+| Componentă | Fișier(e) principal(e) | Rol |
 |---|---|---|
-| Pipeline central | `src/server/pipeline/TradeBot.ts` | stare, config, mod execuție, orchestrare |
-| Grid TB5 (propriu) | `src/server/engine/grid/NeutralGridEngine.ts` | grid cu nivele proprii, risk manager, martingale opțional |
-| Grid nativ OKX | `src/server/engine/grid/OKXNativeGridEngine.ts` | `contract_grid` pe OKX: scan, create/stop/amend/sync. **Atenție:** gateway-ul `tradingBot/grid` nu cunoaște id-urile `_UM_XPERP` — vezi §14. |
-| Analiză eligibilitate | `NeutralGridAnalyzer.ts`, `GridBotAnalyzer.ts` | scor 0-100 (choppiness, range-bound, ATR bell, spread/lichiditate) + regim |
-| Optimizer grid | `GridOptimizer.ts`, `GridRangeVariants.ts` | range optim, număr de grile, spacing aritmetic/geometric |
-| Risk | `GridRiskManager.ts` | SL/TP, trailing, protecție equity, lichidare |
-| Research istoric | `src/server/research/*` | profil orar/zi/sesiune, regim, S/R, volume profile, pattern mining + FDR, backtest, walk-forward, comparație 3-way |
-| Fiscal | `src/server/fiscal/AnafTaxEngine.ts` | declarația unică: tranzacții → RON → impunere + CASS |
-| Agent AI | `src/server/agent/DeepSeekAgent.ts`, `DeepSeekClient.ts` | cicluri de decizie, validare, guardrails, jurnal |
-| Persistență | `src/server/store/*` (`JsonStore`) | fișiere JSON în `.data/` (gitignored) |
+| Server HTTP & API | `server.ts` | Express + Vite dev middleware / static prod build + 60+ rute `/api/*` |
+| Pipeline central | `src/server/pipeline/TradeBot.ts` | stare globală, mod execuție (`PAPER`/`LIVE`), orchestare motoare |
+| **Monitor BTC/ETH/ZEC X-Perp** | `src/server/engine/grid/BtcXPerpSignalMonitor.ts`, `xPerpAnalytics.ts` | semnale multi-timeframe, calibrare istorică, RPI ranking, Trailing TP TB5, Auto-Management, atribuire post-trade |
+| **IA-ASG (Inventory Advisor)** | `src/server/engine/grid/GridInventoryAdvisor.ts` | detectare inventar neacoperit (*Unpaired Risk*), viteză acumulare, regulă 2 grile contra-trend, recomandări (`OK` / `WATCH` / `STOP TRAILING` / `RECENTER` / `CRITICAL`) |
+| Grid TB5 (`AUTO-LIMIT`) | `src/server/engine/grid/NeutralGridEngine.ts`, `GridOptimizer.ts`, `GridRangeVariants.ts` | execuție scară limit, optimizare range/grile, variantă aritmetică/geometrică |
+| Risk & Guardrails Grid | `src/server/engine/grid/GridRiskManager.ts`, `gridPlan.ts`, `gridProfitGuard.ts`, `gridInventoryGuard.ts`, `gridStopTargets.ts`, `gridRegime.ts` | SL/TP pe marjă, profit-giveback guard, breakout confirmation, regim ADX/Chop/ER |
+| Jurnal Intenții & Reconciliere | `src/server/engine/grid/GridIntentJournal.ts`, `GridReconciler.ts`, `GridCommandGateway.ts`, `GridJournal.ts` | jurnalizare atomică intenții, reconciliere ordine OKX, prevenire duplicate |
+| Compatibilitate Grid Nativ | `src/server/engine/grid/OKXNativeGridEngine.ts`, `nativeGridSizing.ts`, `gridNativeMirror.ts` | sincronizare/monitorizare `contract_grid`, sizing și compatibilitate legacy |
+| Adaptere Exchange | `src/server/exchange/OKXAdapter.ts`, `PaperExecutionAdapter.ts`, `okxConditionalStop.ts` | REST + WebSocket OKX v5 (inclusiv `books-rpi` / `bbo-rpi-tbt`), ordine condiționale venue, simulare `PAPER` |
+| Scanner Univers | `src/server/scanner/UniverseManager.ts`, `NeutralGridAnalyzer.ts`, `GridBotAnalyzer.ts` | scan univers `_UM_XPERP`, scor 0–100, filtrare eligibilitate și lichiditate |
+| Research Istoric | `src/server/research/HistoricalGridResearch.ts`, `PatternMiner.ts`, `GridBacktestEngine.ts`, `ResearchCoordinator.ts` | profil orar/zi/sesiune, S/R, pattern mining cu corecție FDR, backtest, walk-forward |
+| Agent AI | `src/server/agent/DeepSeekAgent.ts`, `DeepSeekClient.ts`, `AgentUniverseScan.ts`, `agentScanConfirmation.ts`, `gridBand.ts` | cicluri LLM/fallback determinist, confirmare pe 2 scanuri, guardrails dure |
+| Fiscal ANAF | `src/server/fiscal/AnafTaxEngine.ts` | import CSV / sync OKX, conversie BNR în RON, impozit + praguri CASS (Declarația Unică) |
+| Repo Update Watch | `src/server/repo/RepoUpdateService.ts`, `repoUpdateLogic.ts` | verificare automată actualizări git pe `origin` (read-only) + declanșare sync Windows |
+| Telegram | `src/server/telegram/TelegramService.ts` | alerte în timp real, rapoarte orare/zilnice (Europe/Bucharest), comenzi interactive |
+| Persistență | `src/server/store/index.ts` (`JsonStore`) | stocare JSON atomică cu flush la shutdown în `.data/` (gitignored) |
+| Interfață UI | `src/components/BloombergTerminal.tsx`, `BtcXPerpSignalsPanel.tsx`, `OKXNativeGridPanel.tsx`, `HistoricalGridResearchPanel.tsx`, `DeepSeekAgentPanel.tsx`, `AnafTaxPanel.tsx` | terminal responsive desktop + bară inferioară mobilă |
 
 ---
 
 ## 3. Tab-urile terminalului
 
-Bara de navigare (desktop) și bara de jos (mobil) au exact aceste intrări:
+Bara de navigare (desktop) și bara de jos (mobil) conțin **9 tab-uri principale** (primul tab activ la deschidere este **BTC / ETH / ZEC Signals**):
 
-| # | Tab | Ce faci acolo |
-|---|---|---|
-| 1 | **OKX NATIVE & AUTO-LIMIT GRID** (`n` = boți activi) | griduri native OKX: scan oportunități, deschide/amend/stop/close, Autopilot nativ, analiză per simbol |
-| 2 | **UNIVERS SCANNER GRID** (`n` = candidați) | scan univers, candidați scorați, praguri, analiză simbol, aplicare parametri în tab 1 |
-| 3 | **TREPTE GRILĂ & ORDINE** | nivelele gridului, ordinele plasate, risk per bot |
-| 4 | **GRID JOURNAL & LOGURI** (`n` = intrări) | jurnal arbitraje + audit log (`AGENT_*`, `GRID_*`, `RISK_*`) |
-| 5 | **CONEXIUNE OKX EEA & PLATFORME** | chei API OKX, **OKX Demo (simulated trading)**, regiune EEA/GLOBAL/AUTO, test conexiune, **mod PAPER/LIVE**, kill switch, reset cont paper, Telegram, **cheie API DeepSeek** (cardul agentului, cu buton către tab 8) |
-| 6 | **ANAF FISCAL & DECLARAȚIA UNICĂ** | import CSV / sync OKX, curs BNR, impozit + CASS pe praguri, export |
-| 7 | **HISTORICAL RESEARCH & BACKTEST** | research complet pe simbol: profiluri orare, regim, pattern mining (FDR), backtest, walk-forward, recomandare optimă |
-| 8 | **DEEPSEEK AGENT** (arată modul curent) | mod OFF/ADVISOR/AUTONOMOUS, cheie API, limite + guardrails, ciclu manual, panic stop, jurnal decizii |
+| # | Tab | ID intern | Ce faci acolo |
+|---|---|---|---|
+| ★ | **BTC / ETH / ZEC Signals** | `BTC_SIGNALS` | **Modul dedicat X-PERP**: semnale `BTC`/`ETH`/`ZEC`, analiză multi-timeframe, lichiditate RPI, execuție LIVE controlată, supraveghere boți activi cu Trailing TP TB5, IA-ASG, automatizări post-creare, istoric boți închiși + atribuire post-trade, export `.CSV`/JSON și alerte Telegram |
+| 1 | **[1:OKX NATIVE & AUTO-LIMIT GRID]** (`n` boți) | `NATIVE_GRID` | scan oportunități `_UM_XPERP`, deschidere/oprire/amendare grid **AUTO-LIMIT**, Autopilot, analiză detaliată per simbol, probă controlată preflight/execute |
+| 2 | **[2:UNIVERS SCANNER GRID]** (`n` candidați) | `SCANNER` | scan univers complet, candidați scorați, praguri de filtrare, lansare directă în ramura Ordine Limit sau încărcare în configurator |
+| 3 | **[3:TREPTE GRILĂ & ORDINE]** | `LADDER` | inspectare trepte de preț per bot (`BUY` / `SELL` / `PIVOT`), ordine active/executate și parametri de risk |
+| 4 | **[4:GRID JOURNAL & LOGURI]** (`n` intrări) | `JOURNAL` | jurnal arbitraje round-trip, audit log complet (`AGENT_*`, `GRID_*`, `RISK_*`) și exporturi `.CSV` din `.data/` |
+| 5 | **[5:CONEXIUNE OKX EEA & PLATFORME]** | `API` | chei API OKX, **OKX Demo (simulated trading)**, regiune `EEA`/`GLOBAL`/`AUTO`, IP server, test conexiune, **mod PAPER/LIVE**, levier global, kill switch, reset cont paper, configurare Telegram și cheie API DeepSeek |
+| 6 | **[6:ANAF FISCAL & DECLARAȚIA UNICĂ]** | `ANAF_TAX` | import CSV OKX / sync API, curs BNR, calcul venit net în RON, impozit + CASS pe praguri și export raport |
+| 7 | **[7: HISTORICAL RESEARCH & BACKTEST]** | `RESEARCH` | research istoric pe simbol: profiluri orare, regim, pattern mining (FDR), backtest, walk-forward și aplicare parametri în tab 1 |
+| 8 | **[8: DEEPSEEK AGENT]** (`OFF`/`ADVISOR`/`AUTONOMOUS`) | `AI_AGENT` | mod operare AI, cheie API, bugete/limite + guardrails, ciclu manual, panic stop, jurnal complet al deciziilor și estimare cost tokeni |
 
-Ecrane suplimentare fără buton în bară: `DASHBOARD` (vedere mobilă BOTS/LAUNCH) și `CONFIG`.
+Ecrane suplimentare fără buton permanent în bara de navigare: `DASHBOARD` (vedere mobilă `BOTS`/`LAUNCH`) și `CONFIG` (configurator clasic Neutral Grid). În header este prezent și badge-ul `RepoUpdateBadge` (verifică actualizările disponibile pe `origin`) alături de butonul de urgență `STOP URGENȚĂ` / `KILL ACTIV`.
 
 ---
 
-## 4. Moduri de execuție și siguranță
+## 4. Tab-ul `BTC / ETH / ZEC Signals` — Ghid complet
 
-### 4.1 Moduri
+Acesta este centrul de comandă dedicat celor 3 contracte principale OKX EEA: **`BTC-USD_UM_XPERP`**, **`ETH-USD_UM_XPERP`** și **`ZEC-USD_UM_XPERP`**. Selectorul din antet afișează în timp real prețul curent, scorul final, direcția recomandată (`LONG` / `SHORT` / `NEUTRAL`) și numărul de boți activi pentru fiecare monedă.
+
+Tab-ul este organizat în **5 sub-taburi interne**:
+
+### 4.1 `Operare & Boți Activi` (`OPERATE`)
+
+1. **Parametri Deschidere Bot & Unit Economics**:
+   - Afișează direcția calculată (`LONG` / `SHORT` / `NEUTRAL`), tipul de bot recomandat (`Futures Grid` sau `Neutral Grid`), scorul final și probabilitatea calibrată.
+   - Calculează automat intervalul optim: bandă fixă optimizată `$1,000` (pas `$100`, `10` grile) pentru BTC sau interval **dinamic bazat pe ATR** pentru ETH și ZEC, alături de levier recomandat, profit net estimat/grilă, TP/SL pe marjă (ex. TP `+5%`, SL `-2.5%` față de marja investită) și **SL Stress Test**.
+   - Oferă buton de **Execuție LIVE Controlată** (`execute-live`) cu fereastră explicită de confirmare unde ajustezi marja (USDT) și levierul înainte de trimitere.
+2. **Supraveghere Boți Activi OKX (`Sync OKX` + refresh la 30s)**:
+   - Listează atât boții detectați automat pe OKX, cât și boții atașați manual prin `algoId` (până la 10 ID-uri per activ).
+   - **Trailing Take Profit TB5**:
+     - Poate fi activat/dezactivat individual per bot (`POST /api/bot/btc-signals/trailing-tp`) cu prag de armare (`initialTpPct`, implicit `+5%`), retragere permisă (`pullbackPp`, implicit `1 pp`) și TP de rezervă pe OKX (`reserveTpPct`, implicit `+15%`).
+     - După armare, TB5 urmărește **Peak PnL %** și ridică dinamic **Floor PnL %** (`Peak - Pullback`). Când PnL-ul net scade sub `Floor`, supervisorul închide automat botul și marchează motivul exact (ex: `Trailing TP TB5 atins`).
+   - **Control Direct Bot** (`Amend TP/SL`, `Adaugă Marjă`, `Stop Bot` cu stopType `1` sau `2`).
+   - **Detecție Trailing Up / Trailing Down vs `Lățire Bandă`**:
+     - Monitorizează modificările de `[minPx, maxPx]` ale boților activi.
+     - **Diferențiere cheie**: o lărgire manuală de bandă (*Lățire Bandă*, când ambele margini se depărtează sau o margine se extinde pentru a absorbi mișcarea fără ca cealaltă margine să avanseze în aceeași direcție) **nu** este contorizată ca `Trailing Up/Down` și nu declanșează fals alerte de trailing.
+     - Doar o translație reală în aceeași direcție (`newMin > oldMin && newMax > oldMax` pentru `UP`, respectiv `newMin < oldMin && newMax < oldMax` pentru `DOWN`) incrementează `rangeShiftCount` și calculează numărul real de trepte deplasate (`rangeShiftGrids` / `counterTrendGrids`).
+   - **IA-ASG (Inventory Advisor / Asistent Inventar Grid)**:
+     - Calculează riscul de inventar neacoperit (*Unpaired Risk Ratio %*), viteza de acumulare (%/h), eficiența netă a grilei (`η`), și driver-ul dominant de risc (`DIRECTIONAL_DRIFT`, `UNPAIRED_INVENTORY`, `TRAILING_EXTENSION`, `EDGE_PRESSURE`, `LOW_EFFICIENCY`).
+     - **Regulă anti-fals-pozitiv pentru Trailing contra-trend**: recomandarea `STOP TRAILING / REVIEW` se activează doar după ce au fost activate **cel puțin 2 grile contra-trend** (`counterTrendGrids >= 1.85` sau `>= 2` deplasări contra-trend), prevenind oprirea prematură la o simplă ajustare sau la prima treaptă.
+     - Emite acțiuni clare: `OK` → `WATCH INVENTORY` → `STOP TRAILING / REVIEW` → `PREPARE MANUAL RECENTERING` → `CRITICAL — REVIEW EXIT`.
+   - **Risk Portofoliu X-PERP**: expunere totală pe marjă, concentrație direcțională și matrice de corelație între `BTC`, `ETH` și `ZEC`.
+
+### 4.2 `Calcule & Analiză` (`ANALYSIS`)
+
+- **Clasament & Decizie LIVE (`BTC / ETH / ZEC`)**: compară cele 3 active după scorul tehnic, ajustarea RPI și eligibilitate. **Regulă strictă**: RPI nu poate transforma niciodată un candidat neeligibil într-o decizie `LIVE`.
+- **Probabilitate Calibrată Istoric**: evaluează semnalul pe date istorice 1H reale și afișează `Calibrată (N bare 1H)` cu ratele empirice de succes `LONG` vs `SHORT`, sau `INSUFFICIENT_DATA` când eșantionul este prea mic (fără numere inventate).
+- **Explicații & Stare Invalidare**: arată durata de valabilitate a semnalului, motivul exact dacă semnalul a fost invalidat (expirare sau ieșire din interval) și analiza alternanței față de ultimul bot închis.
+
+### 4.3 `Indicatori & RPI` (`INDICATORS`)
+
+- **Monitor Lichiditate RPI (`books-rpi` & `bbo-rpi-tbt`)**:
+  - Afișează adâncimea organică (`Non-RPI Bid/Ask`), lichiditatea ascunsă (`RPI Bid/Ask`), ponderea RPI (%), variația ponderii (`Delta pp`), imbalance-ul non-RPI și alertele de **retragere rapidă RPI** (`rapidRpiWithdrawal`).
+  - Starea datelor (`VALID` / `STALE` / `ERROR` / `UNAVAILABLE`) — dacă feed-ul RPI nu este valid, sistemul aplică automat fallback determinist cu ajustare `0 pct`.
+- **Snapshot Indicatori Multi-Timeframe (`4H`, `1H`, `15m`)**: regim de piață, regim de volatilitate, ADX(14), Choppiness Index, Kaufman Efficiency Ratio, Open Interest, Funding Rate, Spread bps, nivele S/R și tabelul cu contribuția fiecărui factor la scorul final.
+
+### 4.4 `Istoric & Atribuire` (`HISTORY`)
+
+Conține **3 vederi** + export instant:
+
+1. **Semnale Emise**: tabel cronologic (ora României) cu direcție, preț la semnal, interval grid, probabilitate, trigger/regim, bias și status livrare Telegram.
+2. **Boți Închiși OKX**: listă cu boții finalizați și cauza reală detectată (în loc de un generic „Închidere manuală OKX” când există telemetrie de la închidere).
+   - **Click pe orice rând** deschide **Modalul „Detalii Bot Închis”** care include:
+     - Timpi de deschidere/închidere, durată în ore, arbitraje executate;
+     - **Motiv și Cauză Închidere Detectată** + `cancelType` OKX;
+     - Secțiune dedicată **Trailing Take Profit TB5** (Status, Prag Pornire, Vârf Atins `Peak`, Prag Ieșire `Floor`, Retragere Permisă, Rezervă OKX, PnL Net la Ieșire);
+     - Secțiune **Trailing Up/Down** (număr deplasări, ultima direcție, interval inițial vs interval final);
+     - Badge **Break-Even Auto-Protect** dacă a fost armat;
+     - Marjă investită, levier & grile, Profit din Grilă, PnL Plutitor, Comisioane, Funding Fee, PnL Net Total ($ și %);
+     - **Context Intrare & Indicatori Atribuiți** (Regim, Volatilitate, Scor Final, ADX, Chop, RPI Intrare);
+     - Butoane **`Salvare în .CSV`** (descarcă profilul complet al acelui bot) și **`Copiază JSON Complet`**.
+3. **Atribuire Post-Trade** (comutator `Toate (BTC/ETH/ZEC)` vs `Doar [ASSET]`):
+   - Metrici agregate: Boți Închiși (`Wins / Losses`), Win Rate %, Profit Factor, Expectancy / Bot, PnL Net Cumulat, Durată Medie;
+   - Tabele defalcate **După Regim Intrare** și **După Direcție Grid**, plus insights automate generate din istoricul real.
+   - Buton **`Export .CSV`** în bara sub-tabului (descarcă `native_grid_bots_*.csv` sau `attribution_archive_*.csv` via `/api/bot/export/:dataset`).
+
+### 4.5 `Setări & Telegram` (`SETTINGS`)
+
+- **Analiză Automată & RPI**: pornire/oprire analiză continuă, interval analiză (`60s` / `120s` / `180s` / `300s`), activare factor RPI determinist, auto-deschidere LIVE #1 eligibil, număr niveluri RPI (`20`/`40`/`80`) și plajă ajustare (`-10/+5`, `-15/+8`, `-5/+3`).
+- **9 Preferințe Telegram granulare per activ**: oportunitate LONG, oportunitate SHORT, închidere confirmată bot, recomandare imediată bot următor, invalidare semnal, atingere limite bot (+ recomandare limite noi), profit sigur pentru retragere manuală în OKX, deplasare Trailing Up/Down detectată și alertă IA-ASG risc inventar.
+- **Automatizări Post-Creare Boți OKX EEA** (toggle individual sau buton rapid *Activează Automatizare Optimă Completă*):
+  - **Auto-Trailing TP** pe bot nou (implicit `+5%` armare, `-1 pp` retragere, `+15%` rezervă venue);
+  - **Auto Break-Even Lock** (după `+2.5%` net, blochează minim `+0.5%`);
+  - **Strângere SL Adaptiv pe OKX** (coboară SL venue la `-1.5%` când IA-ASG cere Recentraj/Critic);
+  - **Auto-Exit Urgență IA-ASG** (oprește botul la `CRITICAL` persistent 2x și PnL `<= -1.5%`);
+  - **Gardă Lichidare (Auto-Marjă)** (când distanța până la lichidare scade sub `15%`, adaugă automat `+$5`/pas până la max `$15`).
+
+---
+
+## 5. Moduri de execuție și siguranță
+
+### 5.1 Moduri
 
 | Mod | Capital | Execuție | Cum se activează |
 |---|---|---|---|
-| `PAPER` | virtual, **500 USDT** (resetabil) | adapter local, feed real OKX, comisioane + slippage modelate | implicit la prima pornire |
+| `PAPER` | virtual (**500 USDT** inițial; resetabil la **$200.00 USDT**) | adapter local, feed real OKX, comisioane + slippage modelate | implicit la prima pornire |
 | `LIVE` | real | `OKXAdapter` (REST + WS privat) | tab 5 → mod LIVE (cere confirmare) |
 
-În `LIVE` ai în plus un **flag de mediu** în tab 5:
-
-- **OKX Demo (simulated trading)** bifat → request-urile poartă `x-simulated-trading: 1` (bani demo OKX, zero risc real);
+În `LIVE` ai în plus flag-ul **OKX Demo (simulated trading)** în tab 5:
+- bifat → request-urile poartă `x-simulated-trading: 1` (bani demo OKX, zero risc real);
 - debifat → **bani reali**.
 
 Regiunea OKX: `EEA` (implicit, `eea.okx.com`), `GLOBAL`, `AUTO`.
 
-### 4.2 Protecții
+### 5.2 Modelul `AUTO-LIMIT` vs compatibilitate nativă
 
-- **Kill switch** global + separat pe PAPER și LIVE (`killSwitchEngaged`, `paperKillSwitchEngaged`, `liveKillSwitchEngaged`) → blochează deschideri noi, permite închideri.
-- **STOP URGENȚĂ** în header (devine `KILL ACTIV` când e cuplat).
-- **Risk per bot**: hard SL, TP, trailing, break-even, protecție equity / trailing drawdown.
-- **Levier global** limitat (`maxLeverage`, implicit 3, mod cross) — agentul nu îl modifică niciodată.
-- Toate rutele de control cer token (`BOT_CONTROL_TOKEN`, vezi §15).
+- Pe contractele **`*_UM_XPERP`**, gateway-ul nativ OKX `/api/v5/tradingBot/grid/order-algo` returnează eroarea `51000` (nu suportă id-uri `_UM_XPERP`).
+- Prin urmare, calea standard pentru crearea și rularea grilelor din aplicație este **AUTO-LIMIT**: o scară calculată de ordine limit plasate pe OKX + supervisor local (`NeutralGridEngine` + `GridRiskManager` + `GridBotAnalyzer` + `GridIntentJournal` + `GridReconciler`).
+- Componenta `OKXNativeGridEngine` păstrează suport de compatibilitate pentru contracte `-SWAP` și pentru sincronizarea/supravegherea boților creați în OKX UI (folosită activ în monitorul `BTC / ETH / ZEC Signals`).
+
+### 5.3 Protecții
+
+- **Kill switch** global + separat pe PAPER și LIVE (`killSwitchEngaged`, `paperKillSwitchEngaged`, `liveKillSwitchEngaged`) → blochează deschideri noi, permite închideri de urgență.
+- **STOP URGENȚĂ** permanent în header (devine `KILL ACTIV` când e cuplat).
+- **Jurnal intenții & reconciliere** (`GridIntentJournal` + `GridReconciler`): împiedică ordine orfane sau duplicate după restart.
+- **Risk per bot**: hard SL, TP, trailing TP, break-even lock, profit-giveback guard, confirmare breakout și gardă de lichidare.
+- **Levier global** limitat (`maxLeverage`, implicit 3x în config TradeBot, mod `cross`) — agentul AI nu modifică niciodată limita globală.
+- Toate rutele de control cer token (`BOT_CONTROL_TOKEN`, vezi §16).
 
 ---
 
-## 5. AGENTUL AI (DeepSeek) — ce face, exact
+## 6. Agentul AI (`DeepSeekAgent`) — ce face, exact
 
-### 5.1 Pe scurt
+### 6.1 Pe scurt
 
-Un strat de decizie LLM **peste** motorul de grid nativ OKX. La fiecare ciclu citește starea reală a contului, oportunitățile scanate și boții activi, apoi răspunde cu **un singur obiect JSON strict** care conține cel mult `maxActionsPerCycle` acțiuni dintre:
+Un strat de decizie LLM **peste** motorul de grid. La fiecare ciclu citește starea reală a contului, oportunitățile scanate și boții activi, apoi răspunde cu **un singur obiect JSON strict** care conține cel mult `maxActionsPerCycle` acțiuni dintre:
 
 `OPEN_GRID` · `STOP_BOT` · `AMEND_BOT` · `HOLD`
 
-`HOLD` este un răspuns valid și profesional — modelul este instruit explicit să nu facă nimic dacă nu există un setup bun.
+`HOLD` este un răspuns valid — modelul este instruit explicit să nu facă nimic dacă nu există un setup bun. **Model implicit**: `deepseek-chat` la `https://api.deepseek.com` (API compatibil OpenAI).
 
-**Model implicit**: `deepseek-chat` la `https://api.deepseek.com` (API compatibil OpenAI). Modelul și base URL-ul se pot schimba din config.
+### 6.2 Ce primește la fiecare ciclu (contextul)
 
-### 5.2 Ce primește la fiecare ciclu (contextul)
+1. **Re-scan proaspăt** al oportunităților `_UM_XPERP` (dacă `scanBeforeDecision` e activ).
+2. **Confirmare multi-scan** (`agentScanConfirmation.ts`): un candidat devine eligibil pentru deschidere abia după ce a trecut de **ultimele 2 priviri** ale scannerului (nu pe o singură fotografie de moment).
+3. **Cont**: mod execuție, kill switch, equity, fond liber, marjă angajată, PnL sesiune, comisioane maker/taker.
+4. **Limite**: buget/bot, rezervă minimă, boți maximi simultan, sloturi libere, levier maxim, praguri de scor și profit net/grilă, cooldown-uri active, limită de pierdere pe sesiune.
+5. **Boți activi**: algoId/botId, instId, range, grile, levier, marjă, PnL, SL/TP, vârstă în minute, număr de arbitraje.
+6. **Candidați** (top `maxOpportunitiesInPrompt`, implicit 12): scor de eligibilitate, profit net estimat/grilă, variantă de range, investiție minimă, preț curent.
 
-1. **Re-scan proaspăt** al oportunităților `_UM_XPERP` (dacă `scanBeforeDecision` e activ) — agentul nu decide niciodată pe un scan vechi.
-2. **Cont**: mod execuție, kill switch, echity, fond liber, marjă angajată, PnL sesiune, comisioane maker/taker.
-3. **Limite**: buget/bot, rezervă minimă, boți maximi simultan, sloturi libere, levier maxim, praguri de scor și profit net/grilă, cooldown-uri active, limită de pierdere pe sesiune.
-4. **Boți activi**: algoId, instId, range, grile, levier, marjă, PnL, SL/TP, vârstă în minute, număr de arbitraje.
-5. **Candidați** (top `maxOpportunitiesInPrompt`, implicit 12): scor de eligibilitate, profit net estimat/grilă, variantă de range, investiție minimă OKX, preț curent.
-
-### 5.3 Ce răspunde (contract JSON)
+### 6.3 Contract JSON și Validatorul determinist (`validateActions()`)
 
 ```json
 {
@@ -148,8 +242,8 @@ Un strat de decizie LLM **peste** motorul de grid nativ OKX. La fiecare ciclu ci
       "type": "OPEN_GRID",
       "instId": "BTC-USD_UM_XPERP",
       "minPx": 0, "maxPx": 0, "gridNum": 6,
-      "runType": "1", "lever": 3, "sz": 20,
-      "stopLossPct": 8, "takeProfitPct": 15,
+      "runType": "1", "lever": 2, "sz": 12,
+      "stopLossPct": 12, "takeProfitPct": 15,
       "rationale_ro": "de ce exact acest range"
     },
     { "type": "STOP_BOT", "algoId": "...", "stopType": "1", "rationale_ro": "..." },
@@ -159,615 +253,298 @@ Un strat de decizie LLM **peste** motorul de grid nativ OKX. La fiecare ciclu ci
 }
 ```
 
-Răspunsul este parsat tolerant (se extrage obiectul JSON), dar acțiunile sunt **normalizate și validate** — vezi mai jos.
+Fiecare `OPEN_GRID` trece determinist prin regulile de validare (`allowOpenBots`, kill switch, mod `LIVE`, credențiale OKX, absență conflict de autoritate cu Autopilot-ul, limită pierdere zilnică, max acțiuni/ciclu, sloturi libere, instrument valid `_UM_XPERP`, confirmare pe 2 scanuri, cooldown simbol, scor minim, profit net/grilă, geometrie range cu deviație validă și preț în interior, sizing & rezervă minimă, SL/TP în limite).
 
-### 5.4 Validatorul determinist (`validateActions()`)
+### 6.4 Guardrails dure (independente de LLM)
 
-Fiecare `OPEN_GRID` trece, în ordine, prin regulile de mai jos. Prima care pică respinge acțiunea, iar **motivul exact apare în jurnal**:
-
-| Regulă | Motiv de respingere (cum îl vezi în UI) |
-|---|---|
-| `allowOpenBots` | „Deschiderea autonomă de boți este dezactivată…” |
-| kill switch | „Kill Switch este activat.” |
-| mod execuție | „Modul de execuție este PAPER. Agentul NU comută modul singur…” |
-| credențiale OKX | „Cheile API OKX nu sunt configurate.” |
-| conflict de autoritate | Autopilot-ul nativ OKX este activ → un singur trader automat o dată |
-| limită pierdere sesiune | „Limita de pierdere pe sesiune a fost atinsă…” |
-| acțiuni/ciclu | „Limita de acțiuni per ciclu (n) a fost atinsă.” |
-| sloturi | „Toate sloturile sunt ocupate (n boți maxim).” |
-| instrument | necunoscut / în afara listei / **nu este `_UM_XPERP`** / există deja bot pe simbol |
-| eligibilitate | „Candidatul … nu este eligibil: motiv.” |
-| cooldown | „Cooldown activ pe SYMBOL (încă n min).” |
-| scor | „Scor n sub pragul minim m…” |
-| profit net/grilă | „Profit net/grilă x% sub pragul y%.” |
-| geometrie range | `minPx > 0`, `maxPx > minPx`, **prețul curent în interiorul `[minPx, maxPx]`**, deviație ≤ **25%** pe fiecare parte |
-| sizing | `gridNum` 2-100, `lever` 1-`maxLeverage`, `sz` = marja calculată determinist (estimată pentru 1 lot/nivel, plafonată la `budgetPerBotUSDT`), fond liber după rezervă; estimarea `min_inv_usdt` este **consultativă** (nu poate refuza deschiderea) |
-| SL/TP | `stopLossPct` 1-`hardStopLossPct`, `takeProfitPct` 1-300 |
-
-`STOP_BOT` / `AMEND_BOT` sunt mult mai permisive (reduc riscul): trebuie doar ca `algoId` să existe între boții gestionați de TB5, iar la `AMEND` SL să fie **sub** preț și TP **peste** preț.
-
-### 5.5 Guardrails dure (nu depind de LLM)
-
-Rulate la fiecare ciclu, indiferent ce a răspuns modelul. Dacă un bot încalcă oricare, se emite `STOP_BOT` (`stopType='1'`) marcat **`GUARDRAIL`** în jurnal:
+Rulate la fiecare ciclu înaintea acțiunilor propuse de model; la încălcare emit `STOP_BOT` marcat **`GUARDRAIL`** în jurnal:
 
 | Condiție | Prag implicit |
 |---|---|
-| PnL ≤ −X% din marjă | `hardStopLossPct` = 12% |
-| Distanță până la lichidare ≤ Y% | `hardMinLiqDistancePct` = 12% (plafonat la ~88/levier % ca să rămână posibil la 10x) |
-| Preț în afara `[minPx, maxPx]` | — |
-| 0 arbitraje în ≥ Z min (PnL ignorat dacă `stopIfPassive`) | `hardMaxNoFillMinutes` = 180 min, **minim 60** |
+| PnL ≤ −X% din marjă | `hardStopLossPct` = **12%** |
+| Distanță până la lichidare ≤ Y% | `hardMinLiqDistancePct` = **12%** |
+| Preț în afara `[minPx, maxPx]` (cu confirmare breakout) | — |
+| 0 arbitraje în ≥ Z min (`stopIfPassive`) | `hardMaxNoFillMinutes` = **240 min** (minim admis: 60 min) |
 
-**Stop-urile sunt în % din MARJĂ, grila e în % din PREȚ** — la levier L, o mișcare de 1% a
-prețului costă L% din marjă. De aceea levierul nu e liber: `lever ≤ hardStopLossPct / jumătate de
-bandă`, iar `stopLossPct` are podeaua `levier × jumătate de bandă` (o plimbare completă până la
-marginea benzii). Fără asta, un bot deschis la 10x pe o bandă de ±4.4% (SOXL) e oprit de **o
-singură treaptă** (11.1% din marjă) în timp ce stop-ul era 2% — măsurat pe boții din 2026-11-10,
-opriți cu pierdere în 29–40 de minute.
+**Unități consecvente**: stop-urile sunt în **% din MARJĂ**, iar grila este în **% din PREȚ** — la levier $L$, o mișcare de 1% a prețului costă $L\%$ din marjă. De aceea `maxLeverageForBand` (`gridPlan.ts`) limitează levierul în funcție de jumătatea benzii și de `hardStopLossPct`.
 
-Acțiunile de guardrail se execută **înaintea** celor propuse de model și nu pot fi anulate de un `HOLD`.
+### 6.5 Fallback determinist (`LOCAL_FALLBACK`) & Moduri
 
-> Numărătoarea de arbitraje vine din **telemetria live TB5** (`getNativeGridBotsSnapshot()`), nu din snapshot-ul static scris la creare pentru boții `AUTO_LIMIT`. Snapshot-ul acela rămâne veșnic la `0 arbitraje / PnL 0` (nu există algo OKX pentru `_UM_XPERP`), deci citit direct ar face ca regula „bot pasiv” să oprească **fiecare** bot exact la prag, inclusiv pe cei care aveau deja round-trip-uri înjumătățite.
+Fără cheie API sau la eroare/timeout DeepSeek, agentul folosește ranking-ul determinist TB5 (`LOCAL_FALLBACK`) și aplică același validator.
 
-### 5.6 Fallback determinist (`LOCAL_FALLBACK`)
-
-Fără cheie API sau la eroare/timeout de la DeepSeek: agentul folosește ranking-ul determinist TB5 (eligibili, peste pragurile de scor și profit, fără bot deja activ, sortat după scor) și produce aceleași tipuri de acțiuni. Toate trec prin **același** validator. În jurnal, `engine` = `LOCAL_FALLBACK` — deci știi mereu dacă a gândit un model sau o regulă.
-
-### 5.7 Ce NU face niciodată (invarianți)
-
-- Nu schimbă modul de execuție (`PAPER`/`LIVE`) — nici măcar ca să „ajute”.
-- Nu atinge kill switch-ul, credențialele OKX, levierul global sau contul paper.
-- Nu cuplează/decuplează Autopilot-ul nativ și nu îl ocolește: dacă e activ → `authorityConflict`, zero deschideri.
-- Nu deschide grid nativ dacă modul nu e deja `LIVE` (capital real, asumat de tine).
-- Nu inventează instrumente: doar candidați din scanul `_UM_XPERP`.
-- Nu mai încearcă gridul nativ OKX pe `_UM_XPERP`: ruta `/tradingBot/grid/*` respinge aceste id-uri (verificat read-only: `orders-algo-pending` + `BTC-USD_UM_XPERP-310404` → `51001`, în timp ce `BTC-USDT-SWAP` întoarce listă goală; apoi `order-algo` → `51000`). Deci `OPEN_GRID` merge direct pe execuția cu ordine (`AUTO_LIMIT`), fără un apel sortat eșecului. Comutatorul `preferNativeAlgo` rămâne activ doar pentru id-uri `-SWAP`.
-- Nu își modifică singur limitele ca să „încapă” o acțiune — refuză și jurnalizează motivul.
-
-### 5.8 Moduri și semnificația `dryRun`
-
-| Mod | Bucla | Execută? | `dryRun` |
+| Mod | Buclă | Execută? | `dryRun` |
 |---|---|---|---|
 | `OFF` | oprită | nu (doar cicluri manuale) | `true` |
 | `ADVISOR` | activă la `runIntervalSec` | **nu** — analizează, validează, jurnalizează | `true` |
 | `AUTONOMOUS` | activă | **da** — execută acțiunile aprobate | `false` |
 
-`dryRun = (mode !== 'AUTONOMOUS')`. Deci `OFF` și `ADVISOR` produc decizii complete, cu respingeri motivate, **fără nicio execuție**.
+### 6.6 Unde vezi deciziile
 
-### 5.9 Unde vezi ce a gândit
-
-- **Tab 8** → jurnal decizii: oră, `DRY-RUN`/`EXECUTAT`, mod, engine, trigger, latență, tokens, încredere, regim, sumar RO, acțiuni aprobate, acțiuni `GUARDRAIL`, respingeri cu motiv, rezultate per acțiune.
-- **Tab 4** → audit log: `AGENT_DECISION`, `AGENT_ACTION`, `AGENT_GUARDRAIL`, `AGENT_ERROR`.
-- **Telegram** (dacă `notifyTelegram` e activ) — sumarul fiecărui ciclu.
-- **Fișier**: `.data/deepseek_agent_decisions.json` (ultimele 100).
+- **Tab 8** (`DEEPSEEK AGENT`): jurnal decizii cu mod, `DRY-RUN`/`EXECUTAT`, `engine` (`DEEPSEEK`/`LOCAL_FALLBACK`), latență, tokeni, cost estimat, acțiuni aprobate/respinse și acțiuni `GUARDRAIL`.
+- **Tab 4** (`GRID JOURNAL & LOGURI`): audit `AGENT_DECISION`, `AGENT_ACTION`, `AGENT_GUARDRAIL`, `AGENT_ERROR`.
+- **Telegram** (dacă `notifyTelegram` e activ) și fișierul `.data/deepseek_agent_decisions.json` (ultimele 100 decizii).
 
 ---
 
-## 6. Setup de la zero
+## 7. Setup de la zero
 
-### 6.1 Cerințe
+### 7.1 Cerințe
 
-**Hardware/software minim** (orice laptop din ultimii 8 ani e suficient — aplicația nu antrenează
-nimic local, doar servește UI-ul și cheamă API-uri):
-
-| | Minim | Recomandat |
+| Resursă | Minim | Recomandat |
 |---|---|---|
 | RAM | 2 GB liberi | 4 GB+ liberi |
-| Disc | 1 GB liber (node_modules + build) | 2 GB |
-| Procesor | orice x64/arm64 | — |
-| Rețea | necesară (OKX + opțional DeepSeek) | — |
+| Disc | 1 GB liber (`node_modules` + `dist/`) | 2 GB |
+| Node.js | **v22 LTS** | v22 LTS |
+| Rețea | acces OKX (și opțional DeepSeek / Telegram) | — |
 
-**Conturi / chei (toate opționale, vezi §6.7):**
-
-- Cont OKX EEA — necesar doar pentru `LIVE`; pe `PAPER` poți rula fără nicio cheie.
-- Chei API OKX cu permisiuni de trading (**fără** withdraw).
+**Conturi / chei (opționale la început):**
+- Cont OKX EEA — necesar doar pentru `LIVE` / `OKX Demo` (pe `PAPER` poți rula fără chei).
+- Chei API OKX cu permisiuni de trading (**fără** withdraw, preferabil cu IP whitelist).
 - Opțional: bot Telegram (`@BotFather`), cheie DeepSeek (`platform.deepseek.com`).
 
----
+### 7.2 Instalare — Windows
 
-### 6.2 Instalare — Windows
+1. Instalează **Git** (`https://git-scm.com/download/win`) și **Node.js 22 LTS** (`https://nodejs.org`).
+2. Verifică într-un PowerShell nou:
+   ```powershell
+   node -v
+   npm -v
+   ```
+3. Creează un folder fără spații și fără sincronizare OneDrive (ex. `C:\AutoTrade`), clonează proiectul și instalează dependențele:
+   ```powershell
+   cd C:\AutoTrade
+   git clone <repository-url> AutoTrade-v5
+   cd AutoTrade-v5
+   npm install
+   Copy-Item .env.example .env
+   npm run dev
+   ```
+4. Deschide `http://localhost:3000`. Lasă fereastra PowerShell deschisă cât rulează serverul (`Ctrl + C` pentru oprire).
 
-> **Novici: urmează pașii în ordine, nu sări niciunul.** Fiecare pas spune *ce trebuie să vezi*;
-> dacă nu vezi asta, te oprești la pasul respectiv.
+### 7.3 Instalare — macOS
 
-**Pasul 1 — instalează Git.**
-Deschide https://git-scm.com/download/win → descarcă → rulează installer-ul → **Next** de 8 ori
-(setările implicite sunt bune) → **Install** → **Finish**.
+1. Deschide **Terminal**, instalează Homebrew + Node.js 22 (sau installer-ul `.pkg` LTS de pe `nodejs.org`):
+   ```bash
+   brew install node@22
+   brew link --overwrite node@22
+   ```
+2. Pune proiectul în afara iCloud (`~/AutoTrade`, **nu** în `Desktop`/`Documents`/`Downloads`):
+   ```bash
+   mkdir -p ~/AutoTrade && cd ~/AutoTrade
+   git clone <repository-url> AutoTrade-v5
+   cd AutoTrade-v5
+   npm install
+   cp .env.example .env
+   npm run dev
+   ```
+3. Deschide `http://localhost:3000`.
 
-**Pasul 2 — instalează Node.js 22 LTS.**
-Deschide https://nodejs.org → butonul mare **LTS** (NU "Current") → descarcă fișierul `.msi` →
-rulează → **Next** până la **Install** → **Finish**.
-
-⚠️ **Nu sări peste Node.** Aplicația e scrisă în TypeScript și are nevoie de Node ca să ruleze.
-Windows poate afișa un prompt „Do you want to allow this app to make changes" — apasă **Yes**.
-
-**Pasul 3 — verifică instalarea.**
-Deschide **Start** → scrie `PowerShell` → click dreapta → **Run as administrator** → **Yes**.
-Lipește exact asta și apasă Enter:
-
-```powershell
-node -v
-npm -v
-```
-
-Ce trebuie să vezi: două numere de versiune, `v22.` sau mai mare și un `10.` sau mai mare.
-
-- Dacă vezi `'node' is not recognized` → **închide PowerShell și deschide-l din nou** (Windows
-  încarcă PATH-ul doar la pornire). Dacă tot nu merge, repornește calculatorul și reia Pasul 2.
-
-**Pasul 4 — alege unde pui proiectul.**
-Creează un folder **fără spații și fără diacritice** în nume, de exemplu `C:\AutoTrade`.
-Nu folosi `C:\Program Files` (cere drepturi de administrator) și nu folosi Desktop dacă Desktop-ul
-e sincronizat cu OneDrive (conflicte de fișiere în `node_modules`).
-
-**Pasul 5 — descarcă proiectul.** În PowerShell:
-
-```powershell
-cd C:\AutoTrade
-git clone <repository-url> AutoTrade-v5
-cd AutoTrade-v5
-```
-
-Ce trebuie să vezi: `Cloning into 'AutoTrade-v5'...` și la final un rând cu fișiere descărcate.
-
-**Pasul 6 — instalează dependențele.** (durează 1–3 minute, e normal)
-
-```powershell
-npm install
-```
-
-Ce trebuie să vezi: `added 400+ packages`. Avertismentele `npm warn` sunt **normale** — doar
-`npm error` oprește instalarea.
-
-**Pasul 7 — creează fișierul de configurare.**
-
-```powershell
-Copy-Item .env.example .env
-```
-
-⚠️ Fișierul `.env` conține chei și **nu se urcă niciodată în git** (e deja blocat în `.gitignore`).
-Lasă-l gol pentru început — poți pune cheile și din interfață, în tab 5.
-
-**Pasul 8 — pornește.**
-
-```powershell
-npm run dev
-```
-
-Ce trebuie să vezi: `Server running on http://localhost:3000`. Deschide adresa în browser.
-
-⚠️ **Lasă fereastra PowerShell deschisă** cât timp folosești aplicația — dacă o închizi, serverul
-moare. Pentru a opri: click în fereastră și `Ctrl + C`.
-
-**Pasul 9 — primul contact.** Vezi §6.9.
-
----
-
-### 6.3 Instalare — macOS
-
-⚠️ **Atenție la procesor, nu la an.** Apple a schimbat arhitectura în 2020. Verifică:
-**Menu Apple (🍎) → About This Mac** → uită-te la rândul **Chip** / **Processor**.
-
-- „Apple M1 / M2 / M3 / M4" → **Apple Silicon**
-- „Intel Core i5 / i7 / i9" → **Intel**
-
-Toți pașii sunt identici pentru ambele; diferă doar **Pasul 2a**, unde Homebrew se instalează într-un
-folder diferit. Restul e la fel.
-
-**Pasul 1 — deschide Terminal.**
-`Command + Space` → scrie `Terminal` → Enter. O fereastră goală cu text alb e normală.
-
-Dacă pe Mac nu ai rulat **niciodată** un instrument de dezvoltare, macOS poate cere instalarea
-*Command Line Tools* la primul `git` — acceptă (fereastră mică → **Install**, 2–3 minute).
-
-**Pasul 2a — instalează Homebrew (managerul de pachete).**
-Lipește în Terminal, o singură linie, și apasă Enter:
-
-```bash
-/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
-```
-
-Va cere **parola Mac-ului**. ⚠️ **Când tastezi parola nu apare nimic pe ecran** — nici steluțe.
-E normal: scrie-o și apasă Enter.
-
-Dacă Mac-ul e **Apple Silicon**, la final Homebrew îți afișează două comenzi de tipul
-`echo 'eval "$(/opt/homebrew/bin/brew shellenv)"' >> ~/.zprofile`. **Rulează-le**, altfel nu vei
-găsi `brew` mai târziu.
-
-Verifică: `brew --version` → trebuie să afișeze `Homebrew 4.x`.
-
-**Pasul 2b — instalează Node.js 22.**
-
-```bash
-brew install node@22
-brew link --overwrite node@22
-```
-
-Verifică: `node -v` → `v22.` sau mai mare.
-
-> **Alternativa fără Homebrew**: descarcă installer-ul `.pkg` de pe https://nodejs.org (butonul
-> **LTS**) și rulează-l. Funcționează la fel de bine — folosește varianta asta dacă Pasul 2a ți se
-> pare complicat.
-
-**Pasul 3 — verifică tot.**
-
-```bash
-node -v
-npm -v
-git --version
-```
-
-Trei rânduri cu versiuni. Dacă vezi `command not found: node` → revino la Pasul 2b și verifică dacă
-ai rulat comenzile `brew shellenv` pentru Apple Silicon.
-
-**Pasul 4 — alege unde pui proiectul.**
-
-```bash
-mkdir -p ~/AutoTrade
-cd ~/AutoTrade
-```
-
-⚠️ **Nu pune proiectul în `Desktop`, `Documents` sau `Downloads`**: macOS și iCloud Drive aplică
-sincronizare și permisiuni pe acele foldere, iar `node_modules` are zeci de mii de fișiere mici —
-sincronizarea poate bloca instalarea sau umple spațiul iCloud. `~/AutoTrade` e în afara lor.
-
-**Pasul 5 — descarcă proiectul.**
-
-```bash
-git clone <repository-url> AutoTrade-v5
-cd AutoTrade-v5
-```
-
-**Pasul 6 — instalează dependențele.**
-
-```bash
-npm install
-```
-
-Aceiași pași ca pe Windows: 1–3 minute, `npm warn` e normal, doar `npm error` oprește.
-
-> Dacă vezi `EACCES: permission denied`: **nu** rula cu `sudo` (ar strica permisiunile definitiv).
-> Cauza e aproape sigur că proiectul e într-un folder pe care contul tău nu îl deține — mută-l în
-> `~/` conform Pasului 4.
-
-**Pasul 7 — creează `.env`.**
-
-```bash
-cp .env.example .env
-```
-
-**Pasul 8 — pornește.**
-
-```bash
-npm run dev
-```
-
-Ce trebuie să vezi: `Server running on http://localhost:3000` → deschide în browser.
-
-⚠️ **Lasă fereastra Terminal deschisă.** Pentru a opri: `Ctrl + C`.
-
-Dacă macOS afișează „Node wants to accept incoming network connections" (Firewall): apasă
-**Allow**. Serverul ascultă pe `localhost`, conexiunea e locală.
-
----
-
-### 6.4 Ce NU funcționează la fel pe macOS
-
-Sunt singurele diferențe față de Windows. Restul aplicației e identic.
+### 7.4 Diferențe Windows vs macOS
 
 | Comandă | Windows | macOS | Notă |
 |---|---|---|---|
-| `npm run clean` | funcționează | **eșuează** | scriptul folosește `rm -rf` (comandă Linux / Git-Bash, nu bash-ul de pe Mac). Rulare manuală: `rm -rf dist server.js` |
-| `npm run electron:build` | funcționează | **nu e suportat** | scriptul e `--win --x64`. Pe Mac aplicația se rulează din **browser** (`npm run dev`) — nu ai nevoie de Electron ca să folosești terminalul |
-| `npm run cap:build:apk` | necesită Android Studio | necesită Android Studio | opțional, doar dacă instalezi aplicația pe un telefon Android |
+| `npm run clean` | funcționează | poate eșua dacă nu ai `rm` compatibil sau folosești shell restrâns | alternativă manuală: `rm -rf dist server.js` |
+| `npm run electron:build` | funcționează | **nu e suportat** (`--win --x64`) | pe Mac folosești browserul la `localhost:3000` |
+| `npm run dev`, `build`, `start`, `lint`, `test` | identice | identice | — |
 
-Toate celelalte comenzi (`npm run dev`, `npm run build`, `npm start`, `npm run lint`, `npm test`)
-sunt identice pe Windows și macOS.
-
----
-
-### 6.5 Dacă ceva nu merge la instalare
-
-| Ce vezi | Cauză | Fix |
-|---|---|---|
-| `'node' is not recognized` (Windows) | PowerShell deschis înainte de instalarea Node | închide și redeschide PowerShell; dacă persistă, repornește PC-ul |
-| `'git' is not recognized` (Windows) | Git neinstalat sau PATH neîncărcat | reinstalează Git, redeschide PowerShell |
-| `command not found: brew` (Mac, Apple Silicon) | ai omis comenzile `brew shellenv` | `echo 'eval "$(/opt/homebrew/bin/brew shellenv)"' >> ~/.zprofile` apoi `source ~/.zprofile` |
-| `EACCES: permission denied` (Mac) | proiectul e într-un folder al altui cont | **nu** folosi `sudo`; mută proiectul în `~/AutoTrade` |
-| `Port 3000 already in use` | altă instanță rulează deja | oprește fereastra veche cu `Ctrl + C`; pe Mac: `lsof -ti:3000 \| xargs kill` |
-| Instalarea pare blocată la `node_modules` | antivirus (Windows) sau iCloud sync (Mac) | adaugă folderul proiectului în excluderile antivirusului / mută-l în afara Desktop-Documents |
-| Pagina nu se încarcă la `localhost:3000` | serverul nu rulează sau a crăpat | uită-te în fereastra Terminal: trebuie să fie încă deschisă, fără erori roșii |
-| `npm error ERESOLVE` | versiuni de dependențe incompatibile | `npm install --legacy-peer-deps` |
-| Ecran alb în browser | build-ul UI a picat | `npm run build` și citește eroarea; rulează `npm run lint` |
-
-**Regula generală pentru novici**: dacă apare text roșu cu `npm error` și nu înțelegi, copiază tot
-blocajul într-o discuție — nu rula comenzi de „reparare" găsite pe internet (`sudo rm -rf`,
-`chmod 777`) înainte să afli cauza.
-
----
-
-### 6.7 `.env` (pornește de la `.env.example`)
+### 7.5 `.env` (pornește de la `.env.example`)
 
 | Variabilă | Obligatoriu | Rol |
 |---|---|---|
 | `BOT_CONTROL_TOKEN` | **da, în producție** | token pentru rutele de control (`x-bot-token` / `Bearer` / `?token=`). Generabil cu `openssl rand -hex 24` |
-| `OKX_API_KEY` / `OKX_SECRET_KEY` / `OKX_PASSPHRASE` | pentru LIVE | fallback dacă nu le salvezi din UI |
-| `DEEPSEEK_API_KEY` | pentru AI complet | alternativă la cheia salvată din UI (tab 5 sau tab 8) |
-| `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | opțional | notificări + comenzi (chat ID se auto-împerechează la primul mesaj) |
-| `NODE_ENV` | recomandat `production` pe server | în producție, fără `BOT_CONTROL_TOKEN` se generează un token aleator la fiecare pornire |
+| `OKX_API_KEY` / `OKX_SECRET_KEY` / `OKX_PASSPHRASE` | pentru LIVE | fallback dacă nu le salvezi din UI (tab 5) |
+| `DEEPSEEK_API_KEY` | pentru AI LLM | fallback dacă nu o salvezi din UI (tab 5 sau tab 8) |
+| `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | opțional | notificări + comenzi (`chatId` se auto-împerechează la primul mesaj) |
+| `NODE_ENV` | `production` pe server | în producție, fără `BOT_CONTROL_TOKEN`, se generează un token aleator la fiecare pornire |
 
-> Cheile pot fi introduse și din UI și se salvează în `.data/`, care este gitignored: **OKX** din tab 5, **DeepSeek** din tab 5 (cardul *Configurare API DeepSeek*) sau din tab 8. Ambele locuri scriu aceeași cheie, prin același endpoint — nu există două surse de adevăr.
+> Cheile introduse din UI se salvează în `.data/` (gitignored).
 
-### 6.8 Pornire
+### 7.6 Pornire & Repornire
 
 ```bash
 npm run dev      # dezvoltare (tsx server.ts) -> http://localhost:3000
 npm run build    # vite build + esbuild -> dist/server.cjs
-npm start        # productie (node dist/server.cjs)
+npm start        # producție (node dist/server.cjs)
 ```
 
-Alte scripturi: `npm run lint` (tsc --noEmit), `npm test`, `npm run clean`, `npm run emergency-stop`, plus shell-uri alternative `electron:dev` / `electron:build` (Windows) și `cap:build:apk` (Android, folder `android/`).
-
-> **macOS**: `npm run clean` și `npm run electron:build` nu sunt portabile — vezi §6.4. Pentru tot
-> restul, comenzile de mai sus sunt identice pe Windows și pe Mac.
-
-**Repornire pe Windows (oprește instanța de pe portul 3000, pornește una nouă, verifică health):**
-
+Repornire curată pe Windows (oprește instanța de pe portul `3000`, face flush atomic al store-urilor via `/api/bot/prepare-shutdown`, pornește proces nou și verifică health):
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\restart-app.ps1
 ```
 
-### 6.9 Primul contact
+---
 
-1. Deschide `http://localhost:3000` → modul e `PAPER`, capital virtual 500 USDT.
-2. Tab **5** → introdu cheile OKX → **Test conexiune** → lasă **OKX Demo** bifat la început.
-3. Tab **1** → **Scan** → vezi oportunitățile `_UM_XPERP` (scor, profit net/grilă, range propus).
-4. Rămâi pe `PAPER` până înțelegi cum se comportă un range.
+## 8. Activarea AI — checklist operațional
+
+> Regula de aur: **ADVISOR mai întâi, AUTONOMOUS doar după ce ai verificat jurnalul.**
+
+1. **Tab 5 sau Tab 8**: salvează cheia DeepSeek (sau setează `DEEPSEEK_API_KEY` în `.env`).
+2. **Tab 8**: setează limitele (§9) și apasă **Salvează**.
+3. **Tab 8**: apasă **CICLU MANUAL** cât modul e `OFF` → verifici în jurnal o decizie `DRY-RUN` cu motive concrete.
+4. **Tab 8**: treci pe **ADVISOR** (`LOOP ACTIV`) și urmărește câteva cicluri.
+5. **Tab 5**: pentru execuție reală, setează `LIVE` (cu **OKX Demo** bifat pentru testare, sau debifat pentru bani reali) și asigură-te că Autopilot-ul nativ e oprit.
+6. **Tab 8**: treci pe **AUTONOMOUS** (cu confirmare) și monitorizează execuțiile în tab 1 și auditul `AGENT_*` în tab 4.
 
 ---
 
-## 7. Activarea AI — checklist operațional
+## 9. Referință configurație `DeepSeekAgent`
 
-> Regula de aur: **ADVISOR mai întâi, AUTONOMOUS doar după ce ai citit jurnalul câteva zile.**
+Valorile implicite reale din `DEFAULT_DEEPSEEK_AGENT_CONFIG` (dimensionate conservator pentru un cont mic, ~45 USDT) și limitele de clamp aplicate de server în `normaliseConfig()`:
 
-| Pas | Unde | Ce faci | Ce trebuie să vezi |
+| Câmp | Default | Interval clamp | Ce face |
 |---|---|---|---|
-| 1 | tab 5 sau 8 | Salvează cheia DeepSeek (sau pune `DEEPSEEK_API_KEY` în `.env`) | badge `CHEIE SETATA`, `ENGINE: DEEPSEEK` după primul ciclu |
-| 2 | tab 8 | Setează limitele (§8) | `MODIFICARI NESALVATE` dispare după salvare |
-| 3 | tab 8 | Apasă **CICLU MANUAL** (modul e încă `OFF`) | o decizie `DRY-RUN` în jurnal, cu respingeri motivate |
-| 4 | tab 8 | Citește 5-10 decizii: „de ce nu a deschis?” | motivele sunt concrete (scor, profit/grilă, cooldown, sloturi, range) |
-| 5 | tab 8 | Treci pe **ADVISOR** | `LOOP ACTIV`, decizii noi la fiecare `runIntervalSec` |
-| 6 | tab 5 | Pentru execuție reală: `LIVE` + **OKX Demo debifat**, credențiale reale, Autopilot nativ **oprit** | fără banner `CONFLICT DE AUTORITATE` |
-| 7 | tab 8 | Verifică: `budget/bot` ≤ 1-2% din echity, `maxConcurrentBots` mic, rezervă confortabilă | — |
-| 8 | tab 8 | Treci pe **AUTONOMOUS** (cere confirmare) | prima execuție apare ca `EXECUTAT`, cu `algoId` |
-| 9 | tab 1 / 4 | Urmărește boții deschiși + audit `AGENT_*` | boți `running`, arbitraje > 0 în jurnal |
-
-**Valori recomandate pentru primul run real** (conservator):
-
-| Setare | Recomandare |
-|---|---|
-| `budgetPerBotUSDT` | 10-20 USDT |
-| `maxConcurrentBots` | 1-2 |
-| `minReserveUSDT` | ≥ 30% din fondul liber |
-| `maxLeverage` | 2-3 |
-| `minSuitabilityScore` | 75-80 |
-| `minNetProfitPerGridPct` | 0.10-0.15 |
-| `dailyLossLimitUSDT` | ~2-3% din echity |
-| `runIntervalSec` | 300 |
-| `maxActionsPerCycle` | 1 |
-
-**Rutina zilnică (5 minute)**: tab 8 → jurnal (ce a respins și de ce) → tab 1 (boți activi, PnL) → tab 4 (audit) → ajustezi cel mult un parametru o dată.
-
----
-
-## 8. Referință configurație AI
-
-Toate valorile sunt **clamp-ate** de server (`updateConfig`): ce pui în afara intervalului este tăiat la limită, nu respins.
-
-| Câmp | Default | Interval | Ce face |
-|---|---|---|---|
-| `mode` | `OFF` | OFF/ADVISOR/AUTONOMOUS | modul de operare |
-| `model` | `deepseek-chat` | — | modelul LLM |
+| `mode` | `OFF` | `OFF`/`ADVISOR`/`AUTONOMOUS` | modul de operare |
+| `model` | `deepseek-chat` | — | modelul LLM (`deepseek-chat` / `deepseek-reasoner`) |
 | `baseUrl` | `https://api.deepseek.com` | — | endpoint compatibil OpenAI |
-| `temperature` | 0.25 | 0-1.5 | creativitate (0 = determinist) |
-| `maxTokens` | 1600 | 400-8000 | buget de răspuns |
-| `runIntervalSec` | 300 | 60-3600 | perioada ciclului |
-| `maxActionsPerCycle` | 2 | 1-5 | câte acțiuni poate propune |
-| `maxConcurrentBots` | 1 | 1-5 | câți boți gestionează |
-| `budgetPerBotUSDT` | 12 | 5-500 | marjă maximă per grid |
-| `minReserveUSDT` | 0 | 0-10000 | cash care nu se atinge (0 = acceptat pe un cont de 15 USDC) |
-| `maxTotalMarginUSDT` | 12 | 5-500 | plafon de marjă cumulat al agentului (1 grid) |
-| `maxLeverage` | 2 | 1-10 | plafon levier (proprietarul îl ridică din tab; valoarea reală e `min(setat, 12 / jumătate de bandă)` — vezi relația stop/levier de mai sus) |
-| `minSuitabilityScore` | 70 | 30-98 | prag eligibilitate |
-| `minNetProfitPerGridPct` | 0.05 | 0.01-5 | profit net minim per grilă |
-| `cooldownMinutesPerSymbol` | 45 | 45-1440 | pauză după stop/deschidere pe simbol |
-| `dailyLossLimitUSDT` | 25 | 0-100000 | blocaj la pierdere pe sesiune |
-| `maxOpportunitiesInPrompt` | 12 | 3-30 | câți candidați intră în prompt |
-| `allowedSymbols` / `blockedSymbols` | `[]` | — | white/blacklist |
-| `allowOpenBots` / `allowStopBots` / `allowAmendBots` | `true` | bool | ce tipuri de acțiuni sunt permise |
-| `scanBeforeDecision` | `true` | bool | re-scan înainte de decizie |
-| `notifyTelegram` | `true` | bool | trimite deciziile pe Telegram |
-| `fallbackEnabled` | `true` | bool | permite `LOCAL_FALLBACK` |
-| `enforceHardGuardrails` | `true` | bool | activează §5.5 |
-| `hardStopLossPct` | 12 | 2-60 | guardrail SL (% din marjă) |
-| `hardMinLiqDistancePct` | 12 | 3-60 | guardrail distanță lichidare |
-| `hardMaxNoFillMinutes` | 180 | 60-1440 | guardrail „0 arbitraje” (sub 60 min = fals pozitiv garantat) |
-| `ownUniverseScan` | `true` | bool | scan propriu al agentului (crossings/h), nu scorurile aplicației |
-| `universeScanSize` | 25 | 5-60 | câte contracte intră în scanul adânc, per ciclu |
-| `universeScanMode` | `pool` | `pool` / `rotation` / `turnover` | cum se aleg cele `universeScanSize` — vezi mai jos |
-| `poolSize` | 50 | 5-60 | câte contracte din univers țin lumânări (pool-ul de elită) |
-| `poolRefreshMinutes` | 180 | 15-1440 | la cât timp pool-ul e reales din tot universul |
-| `minCrossingsPerHour` | 0.35 | 0.05-5 | prag sub care nu deschide |
-| `stopIfPassive` | `true` | bool | oprește un bot fără arbitraje doar după deadline-ul recalculat |
-| `preferNativeAlgo` | `true` | bool | grid nativ OKX (ignorat pe `_UM_XPERP`) |
-| `pricePer1MInputUSD` / `pricePer1MInputCachedUSD` / `pricePer1MOutputUSD` | 0.27 / 0.07 / 1.10 | 0-1000 | doar pentru **estimarea** costului API din tab |
-
-Contoare read-only: `totalCycles`, `totalActionsExecuted`, `totalErrors`, `consecutiveErrors`, `symbolCooldowns`, `lastDecisionAt`, `lastError`.
-
-### Cum alege agentul ce scanează (`universeScanMode`)
-
-**`pool` (implicit)** — două etape, cu cost asimetric:
-
-1. **Sweep ieftin, pe TOT universul, la fiecare ciclu.** Snapshot-ul de tickers aduce toate cele
-   ~260 contracte `_UM_XPERP` într-o singură cerere, deci tot universul e clasat fără lumânări:
-   `score = (high24h - low24h)% / spread%` — cât drum plătește grila raportat la costul pe care îl
-   traversează. Turnover-ul și spread-ul sunt **filtre**, nu criterii de clasare (clasarea după
-   turnover, modul vechi, răsplătea popularitatea, nu oscilația).
-2. **Pool de elită.** Doar primele `poolSize` (50) primesc lumânări. `universeScanSize` (25) dintre
-   ele sunt scanate adânc pe ciclu, **în rotație în interiorul pool-ului**, deci pool-ul e remăsurat
-   complet la fiecare 2 cicluri (40 min la 50/25), nu la fiecare 11 cicluri (3,7 h).
-
-Pool-ul e **reales din tot universul** la fiecare `poolRefreshMinutes` (180) — sau mai devreme dacă
-peste 20% din membri au dispărut din univers. Între reîmprospătări, componența e stabilă: un simbol
-nu intră/iese la fiecare ciclu, ceea ce ar face cooldown-ul de 45 min inutilizabil.
-
-De ce e mai bun decât rotația pe tot universul: rotația consuma 10 din 11 cicluri scanând adânc
-contracte despre care snapshot-ul ieftin știa deja că nu pot plăti, iar un contract bun era remăsurat
-abia după 3,7 h — timp în care oscilația lui dispăruse deja.
-
-**`rotation`** (rollback): fiecare contract e eligibil, fiecare ciclu ia următoarea fereastră
-alfabetică, un tur complet = `ceil(total / universeScanSize)` cicluri, fără filtru de turnover.
-**`turnover`** (legacy, rollback): top-N după turnover 24h cu prag 3M.
-
-Migrare: un config salvat înainte de `pool` conține `"rotation"`; la prima citire primește
-`scanPolicyVersion: 2` și e comutat pe `pool` (altfel ar rămâne pe turul de 3,7 h pentru totdeauna).
-Un rollback deliberat la `rotation` e respectat după aceea.
-
-Consum API (`usage`, persistat): `apiCalls`, `promptTokens`, `cachedPromptTokens`, `completionTokens`, `costUSD`, `lastCallAt`, `lastPromptTokens`, `lastCompletionTokens`, `lastLatencyMs`, `lastCostUSD`. Statusul expune `tokenUsage` cu totaluri plus estimarea pe ciclu / zi / lună (la `runIntervalSec` curent; ex. 300 s = 288 cicluri/zi).
+| `temperature` | `0.25` | `0–1.5` | creativitate |
+| `maxTokens` | `1600` | `400–8000` | buget de răspuns |
+| `runIntervalSec` | `300` | `60–3600` | perioada ciclului |
+| `maxActionsPerCycle` | `2` | `1–5` | acțiuni maxime per ciclu |
+| `maxConcurrentBots` | `2` | `1–5` | boți maximi gestionați simultan |
+| `budgetPerBotUSDT` | `12` | `5–500` | marjă maximă per grid |
+| `minReserveUSDT` | `8` | `0–10000` | cash care nu se atinge |
+| `maxTotalMarginUSDT` | `24` | `5–500` | plafon de marjă cumulat al agentului |
+| `maxLeverage` | `2` | `1–10` | plafon levier (`min(setat, hardStopLossPct / jumătate bandă)`) |
+| `minSuitabilityScore` | `70` | `30–98` | prag minim eligibilitate |
+| `minNetProfitPerGridPct` | `0.1` | `0.01–5` | profit net minim per grilă |
+| `cooldownMinutesPerSymbol` | `90` | `45–1440` | pauză după stop/deschidere pe simbol |
+| `dailyLossLimitUSDT` | `3` | `0–100000` | blocaj la pierdere zilnică pe sesiune |
+| `maxOpportunitiesInPrompt` | `12` | `3–30` | câți candidați intră în prompt |
+| `requireScanConfirmation` | `true` | bool | cere confirmarea candidatului pe 2 scanuri consecutive |
+| `confirmationTopN` / `MaxAgeMinutes` / `MinSpacingMinutes` | `25` / `180` / `2` | clamp server | parametri confirmare multi-scan |
+| `ownUniverseScan` | `true` | bool | scan propriu bazat pe `crossings/h` |
+| `universeScanMode` | `pool` | `pool`/`rotation`/`turnover` | sweep pe tot universul + rotație rapidă în pool de elită |
+| `universeScanSize` / `poolSize` / `poolRefreshMinutes` | `25` / `50` / `180` | `5–60` / `5–60` / `15–1440` | dimensiune scan adânc și pool de elită |
+| `minCrossingsPerHour` | `0.3` | `0.05–5` | prag minim traversări/oră |
+| `hardStopLossPct` | `12` | `2–60` | guardrail SL (% din marjă) |
+| `hardMinLiqDistancePct` | `12` | `3–60` | guardrail distanță lichidare |
+| `hardMaxNoFillMinutes` | `240` | `60–1440` | guardrail „0 arbitraje” (`stopIfPassive`) |
+| `pricePer1MInputUSD` / `CachedUSD` / `OutputUSD` | `0.27` / `0.07` / `1.1` | `0–1000` | tarif estimare cost API în UI |
 
 ---
 
-## 9. API (Express, port 3000)
+## 10. API (Express, port `3000`)
 
-Autentificare rute de control: header `x-bot-token: <BOT_CONTROL_TOKEN>` (sau `Authorization: Bearer …`, sau `?token=`). Request-urile de pe loopback sunt permise în dev. Lista completă: `server.ts`.
+Autentificare rute de control (`requireControlAuth`): header `x-bot-token: <BOT_CONTROL_TOKEN>`, `Authorization: Bearer …`, sau `?token=`. Request-urile locale (loopback) sunt permise în modul dev. Lista exactă a rutelor din `server.ts`:
 
-| Grup | Endpoint |
+| Grup | Endpoint-uri |
 |---|---|
-| Sănătate / stare | `GET /api/health`, `GET /api/bot/status`, `GET /api/bot/logs`, `GET /api/bot/orders` |
-| Mod & siguranță | `GET/POST /api/bot/mode`, `POST /api/bot/kill-switch`, `POST /api/bot/killswitch`, `POST /api/bot/paper-reset`, `POST /api/bot/credentials`, `POST /api/bot/okx/test-connection` |
-| Grid TB5 | `GET /api/bot/grid/bots`, `POST /api/bot/grid/optimize`, `POST /api/bot/grid/create`, `POST /api/bot/grid/:botId/stop`, `POST /api/bot/grid/:botId/risk`, `DELETE /api/bot/grid/:botId`, `GET/POST /api/bot/grid/autopilot`, `POST /api/bot/grid/autopilot/run-now` |
-| Grid nativ OKX | `GET /api/bot/native-grid/status`, `POST …/scan`, `GET …/universe`, `POST …/analyze-symbol`, `POST …/min-investment`, `POST …/create`, `POST …/:algoId/amend`, `POST …/:algoId/stop`, `POST …/:algoId/close-position`, `POST …/:algoId/delete`, `POST …/clear-stopped`, `POST …/sync`, `POST …/autopilot`, `GET …/analyzer`, `POST …/analyzer/thresholds`, `POST …/analyzer/evaluate` |
-| **Agent AI** | `GET /api/bot/agent/status?limit=`, `POST /api/bot/agent/config`, `POST /api/bot/agent/api-key`, `POST /api/bot/agent/run`, `GET /api/bot/agent/decisions`, `POST /api/bot/agent/stop` |
-| Scanner | `GET /api/bot/scanner`, `POST /api/bot/scanner/scan`, `POST /api/bot/scanner/config`, `GET /api/bot/symbols`, `GET /api/bot/sentiment` |
-| Fiscal | `GET /api/bot/fiscal/report`, `POST /api/bot/fiscal/sync`, `POST /api/bot/fiscal/upload-csv`, `GET /api/bot/fiscal/export-csv` |
-| Research | `GET /api/research/grid`, `GET /api/research/grid/status` |
-| Telegram | `GET /api/bot/telegram/status`, `POST …/test`, `POST …/toggle`, `POST …/config` |
-
-Exemplu ciclu manual (ruta nu are body — pornește mereu cu `trigger: MANUAL`):
-
-```bash
-curl -X POST http://localhost:3000/api/bot/agent/run \
-  -H "x-bot-token: $BOT_CONTROL_TOKEN"
-```
+| Sănătate / Stare / Auth | `GET /api/health`, `GET /api/bot/status`, `POST /api/bot/auth-verify`, `GET /api/bot/logs`, `POST /api/bot/logs/clear`, `GET /api/bot/orders`, `POST /api/bot/orders/clear`, `GET /api/bot/fee-tier` |
+| Mod, Credențiale & Siguranță | `GET/POST /api/bot/mode`, `POST /api/bot/killswitch`, `POST /api/bot/kill-switch`, `POST /api/bot/paper-reset`, `POST /api/bot/credentials`, `POST /api/bot/okx/test-connection`, `GET /api/bot/okx/status`, `GET /api/bot/server-ip`, `POST /api/bot/leverage`, `POST /api/bot/profile`, `POST /api/bot/profile/settings`, `POST /api/bot/position/:symbol/close`, `POST /api/bot/force-sync`, `POST /api/bot/reconcile` |
+| **BTC / ETH / ZEC Signals** | `GET /api/bot/btc-signals/status?asset=BTC\|ETH\|ZEC&sync=1`, `POST /api/bot/btc-signals/analyze`, `POST /api/bot/btc-signals/config`, `POST /api/bot/btc-signals/trailing-tp`, `POST /api/bot/btc-signals/bot-control`, `POST /api/bot/btc-signals/execute-live`, `POST /api/bot/btc-signals/test-telegram` |
+| Grid TB5 (`AUTO-LIMIT`) | `GET /api/bot/grid/bots`, `POST /api/bot/grid/optimize`, `POST /api/bot/grid/create`, `POST /api/bot/grid/:botId/stop`, `POST /api/bot/grid/:botId/risk`, `DELETE /api/bot/grid/:botId`, `GET/POST /api/bot/grid/autopilot`, `POST /api/bot/grid/autopilot/run-now` |
+| Grid Nativ / Sync & Autopilot | `GET /api/bot/native-grid/status`, `POST …/scan`, `GET …/universe`, `POST …/analyze-symbol`, `POST …/min-investment`, `POST …/controlled-live-test/preflight`, `POST …/controlled-live-test/execute`, `POST …/create`, `POST …/:algoId/amend`, `POST …/:algoId/probe-capabilities`, `POST …/:algoId/stop`, `POST …/:algoId/close-position`, `POST …/:algoId/delete`, `POST …/clear-stopped`, `POST …/sync`, `POST …/autopilot`, `GET …/analyzer`, `POST …/analyzer/thresholds`, `POST …/analyzer/evaluate` |
+| **Export `.CSV` din `.data/`** | `GET /api/bot/export/:dataset` — dataset-uri suportate: `grid_arbitrages`, `orders`, `grid_bots`, `native_bots`, `attribution`, `grid_levels`, `audit` |
+| **Agent AI DeepSeek** | `GET /api/bot/agent/status?limit=`, `POST /api/bot/agent/config`, `POST /api/bot/agent/api-key`, `POST /api/bot/agent/run`, `GET /api/bot/agent/decisions`, `POST /api/bot/agent/stop` |
+| Scanner & Sentiment | `GET /api/bot/scanner`, `POST /api/bot/scanner/scan`, `POST /api/bot/scanner/config`, `GET /api/bot/scanner/debug-symbols`, `GET /api/bot/symbols`, `GET /api/bot/sentiment`, `POST /api/bot/sentiment/refresh` |
+| Fiscal ANAF | `GET/POST /api/bot/fiscal/settings`, `GET /api/bot/fiscal/report`, `GET /api/bot/fiscal/transactions`, `POST /api/bot/fiscal/sync`, `POST /api/bot/fiscal/upload-csv`, `POST /api/bot/fiscal/clear-csv`, `GET /api/bot/fiscal/export-csv` |
+| Research Istoric | `GET /api/research/grid`, `GET /api/research/grid/status` |
+| Telegram | `GET /api/bot/telegram/status`, `POST /api/bot/telegram/test`, `POST /api/bot/telegram/test-connection`, `POST /api/bot/telegram/toggle`, `POST /api/bot/telegram/config` |
+| Server & Repo Watch | `POST /api/bot/restart-server`, `POST /api/bot/prepare-shutdown`, `GET /api/bot/repo/status`, `POST /api/bot/repo/sync` |
 
 ---
 
-## 10. Telegram
+## 11. Telegram
 
-Polling (`getUpdates`, ~3.5 s); chat ID se auto-împerechează la primul mesaj. Comenzile reale:
+Polling prin `getUpdates` (~3.5s); `chatId` se auto-împerechează la primul mesaj primit.
+
+### Comenzi interactive
 
 | Comandă | Efect |
 |---|---|
-| `/portofoliu`, `/portofolio` | capital, equity, PnL |
-| `/stare`, `/status` | stare sistem, mod, circuit breaker |
+| `/portofoliu`, `/portofolio` | capital, equity, marjă, profit factor, PnL |
+| `/stare`, `/status` | stare motor, mod execuție, kill switch, regim piață, sentiment |
 | `/pozitii`, `/positions` | poziții deschise + PnL |
-| `/jurnal`, `/tranzactii` | istoric recent |
-| `/mute`, `/silence`, `/noapte`, `/oprire` | oprește alertele/rapoartele |
-| `/unmute`, `/pornire`, `/activeaza`, `/sunet`, `/activ` | repornește alertele |
-| `/mod`, `/mode` (`paper` / `testnet` / `live`) | vede/schimbă modul |
-| `/pauza`, `/pause` | oprește tranzacționarea automată |
-| `/porneste`, `/resume` | reia tranzacționarea automată |
-| `/cumpara`, `/buy` `SIMBOL CANTITATE` | cumpărare manuală |
-| `/vinde`, `/sell` `SIMBOL CANTITATE` | vânzare manuală |
+| `/jurnal`, `/tranzactii` | ultimele tranzacții finalizate |
+| `/mute`, `/silence`, `/noapte`, `/oprire` | oprește alertele și rapoartele automate |
+| `/unmute`, `/pornire`, `/activeaza`, `/sunet`, `/activ` | repornește alertele automate |
+| `/mod`, `/mode` (`paper` / `testnet` / `live`) | afișează sau schimbă modul de execuție |
+| `/pauza`, `/pause` | activează kill switch-ul (oprește trading-ul automat) |
+| `/porneste`, `/resume` | dezactivează kill switch-ul |
+| `/cumpara`, `/buy` `SIMBOL CANTITATE` | ordin BUY manual |
+| `/vinde`, `/sell` `SIMBOL [CANTITATE]` | închide poziția existentă sau trimite SELL manual |
 | `/ajutor`, `/help`, `/comenzi`, `/ghid`, `/start` | ghidul de comenzi |
 
+Pe lângă rapoartele orare și rezumatul zilnic (ora 21:00 București), modulul **`BTC / ETH / ZEC Signals`** trimite alerte dedicate (configurabile granular din sub-tabul *Setări & Telegram*) pentru: semnale LONG/SHORT, închidere confirmată bot, recomandare bot următor, invalidare semnal, atingere limite, profit disponibil pentru retragere, Trailing Up/Down și risc de inventar IA-ASG.
+
 ---
 
-## 11. Date pe disc și secrete
+## 12. Date pe disc și secrete
 
-Tot ce e runtime stă în **`.data/`** (gitignored, niciodată commit-at):
+Toată starea runtime este persistată atomic în **`.data/`** (gitignored, niciodată commit-ată):
 
-| Fișier | Conținut |
+| Fișier / Grup | Conținut |
 |---|---|
-| `config.json` | config TradeBot (mod, kill switches, chei OKX, profil, scanner) |
-| `okx_credentials.json` | chei OKX + `testnet` + regiune |
-| `paper_account.json` | contul virtual PAPER |
-| `orders.json`, `positions.json`, `audit.json` | execuții, poziții, audit |
-| `grid_bots.json`, `native_grid_bots.json`, `native_grid_autopilot.json`, `native_grid_dismissed.json` | boți + autopilot |
-| `grid_analyzer_thresholds.json`, `grid_arbitrages.json`, `grid_analyzer_events.json` | praguri + istoric analiză |
-| `deepseek_agent_config.json` | config + contoare agent |
-| `deepseek_credentials.json` | cheia DeepSeek (alternativă: `DEEPSEEK_API_KEY`) |
-| `deepseek_agent_decisions.json` | ultimele 100 decizii |
-| `imported_okx_transactions.json`, `okx_synced_transactions.json` | date fiscale |
+| `config.json`, `okx_credentials.json` | configurare globală TradeBot, mod, kill switches, chei OKX + regiune |
+| `paper_account.json`, `orders.json`, `audit.json` | cont virtual PAPER, istoric ordine și log audit |
+| `btc_xperp_signals.json`, `eth_xperp_signals.json`, `zec_xperp_signals.json` | stare completă pentru modulul BTC/ETH/ZEC: recomandări, istoric semnale, boți monitorizați, Trailing TP, auto-management și arhiva de atribuire post-trade |
+| `grid_bots.json`, `grid_bots_archive.json`, `grid_arbitrages.json`, `grid_intents.json` | boți AUTO-LIMIT activi/arhivați, arbitraje round-trip și jurnal intenții |
+| `native_grid_bots.json`, `native_grid_autopilot.json`, `native_grid_dismissed.json` | boți OKX sincronizați, stare Autopilot și listă dismissed |
+| `grid_analyzer_thresholds.json`, `grid_analyzer_events.json`, `grid_scan_snapshot.json` | praguri analiză, evenimente și ultimul snapshot scanner |
+| `deepseek_agent_config.json`, `deepseek_credentials.json`, `deepseek_agent_decisions.json` | config/usage agent AI, cheie DeepSeek și ultimele 100 decizii |
+| `agent_scan_cursor.json`, `agent_scan_pool.json`, `deepseek_agent_scan_ledger.json` | rotație pool de elită și istoric confirmări pe 2 scanuri |
 
-`.gitignore` blochează: `.data/`, `data/`, `.env*` (cu excepția `.env.example`), `.telegram*.json`, `*.zip`, `*.patch`, `*.tar.gz`, `public/*.zip`, binare, `.vscode/`.
+`.gitignore` blochează: `.data/`, `data/`, `.env*` (cu excepția `.env.example`), `.telegram*.json`, `*.zip`, `*.patch`, `*.tar.gz`, `public/*.zip`, binare.
 
 ---
 
-## 12. Teste, lint, build
+## 13. Teste, lint, build și scripturi CLI
 
 ```bash
 npm run lint   # tsc --noEmit
-npm test       # grid optimizer + research/backtest + DeepSeek agent (offline, fara retea)
-npm run build
+npm test       # 32 de suite automate (offline, fără apeluri de rețea reale)
+npm run build  # vite build + esbuild -> dist/server.cjs
 ```
 
-`npm test` acoperă: optimizer/risk grid (`gridOptimizer.test.ts`), backtest + pattern miner + walk-forward (`gridBacktest.test.ts`), respectiv modurile agentului, validatorul de execuție, guardrails și clamparea configului (`deepSeekAgent.test.ts`).
+### Acoperirea `npm test` (32 suite)
+
+- **Monitor X-PERP, RPI & IA-ASG**: `btcXPerpSignalMonitor.test.ts` (inclusiv Trailing TP, închideri îmbogățite, distincție `Lățire Bandă` vs Trailing Up/Down și prag de 2 grile contra-trend), `gridInventoryAdvisor.test.ts`, `rpiIntegration.test.ts`.
+- **Motor Grid & Risk**: `gridCaseReplay.test.ts`, `nativeGridSizing.test.ts`, `gridPlan.test.ts`, `gridPnlAccounting.test.ts`, `gridProfitGuard.test.ts`, `gridProfitTrailingStop.test.ts`, `gridInventoryGuard.test.ts`, `gridNativeMirror.test.ts`, `gridStopTargets.test.ts`, `gridReasonCodes.test.ts`, `gridRegime.test.ts`, `gridBudgetAllocator.test.ts`, `GridIntentJournal.test.ts`, `gridHistoryRetention.test.ts`, `gridCommandGateway.test.ts`, `gridReconciler.test.ts`, `gridEnvGate.test.ts`, `gridOptimizer.test.ts`.
+- **Exchange OKX**: `okxConditionalStop.test.ts`, `okxWebSocketResubscription.test.ts`.
+- **Research & Backtest**: `gridBacktest.test.ts`.
+- **Scanner & Agent AI**: `gridBand.test.ts`, `universeTradability.test.ts`, `agentUniverseScan.test.ts`, `agentScanConfirmation.test.ts`, `deepSeekAgent.test.ts`.
+- **Fiscal ANAF & Repo Update**: `anafTaxEngine.test.ts`, `repoUpdateLogic.test.ts`, `repoUpdateService.git.test.ts`.
+
+### Scripturi auxiliare din `package.json`
+
+- `npm run emergency-stop` — script CLI de oprire de urgență (`scripts/emergency-stop.ts`).
+- `npm run ruler` — instrument de măsurare geometrie grid (`scripts/grid-ruler.ts`).
+- `npm run grid-case` — extragere cazuri reale pentru replay (`scripts/extract-grid-case.ts`).
+- `electron:dev` / `electron:build` — wrapper desktop Windows.
+- `cap:sync` / `cap:build:apk` — build opțional Android (Capacitor).
 
 ---
 
-## 13. Deploy & operare
+## 14. Deploy & operare
 
-**Starea actuală: deploy automat OPRIT.** În `.github/workflows/deploy.yml` blocul `push:` este comentat (serverul OCI a fost șters la 2026-11-01), deci:
+**Starea actuală: deploy automat OPRIT.** În `.github/workflows/deploy.yml` trigger-ul `push:` este comentat (serverul OCI a fost șters la 2026-11-01), deci un push pe `main` **nu** deployează și **nu** repornește nimic. `workflow_dispatch` rămâne pregătit pentru momentul în care este provisionat un nou host (`OCI_HOST`, `OCI_USER`, `OCI_SSH_KEY`).
 
-- un push pe `main` **nu** mai deployează și **nu** mai repornește nimic;
-- `workflow_dispatch` (Actions → *Deploy to OCI* → Run workflow) rămâne disponibil, dar **eșuează la SSH** până când `OCI_HOST` nu e valid.
-
-Workflow-ul (când e reactivat) face, pe server, în `/home/ubuntu/AutoTrade-v5`:
-
-1. verifică arborele git curat (abort la modificări locale),
-2. backup `git bundle` + arhivă `dist/` + `version.meta` (permisiuni 600),
-3. `git fetch` + `git reset --hard origin/main`,
-4. `npm ci` → `npm run lint` → `npm test` → `npm run build` (**orice eșec → rollback automat**),
-5. `systemctl restart autotrade-v5.service`,
-6. poll `http://localhost:3000/api/health` (10 × 3 s) — fără 200 → rollback.
-
-Concurrency `deploy-oci-main` cu `cancel-in-progress: false` — deploy-urile nu se suprapun niciodată.
-
-**Ca să reiei deploy-ul după ce provizionezi un server nou:**
-
-1. decomentează blocul `push:` din `deploy.yml`,
-2. actualizează secretele GitHub: `OCI_HOST`, `OCI_USER`, `OCI_SSH_KEY`,
-3. creează `/home/ubuntu/AutoTrade-v5` + unitatea `autotrade-v5.service`,
-4. pune `BOT_CONTROL_TOKEN` + `.env` pe server (**nu** în git).
+Fluxul de sincronizare locală pe Windows (`scripts/sync-repo.ps1`, declanșat și din `RepoUpdateBadge` via `POST /api/bot/repo/sync`): verifică arborele curat, face `ff-only` pull, rulează `npm run lint` și repornește controlat procesul prin `scripts/restart-app.ps1` (care apelează întâi `/api/bot/prepare-shutdown` pentru flush pe disc).
 
 ---
 
-## 14. Troubleshooting
+## 15. Troubleshooting
 
 | Simptom | Cauză | Fix |
 |---|---|---|
-| Agentul nu deschide nimic, doar `HOLD` | mod `OFF`/`ADVISOR` (dry-run), praguri prea sus, sau cont PAPER | citește respingerile din jurnal; treci pe `AUTONOMOUS` + `LIVE` |
-| Banner `CONFLICT DE AUTORITATE` | Autopilot nativ OKX activ | oprește Autopilot-ul din tab 1/5 (un singur trader automat o dată) |
-| `ENGINE: LOCAL_FALLBACK` | lipsă cheie DeepSeek sau eroare API | salvează cheia în tab 5 sau tab 8; verifică `Ultima eroare inregistrata` |
-| „Cheile API OKX nu sunt configurate.” | credențiale lipsă | tab 5 → salvează + Test conexiune |
-| „Modul de execuție este PAPER…” | gridul nativ cere LIVE | treci pe LIVE (asumat) sau rămâi pe grid TB5 în PAPER |
-| `401` pe rute de control | token lipsă/greșit | trimite `x-bot-token` = `BOT_CONTROL_TOKEN` |
-| Toți boții se opresc la exact N minute cu „0 arbitraje” | snapshot-ul static `AUTO_LIMIT` (arbitrageNum mereu 0) sau prag prea mic | actualizează la versiunea curentă (telemetrie live) și ține `hardMaxNoFillMinutes` ≥ 120; sub 60 e blocat de clamp |
-| `[OKX EEA GATEWAY 51000]` / `51001` la o deschidere nativă | gateway-ul `tradingBot/grid` nu cunoaște id-urile `_UM_XPERP` (acceptă doar SPOT/SWAP/MARGIN) | nu e o eroare de configurare: folosește execuția directă (`AUTO_LIMIT`); agentul o face deja automat pe X-Perp |
-| `50124` / erori OKX la poziții | diferențe demo vs live | verifică flag-ul **OKX Demo** din tab 5 și modul de execuție |
-| Health check roșu după deploy | build/service picat | workflow-ul face rollback automat; verifică `journalctl -u autotrade-v5` |
+| Agentul nu deschide nimic, doar `HOLD` | mod `OFF`/`ADVISOR`, candidat fără 2 confirmări consecutive sau cont `PAPER` | citește respingerile în tab 8; treci pe `AUTONOMOUS` + `LIVE` |
+| Banner `CONFLICT DE AUTORITATE` | Autopilot-ul nativ OKX este activ | oprește Autopilot-ul din tab 1/5 (un singur trader automat o dată) |
+| `ENGINE: LOCAL_FALLBACK` | lipsește cheia DeepSeek sau eroare API | salvează cheia în tab 5 sau tab 8 |
+| Eroare `[OKX EEA GATEWAY 51000]` / `51001` | endpoint-ul OKX `tradingBot/grid` nu acceptă id-uri `_UM_XPERP` | folosește execuția standard **AUTO-LIMIT** (tab 1) sau modulul **BTC/ETH/ZEC Signals** |
+| În tab-ul `BTC/ETH/ZEC Signals` RPI arată `UNAVAILABLE` / `STALE` | feed-ul WS `books-rpi` nu are date proaspete | fallback-ul determinist aplică `0 pct` ajustare; verifică conectivitatea sau apasă `Analiză` |
+| O lărgire manuală de bandă ar apărea ca `Trailing Up/Down` | modificări simetrice sau pe o singură margine | sistemul distinge automat `Lățire Bandă` de translația reală și cere 2 grile contra-trend înainte de `STOP TRAILING / REVIEW` |
+| `401` pe rute de control | `BOT_CONTROL_TOKEN` lipsă sau incorect | trimite header `x-bot-token: $BOT_CONTROL_TOKEN` |
 
 ---
 
-## 15. Securitate
+## 16. Securitate
 
-- `BOT_CONTROL_TOKEN` obligatoriu în producție; altfel se generează un token aleator la fiecare pornire (și îl pierzi la restart).
-- Cheile stau doar în `.data/` (gitignored) sau în variabile de environment. Sunt mascate în UI și nu apar niciodată complet în loguri.
-- Comparație de token în timp constant (`crypto.timingSafeEqual`).
-- Chei OKX recomandate: **fără permisiune de withdraw**, IP whitelist.
-- Push-ul pe `main` este o acțiune de producție: nu se urcă build spart, nu se forțează istoricul.
+- `BOT_CONTROL_TOKEN` obligatoriu în producție (comparat în timp constant prin `crypto.timingSafeEqual`).
+- Cheile API și fișierele `.data/` nu se urcă niciodată în git și nu se expun complet în UI sau loguri.
+- Cheile OKX trebuie configurate **fără permisiune de retragere (withdraw)** și, recomandat, cu IP whitelist (IP-ul serverului este vizibil în tab 5).
 
 ---
 
-## 16. Licență
+## 17. Licență
 
 Proprietary Algorithmic Trading Software. All rights reserved.
