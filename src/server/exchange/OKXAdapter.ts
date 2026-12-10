@@ -424,6 +424,75 @@ export function aggregateExchangeFills(
   };
 }
 
+export interface HourlyVolumeContinuityResult {
+  barCount: number;
+  zeroVolumeHours: number;
+  minHourlyTurnoverUSD: number;
+  medianHourlyTurnoverUSD: number;
+  passes: boolean;
+}
+
+export function evaluateHourlyVolumeContinuity(
+  candles: Array<{ close: number; volume: number }>,
+  ctVal: number,
+  options?: {
+    maxZeroVolumeHours?: number;
+    minMedianHourlyTurnoverUSD?: number;
+  }
+): HourlyVolumeContinuityResult {
+  const recent = (candles || []).slice(-24);
+  const maxZeroVolumeHours =
+    Number.isFinite(options?.maxZeroVolumeHours) && (options?.maxZeroVolumeHours ?? -1) >= 0
+      ? Math.floor(Number(options!.maxZeroVolumeHours))
+      : 0;
+  const minMedianHourlyTurnoverUSD =
+    Number.isFinite(options?.minMedianHourlyTurnoverUSD) &&
+    (options?.minMedianHourlyTurnoverUSD ?? -1) >= 0
+      ? Number(options!.minMedianHourlyTurnoverUSD)
+      : 400;
+
+  if (recent.length < 12) {
+    return {
+      barCount: recent.length,
+      zeroVolumeHours: 0,
+      minHourlyTurnoverUSD: 0,
+      medianHourlyTurnoverUSD: 0,
+      passes: true, // insufficient candle history shouldn't crash discovery
+    };
+  }
+
+  const safeCtVal = Math.max(1e-9, ctVal || 1);
+  let zeroVolumeHours = 0;
+  const turnovers: number[] = [];
+
+  for (const k of recent) {
+    const vol = Number(k?.volume || 0);
+    const close = Number(k?.close || 0);
+    if (!Number.isFinite(vol) || vol <= 0) {
+      zeroVolumeHours++;
+      turnovers.push(0);
+    } else {
+      turnovers.push(vol * safeCtVal * Math.max(0, close));
+    }
+  }
+
+  const sorted = [...turnovers].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  const medianHourlyTurnoverUSD =
+    sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+  const minHourlyTurnoverUSD = sorted[0] ?? 0;
+
+  return {
+    barCount: recent.length,
+    zeroVolumeHours,
+    minHourlyTurnoverUSD: parseFloat(minHourlyTurnoverUSD.toFixed(2)),
+    medianHourlyTurnoverUSD: parseFloat(medianHourlyTurnoverUSD.toFixed(2)),
+    passes:
+      zeroVolumeHours <= maxZeroVolumeHours &&
+      medianHourlyTurnoverUSD >= minMedianHourlyTurnoverUSD,
+  };
+}
+
 export class OKXAdapter implements IExecutionAdapter {
   private apiKey: string;
   private secretKey: string;
@@ -463,6 +532,17 @@ export class OKXAdapter implements IExecutionAdapter {
   private cachedFuturesTickers: { at: number; rows: any[] } | null = null;
   private futuresTickersPromise: Promise<any[]> | null = null;
   private static readonly FUTURES_TICKERS_CACHE_TTL_MS = 15_000;
+  private topGainerCache: {
+    key: string;
+    at: number;
+    result: {
+      instId: string;
+      baseSymbol: string;
+      currentPrice: number;
+      priceChange24hPct: number;
+      turnover24hUSDT: number;
+    } | null;
+  } | null = null;
 
   // Rate-limiting & balance cache to avoid OKX 429 Too Many Requests (50011)
   private cachedEquity: number = 0;
@@ -2064,11 +2144,15 @@ export class OKXAdapter implements IExecutionAdapter {
   /**
    * Scans the live OKX EEA crypto `_UM_XPERP` universe (excluding tokenized stocks/metals
    * and excluded major symbols like BTC/ETH/ZEC) to find the top 24h percentage gainer
-   * whose current price is <= maxPriceUSDT (default $0.20).
+   * whose current price is <= maxPriceUSDT (default $0.20), filtering out low-volume
+   * contracts and coins with dead/zero-volume 1H candles (e.g. sparse order flow).
    */
   public async findTopGainerXPerpCandidate(options?: {
     maxPriceUSDT?: number;
     excludeBaseAssets?: string[];
+    minTurnover24hUSDT?: number;
+    maxZeroVolumeHours?: number;
+    minMedianHourlyTurnoverUSD?: number;
   }): Promise<{
     instId: string;
     baseSymbol: string;
@@ -2079,9 +2163,26 @@ export class OKXAdapter implements IExecutionAdapter {
     const maxPriceUSDT = Number.isFinite(options?.maxPriceUSDT) && (options?.maxPriceUSDT ?? 0) > 0
       ? Number(options!.maxPriceUSDT)
       : 0.20;
+    const minTurnover24hUSDT =
+      Number.isFinite(options?.minTurnover24hUSDT) && (options?.minTurnover24hUSDT ?? -1) >= 0
+        ? Number(options!.minTurnover24hUSDT)
+        : 100_000;
+    const maxZeroVolumeHours =
+      Number.isFinite(options?.maxZeroVolumeHours) && (options?.maxZeroVolumeHours ?? -1) >= 0
+        ? Math.floor(Number(options!.maxZeroVolumeHours))
+        : 0;
+    const minMedianHourlyTurnoverUSD =
+      Number.isFinite(options?.minMedianHourlyTurnoverUSD) &&
+      (options?.minMedianHourlyTurnoverUSD ?? -1) >= 0
+        ? Number(options!.minMedianHourlyTurnoverUSD)
+        : 400;
     const excludeSet = new Set(
       (options?.excludeBaseAssets ?? ['BTC', 'ETH', 'ZEC']).map((s) => String(s).trim().toUpperCase())
     );
+    const cacheKey = `${maxPriceUSDT}|${minTurnover24hUSDT}|${maxZeroVolumeHours}|${minMedianHourlyTurnoverUSD}|${Array.from(excludeSet).sort().join(',')}`;
+    if (this.topGainerCache && this.topGainerCache.key === cacheKey && Date.now() - this.topGainerCache.at < 15_000) {
+      return this.topGainerCache.result;
+    }
 
     if (
       this.instrumentFilters.size === 0 ||
@@ -2101,6 +2202,7 @@ export class OKXAdapter implements IExecutionAdapter {
       priceChange24hPct: number;
       turnover24hUSDT: number;
       vol24h: number;
+      ctVal: number;
     };
 
     const allEligible: CandidateRow[] = [];
@@ -2126,7 +2228,7 @@ export class OKXAdapter implements IExecutionAdapter {
       const askPx = parseFloat(row?.askPx || '0');
       if (Number.isFinite(bidPx) && bidPx > 0 && Number.isFinite(askPx) && askPx > 0) {
         const spreadRatio = (askPx - bidPx) / last;
-        if (spreadRatio >= 0.03) continue; // skip broken/illiquid 3%+ spread quotes
+        if (spreadRatio >= 0.02) continue; // skip illiquid 2%+ spread quotes
       }
 
       const priceChange24hPct = ((last - open24h) / open24h) * 100;
@@ -2151,32 +2253,91 @@ export class OKXAdapter implements IExecutionAdapter {
         priceChange24hPct: parseFloat(priceChange24hPct.toFixed(2)),
         turnover24hUSDT: parseFloat(turnover24hUSDT.toFixed(2)),
         vol24h,
+        ctVal,
       });
     }
 
     if (allEligible.length === 0) return null;
 
-    const liquidCandidates = allEligible.filter((c) => c.turnover24hUSDT >= 10_000);
-    const pool = liquidCandidates.length > 0
-      ? liquidCandidates
-      : allEligible.filter((c) => c.vol24h > 0 || c.turnover24hUSDT > 0);
-    const finalPool = pool.length > 0 ? pool : allEligible;
-
-    finalPool.sort((a, b) => {
+    const sortByGainDesc = (a: CandidateRow, b: CandidateRow) => {
       if (b.priceChange24hPct !== a.priceChange24hPct) {
         return b.priceChange24hPct - a.priceChange24hPct;
       }
       return b.turnover24hUSDT - a.turnover24hUSDT;
-    });
+    };
 
-    const winner = finalPool[0];
-    return {
+    const primaryPool = allEligible.filter((c) => c.turnover24hUSDT >= minTurnover24hUSDT).sort(sortByGainDesc);
+    const secondaryPool = allEligible
+      .filter((c) => c.turnover24hUSDT >= Math.min(50_000, minTurnover24hUSDT) && c.turnover24hUSDT < minTurnover24hUSDT)
+      .sort(sortByGainDesc);
+
+    const inspectContinuity = async (c: CandidateRow) => {
+      const candles = await this.getKlines(c.instId, '1H', 24).catch(() => []);
+      const cont = evaluateHourlyVolumeContinuity(candles, c.ctVal, {
+        maxZeroVolumeHours,
+        minMedianHourlyTurnoverUSD,
+      });
+      return { candidate: c, cont };
+    };
+
+    let winner: CandidateRow | null = null;
+    const nearPassTier1: Array<{ candidate: CandidateRow; zeroVolumeHours: number }> = [];
+
+    // Inspect top liquid candidates in gain order; pick first with zero dead 1H bars & healthy hourly volume
+    for (const c of primaryPool.slice(0, 12)) {
+      const { cont } = await inspectContinuity(c);
+      if (cont.passes) {
+        winner = c;
+        break;
+      }
+      nearPassTier1.push({ candidate: c, zeroVolumeHours: cont.zeroVolumeHours });
+    }
+
+    // Tier 2 fallback: among >= minTurnover candidates, allow <= 1 zero-volume hour (fewest dead hours first)
+    if (!winner && nearPassTier1.length > 0) {
+      const oneDeadMax = nearPassTier1
+        .filter((x) => x.zeroVolumeHours <= Math.max(1, maxZeroVolumeHours))
+        .sort((a, b) => a.zeroVolumeHours - b.zeroVolumeHours || sortByGainDesc(a.candidate, b.candidate));
+      if (oneDeadMax.length > 0) {
+        winner = oneDeadMax[0].candidate;
+      }
+    }
+
+    // Tier 3 fallback: >= $50k 24h turnover passing strict 0 zero-volume hours
+    if (!winner && secondaryPool.length > 0) {
+      for (const c of secondaryPool.slice(0, 6)) {
+        const { cont } = await inspectContinuity(c);
+        if (cont.passes) {
+          winner = c;
+          break;
+        }
+      }
+    }
+
+    // Final graceful fallbacks if entire market is dead/unavailable
+    if (!winner) {
+      const fallbackPool =
+        primaryPool.length > 0
+          ? primaryPool
+          : secondaryPool.length > 0
+          ? secondaryPool
+          : allEligible.filter((c) => c.turnover24hUSDT >= 10_000).sort(sortByGainDesc);
+      const activePool =
+        fallbackPool.length > 0
+          ? fallbackPool
+          : allEligible.filter((c) => c.vol24h > 0 || c.turnover24hUSDT > 0).sort(sortByGainDesc);
+      winner = (activePool.length > 0 ? activePool : allEligible.sort(sortByGainDesc))[0];
+    }
+
+    const result = {
       instId: winner.instId,
       baseSymbol: winner.baseSymbol,
       currentPrice: winner.currentPrice,
       priceChange24hPct: winner.priceChange24hPct,
       turnover24hUSDT: winner.turnover24hUSDT,
     };
+    this.topGainerCache = { key: cacheKey, at: Date.now(), result };
+    return result;
   }
 
   /**

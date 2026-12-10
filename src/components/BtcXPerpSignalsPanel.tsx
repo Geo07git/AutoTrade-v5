@@ -2256,6 +2256,11 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                   key={assetKey}
                   type="button"
                   onClick={() => handleSelectAsset(assetKey)}
+                  title={
+                    assetKey === 'TOP_MOVER'
+                      ? 'Top gainer 24h ≤ $0.20 · Filtru lichiditate: Volum 24h ≥ $100k, spread < 2% și 0 ore cu volum zero pe ultimele 24H'
+                      : `${assetKey}-USD UM X-PERP`
+                  }
                   className={`px-3.5 py-2 rounded text-xs font-bold flex items-center gap-2 cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
                     isActive
                       ? 'bg-amber-400 text-black'

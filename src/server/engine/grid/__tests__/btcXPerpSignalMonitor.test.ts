@@ -54,7 +54,7 @@ import {
   extractBaseSymbolFromXPerp,
   formatXPerpDisplayInstrument,
 } from '../../../../shared/xPerpFormat';
-import { OKXAdapter, aggregateExchangeFills } from '../../../exchange/OKXAdapter';
+import { OKXAdapter, aggregateExchangeFills, evaluateHourlyVolumeContinuity } from '../../../exchange/OKXAdapter';
 import type { BtcMonitoredBot, Kline, XPerpActiveBotEntry } from '../../../../shared/types';
 
 const tests: { name: string; fn: () => void | Promise<void> }[] = [];
@@ -3756,6 +3756,111 @@ test('BtcXPerpSignalMonitor accounting snapshot: exposes running margin, floatin
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// ---------------------------------------------------------------------------
+// 24. TOP_MOVER liquidity & hourly volume continuity filter (rejects dead-hour coins like KITE)
+// ---------------------------------------------------------------------------
+test('TOP_MOVER volume & continuity filter: rejects <$100k or zero-volume-hour candidates and selects liquid continuous gainer', async () => {
+  const mkBars = (opts: { zeroHours: number; close: number; hourlyBaseVol: number }) =>
+    Array.from({ length: 24 }, (_, i) => ({
+      timestamp: Date.UTC(2026, 10, 10, i, 0, 0),
+      open: opts.close,
+      high: opts.close * 1.01,
+      low: opts.close * 0.99,
+      close: opts.close,
+      volume: i < opts.zeroHours ? 0 : opts.hourlyBaseVol,
+    }));
+
+  const badKiteCont = evaluateHourlyVolumeContinuity(
+    mkBars({ zeroHours: 5, close: 0.11887, hourlyBaseVol: 140 }),
+    10
+  );
+  eq(badKiteCont.zeroVolumeHours, 5, 'detects 5 dead zero-volume 1H candles');
+  eq(badKiteCont.passes, false, 'rejects coin with dead zero-volume hours');
+
+  const goodApeCont = evaluateHourlyVolumeContinuity(
+    mkBars({ zeroHours: 0, close: 0.05064, hourlyBaseVol: 320_000 }),
+    0.1
+  );
+  eq(goodApeCont.zeroVolumeHours, 0, 'verifies 0 dead 1H candles on active APE');
+  eq(goodApeCont.passes, true, 'passes active coin with 0 zero-volume hours and healthy hourly turnover');
+
+  const adapter = new OKXAdapter('', '', '', false, 'EEA');
+  (adapter as any).lastBulkInstrumentsLoadTime = Date.now();
+  (adapter as any).instrumentFilters.set('KITE-USD_UM_XPERP-310905', {
+    symbol: 'KITE-USD_UM_XPERP-310905',
+    minOrderQty: 1,
+    maxOrderQty: 100000,
+    qtyStep: 1,
+    minNotionalValue: 5,
+    tickSize: 0.00001,
+    ctVal: 10,
+    instType: 'FUTURES',
+  });
+  (adapter as any).instrumentFilters.set('SPARSE-USD_UM_XPERP-310912', {
+    symbol: 'SPARSE-USD_UM_XPERP-310912',
+    minOrderQty: 1,
+    maxOrderQty: 100000,
+    qtyStep: 1,
+    minNotionalValue: 5,
+    tickSize: 0.0001,
+    ctVal: 1,
+    instType: 'FUTURES',
+  });
+  (adapter as any).instrumentFilters.set('APE-USD_UM_XPERP-311003', {
+    symbol: 'APE-USD_UM_XPERP-311003',
+    minOrderQty: 1,
+    maxOrderQty: 100000,
+    qtyStep: 1,
+    minNotionalValue: 5,
+    tickSize: 0.00001,
+    ctVal: 0.1,
+    instType: 'FUTURES',
+  });
+  for (const id of ['KITE-USD_UM_XPERP-310905', 'SPARSE-USD_UM_XPERP-310912', 'APE-USD_UM_XPERP-311003']) {
+    (adapter as any).instrumentCatalogMeta.set(id, { state: 'live', instCategory: '1', settleCcy: 'USDC' });
+  }
+
+  (adapter as any).getCachedFuturesTickers = async () => [
+    // KITE: highest % gain (+13.07%) but low 24h turnover ($45,725 < $100k) + dead hours
+    {
+      instId: 'KITE-USD_UM_XPERP-310905',
+      last: '0.11887',
+      open24h: '0.10513',
+      bidPx: '0.11880',
+      askPx: '0.11895',
+      vol24h: '38466',
+    },
+    // SPARSE: >$100k turnover ($180k) and +11.5% gain, but has 3 dead 1H candles with 0 volume!
+    {
+      instId: 'SPARSE-USD_UM_XPERP-310912',
+      last: '0.1000',
+      open24h: '0.08968',
+      bidPx: '0.0999',
+      askPx: '0.1001',
+      vol24h: '1800000',
+    },
+    // APE: +9.33% gain, >$100k turnover ($124,646), 0 dead hours -> MUST WIN!
+    {
+      instId: 'APE-USD_UM_XPERP-311003',
+      last: '0.05064',
+      open24h: '0.04632',
+      bidPx: '0.05062',
+      askPx: '0.05066',
+      vol24h: '24614140',
+    },
+  ];
+
+  (adapter as any).getKlines = async (sym: string) => {
+    if (sym.startsWith('KITE')) return mkBars({ zeroHours: 5, close: 0.11887, hourlyBaseVol: 140 });
+    if (sym.startsWith('SPARSE')) return mkBars({ zeroHours: 3, close: 0.1000, hourlyBaseVol: 75_000 });
+    return mkBars({ zeroHours: 0, close: 0.05064, hourlyBaseVol: 320_000 });
+  };
+
+  const pick = await adapter.findTopGainerXPerpCandidate({ maxPriceUSDT: 0.20, excludeBaseAssets: ['BTC', 'ETH', 'ZEC'] });
+  eq(pick?.baseSymbol, 'APE', 'skips <$100k KITE and 3-dead-hour SPARSE, selecting liquid continuous APE');
+  ok((pick?.turnover24hUSDT ?? 0) >= 100_000, 'selected winner clears >= $100k 24h turnover floor');
 });
 
 // ---------------------------------------------------------------------------
