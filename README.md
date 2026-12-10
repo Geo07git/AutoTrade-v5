@@ -1,7 +1,7 @@
 # TradeBot v5 (TB5) — Terminal Algoritmic & Grid Desk pe OKX EEA X-Perp
 
 Terminal de trading algoritmic în stil Bloomberg pentru **contracte perpetue OKX EEA X-Perp** (`*_UM_XPERP`), cu:
-- **Modul dedicat `BTC / ETH / ZEC Signals`** (analiză multi-timeframe, lichiditate RPI, scor probabilistic calibrat istoric, execuție LIVE controlată, Trailing TP TB5, IA-ASG și atribuire post-trade);
+- **Modul dedicat `BTC / ETH / ZEC / TOP 24H ≤$0.20 Signals`** (analiză multi-timeframe, selecție automată a monedei `_UM_XPERP` cu cea mai mare creștere / 24h sub `$0.20`, lichiditate RPI, scor probabilistic calibrat istoric, execuție LIVE controlată, Trailing TP TB5, IA-ASG și atribuire post-trade);
 - **Motor principal AUTO-LIMIT** (`NeutralGridEngine` + `GridRiskManager` + `GridIntentJournal` + `GridReconciler`) pentru execuția de grile prin ordine limit proprii;
 - **Scanner de univers `_UM_XPERP`**, research istoric cu backtest/walk-forward, modul fiscal **ANAF (Declarația Unică)** și **agent autonom DeepSeek** cu validator determinist și guardrails dure.
 
@@ -22,7 +22,7 @@ Terminal de trading algoritmic în stil Bloomberg pentru **contracte perpetue OK
 **Ce este**
 
 - Un desk complet pentru **grid trading market-neutral și direcțional controlat** pe contracte perpetue OKX EEA (`*_UM_XPERP`):
-  - **Tab-ul `BTC / ETH / ZEC Signals`**: monitorizează continuu `BTC-USD_UM_XPERP`, `ETH-USD_UM_XPERP` și `ZEC-USD_UM_XPERP`, combină analiza multi-timeframe (`4H`/`1H`/`15m`) cu adâncimea de orderbook **RPI** (`books-rpi` / `bbo-rpi-tbt`), calculează intervale optime, supraveghează boții activi OKX cu **Trailing Take Profit TB5**, **IA-ASG (Inventory Advisor)** și automatizări post-creare, și păstrează arhiva completă de atribuire post-trade.
+  - **Tab-ul `BTC / ETH / ZEC / TOP 24H ≤$0.20 Signals`**: monitorizează continuu `BTC-USD_UM_XPERP`, `ETH-USD_UM_XPERP`, `ZEC-USD_UM_XPERP` și un **al 4-lea slot dinamic (`TOP_MOVER`)** ales automat din universul OKX EEA `_UM_XPERP` drept moneda crypto cu cea mai mare creștere procentuală / 24h și preț curent `<= $0.20` (ex: `ALLO-USD_UM_XPERP`), cu preluare automată a boților deschiși manual în OKX, combină analiza multi-timeframe (`4H`/`1H`/`15m`) cu adâncimea de orderbook **RPI** (`books-rpi` / `bbo-rpi-tbt`), calculează intervale optime cu precizie adaptivă, supraveghează boții activi OKX cu **Trailing Take Profit TB5**, **IA-ASG (Inventory Advisor)** și automatizări post-creare, și păstrează arhiva completă de atribuire post-trade.
   - **Desk-ul General Grid**: scanează tot universul `_UM_XPERP`, generează trepte de grid prin **AUTO-LIMIT** (`NeutralGridEngine`), verifică intențiile în jurnal (`GridIntentJournal`) și reconciliază starea cu OKX (`GridReconciler`).
 - Are un strat AI (`DeepSeekAgent`) care **nu execută niciodată orb**: fiecare propunere trece printr-un validator determinist, iar guardrails-urile dure rulează complet independent de model.
 
@@ -54,7 +54,7 @@ Terminal de trading algoritmic în stil Bloomberg pentru **contracte perpetue OK
 BtcXPerpSignal     NeutralGridEngine   OKXNativeGridEngine   DeepSeekAgent       Research &
 Monitor            (AUTO-LIMIT +       (sync/monitorizare    (decizii JSON +     UniverseManager
 (BTC/ETH/ZEC +      Risk + Journal +    & compatibilitate     validator +        (scanner, backtest,
- RPI + IA-ASG +     Reconciler)         legacy SWAP)          guardrails dure)    walk-forward)
+ TOP 24H ≤$0.20 +   Reconciler)         legacy SWAP)          guardrails dure)    walk-forward)
  Trailing TP TB5)
    │                    │                   │                     │
    └────────────────────┴─────────┬─────────┴─────────────────────┘
@@ -67,7 +67,7 @@ Monitor            (AUTO-LIMIT +       (sync/monitorizare    (decizii JSON +    
 |---|---|---|
 | Server HTTP & API | `server.ts` | Express + Vite dev middleware / static prod build + 60+ rute `/api/*` |
 | Pipeline central | `src/server/pipeline/TradeBot.ts` | stare globală, mod execuție (`PAPER`/`LIVE`), orchestare motoare |
-| **Monitor BTC/ETH/ZEC X-Perp** | `src/server/engine/grid/BtcXPerpSignalMonitor.ts`, `xPerpAnalytics.ts` | semnale multi-timeframe, calibrare istorică, RPI ranking, Trailing TP TB5, Auto-Management, atribuire post-trade |
+| **Monitor X-PERP (BTC/ETH/ZEC + TOP 24H)** | `src/server/engine/grid/BtcXPerpSignalMonitor.ts`, `xPerpAnalytics.ts`, `src/shared/xPerpFormat.ts` | semnale multi-timeframe, descoperire dinamică Top Gainer 24h `<= $0.20`, formatare adaptivă sub-dolar, calibrare istorică, RPI ranking în 4, Trailing TP TB5, Auto-Management, atribuire post-trade |
 | **IA-ASG (Inventory Advisor)** | `src/server/engine/grid/GridInventoryAdvisor.ts` | detectare inventar neacoperit (*Unpaired Risk*), viteză acumulare, regulă 2 grile contra-trend, recomandări (`OK` / `WATCH` / `STOP TRAILING` / `RECENTER` / `CRITICAL`) |
 | Grid TB5 (`AUTO-LIMIT`) | `src/server/engine/grid/NeutralGridEngine.ts`, `GridOptimizer.ts`, `GridRangeVariants.ts` | execuție scară limit, optimizare range/grile, variantă aritmetică/geometrică |
 | Risk & Guardrails Grid | `src/server/engine/grid/GridRiskManager.ts`, `gridPlan.ts`, `gridProfitGuard.ts`, `gridInventoryGuard.ts`, `gridStopTargets.ts`, `gridRegime.ts` | SL/TP pe marjă, profit-giveback guard, breakout confirmation, regim ADX/Chop/ER |
@@ -91,7 +91,7 @@ Bara de navigare (desktop) și bara de jos (mobil) conțin **9 tab-uri principal
 
 | # | Tab | ID intern | Ce faci acolo |
 |---|---|---|---|
-| ★ | **BTC / ETH / ZEC Signals** | `BTC_SIGNALS` | **Modul dedicat X-PERP**: semnale `BTC`/`ETH`/`ZEC`, analiză multi-timeframe, lichiditate RPI, execuție LIVE controlată, supraveghere boți activi cu Trailing TP TB5, IA-ASG, automatizări post-creare, istoric boți închiși + atribuire post-trade, export `.CSV`/JSON și alerte Telegram |
+| ★ | **BTC / ETH / ZEC / TOP 24H Signals** | `BTC_SIGNALS` | **Modul dedicat X-PERP**: semnale `BTC`/`ETH`/`ZEC` + a 4-a monedă dinamică (`Top 24h <= $0.20`), analiză multi-timeframe, lichiditate RPI, execuție LIVE controlată, preluare automată boți manuali OKX, Trailing TP TB5, IA-ASG, automatizări post-creare, istoric boți închiși + atribuire post-trade, export `.CSV`/JSON și alerte Telegram |
 | 1 | **[1:OKX NATIVE & AUTO-LIMIT GRID]** (`n` boți) | `NATIVE_GRID` | scan oportunități `_UM_XPERP`, deschidere/oprire/amendare grid **AUTO-LIMIT**, Autopilot, analiză detaliată per simbol, probă controlată preflight/execute |
 | 2 | **[2:UNIVERS SCANNER GRID]** (`n` candidați) | `SCANNER` | scan univers complet, candidați scorați, praguri de filtrare, lansare directă în ramura Ordine Limit sau încărcare în configurator |
 | 3 | **[3:TREPTE GRILĂ & ORDINE]** | `LADDER` | inspectare trepte de preț per bot (`BUY` / `SELL` / `PIVOT`), ordine active/executate și parametri de risk |
@@ -105,9 +105,9 @@ Ecrane suplimentare fără buton permanent în bara de navigare: `DASHBOARD` (ve
 
 ---
 
-## 4. Tab-ul `BTC / ETH / ZEC Signals` — Ghid complet
+## 4. Tab-ul `BTC / ETH / ZEC / TOP 24H ≤$0.20 Signals` — Ghid complet
 
-Acesta este centrul de comandă dedicat celor 3 contracte principale OKX EEA: **`BTC-USD_UM_XPERP`**, **`ETH-USD_UM_XPERP`** și **`ZEC-USD_UM_XPERP`**. Selectorul din antet afișează în timp real prețul curent, scorul final, direcția recomandată (`LONG` / `SHORT` / `NEUTRAL`) și numărul de boți activi pentru fiecare monedă.
+Acesta este centrul de comandă dedicat celor 3 contracte fixe OKX EEA (**`BTC-USD_UM_XPERP`**, **`ETH-USD_UM_XPERP`**, **`ZEC-USD_UM_XPERP`**) plus **al 4-lea slot dinamic (`TOP_MOVER`)**, care selectează automat din universul crypto OKX EEA contractul `_UM_XPERP` cu **cea mai mare creștere procentuală pe 24h** și **preț curent `<= $0.20`** (excluzând acțiunile/metalele tokenizate și BTC/ETH/ZEC). Selectorul din antet afișează în timp real simbolul selectat (ex. `ALLO`), prețul curent (cu zecimale adaptive pentru monede sub-dolar), variația 24h, scorul final, direcția recomandată (`LONG` / `SHORT` / `NEUTRAL`) și numărul de boți activi pentru fiecare monedă.
 
 Tab-ul este organizat în **5 sub-taburi interne**:
 
@@ -115,10 +115,10 @@ Tab-ul este organizat în **5 sub-taburi interne**:
 
 1. **Parametri Deschidere Bot & Unit Economics**:
    - Afișează direcția calculată (`LONG` / `SHORT` / `NEUTRAL`), tipul de bot recomandat (`Futures Grid` sau `Neutral Grid`), scorul final și probabilitatea calibrată.
-   - Calculează automat intervalul optim: bandă fixă optimizată `$1,000` (pas `$100`, `10` grile) pentru BTC sau interval **dinamic bazat pe ATR** pentru ETH și ZEC, alături de levier recomandat, profit net estimat/grilă, TP/SL pe marjă (ex. TP `+5%`, SL `-2.5%` față de marja investită) și **SL Stress Test**.
+   - Calculează automat intervalul optim: bandă fixă `$1,000` (pas `$100`, `10` grile) pentru BTC, bandă dinamică ATR (`10` grile) pentru ETH/ZEC, iar pentru moneda dinamică `TOP_MOVER ≤ $0.20` extinde automat la **`20–36` grile** pe o bandă ATR de **`12%–22%`** (împărțire direcțională asimetrică **~27% contra-mișcare / ~73% captură**, pas optim **~0.60%** peste pragul de comisioane) cu buton 1-click de **Sizing optim marjă/levier** (`5x–10x`, minim `$5.5/grilă` la recomandare și ajustare automată la minim `$5/grilă` la execuția `AUTO_LIMIT`), alături de TP/SL pe marjă (ex. TP `+5%`, SL `-2.5%`) și **SL Stress Test**.
    - Oferă buton de **Execuție LIVE Controlată** (`execute-live`) cu fereastră explicită de confirmare unde ajustezi marja (USDT) și levierul înainte de trimitere.
 2. **Supraveghere Boți Activi OKX (`Sync OKX` + refresh la 30s)**:
-   - Listează atât boții detectați automat pe OKX, cât și boții atașați manual prin `algoId` (până la 10 ID-uri per activ).
+   - Listează atât boții detectați automat pe OKX (inclusiv boții deschiși manual în OKX pe moneda dinamică `<= $0.20`, pe care aplicația îi preia automat și continuă să îi monitorizeze chiar dacă între timp se schimbă liderul de creștere 24h), cât și boții atașați manual prin `algoId` (până la 10 ID-uri per activ).
    - **Trailing Take Profit TB5**:
      - Poate fi activat/dezactivat individual per bot (`POST /api/bot/btc-signals/trailing-tp`) cu prag de armare (`initialTpPct`, implicit `+5%`), retragere permisă (`pullbackPp`, implicit `1 pp`) și TP de rezervă pe OKX (`reserveTpPct`, implicit `+15%`).
      - După armare, TB5 urmărește **Peak PnL %** și ridică dinamic **Floor PnL %** (`Peak - Pullback`). Când PnL-ul net scade sub `Floor`, supervisorul închide automat botul și marchează motivul exact (ex: `Trailing TP TB5 atins`).
@@ -131,11 +131,11 @@ Tab-ul este organizat în **5 sub-taburi interne**:
      - Calculează riscul de inventar neacoperit (*Unpaired Risk Ratio %*), viteza de acumulare (%/h), eficiența netă a grilei (`η`), și driver-ul dominant de risc (`DIRECTIONAL_DRIFT`, `UNPAIRED_INVENTORY`, `TRAILING_EXTENSION`, `EDGE_PRESSURE`, `LOW_EFFICIENCY`).
      - **Regulă anti-fals-pozitiv pentru Trailing contra-trend**: recomandarea `STOP TRAILING / REVIEW` se activează doar după ce au fost activate **cel puțin 2 grile contra-trend** (`counterTrendGrids >= 1.85` sau `>= 2` deplasări contra-trend), prevenind oprirea prematură la o simplă ajustare sau la prima treaptă.
      - Emite acțiuni clare: `OK` → `WATCH INVENTORY` → `STOP TRAILING / REVIEW` → `PREPARE MANUAL RECENTERING` → `CRITICAL — REVIEW EXIT`.
-   - **Risk Portofoliu X-PERP**: expunere totală pe marjă, concentrație direcțională și matrice de corelație între `BTC`, `ETH` și `ZEC`.
+   - **Risk Portofoliu X-PERP**: expunere totală pe marjă, concentrație direcțională și matrice de corelație între `BTC`, `ETH`, `ZEC` și moneda dinamică `TOP_MOVER`.
 
 ### 4.2 `Calcule & Analiză` (`ANALYSIS`)
 
-- **Clasament & Decizie LIVE (`BTC / ETH / ZEC`)**: compară cele 3 active după scorul tehnic, ajustarea RPI și eligibilitate. **Regulă strictă**: RPI nu poate transforma niciodată un candidat neeligibil într-o decizie `LIVE`.
+- **Clasament & Decizie LIVE (`BTC / ETH / ZEC / TOP 24H`)**: compară toate cele 4 active după scorul tehnic, ajustarea RPI și eligibilitate. **Regulă strictă**: RPI nu poate transforma niciodată un candidat neeligibil într-o decizie `LIVE`.
 - **Probabilitate Calibrată Istoric**: evaluează semnalul pe date istorice 1H reale și afișează `Calibrată (N bare 1H)` cu ratele empirice de succes `LONG` vs `SHORT`, sau `INSUFFICIENT_DATA` când eșantionul este prea mic (fără numere inventate).
 - **Explicații & Stare Invalidare**: arată durata de valabilitate a semnalului, motivul exact dacă semnalul a fost invalidat (expirare sau ieșire din interval) și analiza alternanței față de ultimul bot închis.
 
@@ -161,7 +161,7 @@ Conține **3 vederi** + export instant:
      - Marjă investită, levier & grile, Profit din Grilă, PnL Plutitor, Comisioane, Funding Fee, PnL Net Total ($ și %);
      - **Context Intrare & Indicatori Atribuiți** (Regim, Volatilitate, Scor Final, ADX, Chop, RPI Intrare);
      - Butoane **`Salvare în .CSV`** (descarcă profilul complet al acelui bot) și **`Copiază JSON Complet`**.
-3. **Atribuire Post-Trade** (comutator `Toate (BTC/ETH/ZEC)` vs `Doar [ASSET]`):
+3. **Atribuire Post-Trade** (comutator `Toate (4 active)` vs `Doar [ASSET]`):
    - Metrici agregate: Boți Închiși (`Wins / Losses`), Win Rate %, Profit Factor, Expectancy / Bot, PnL Net Cumulat, Durată Medie;
    - Tabele defalcate **După Regim Intrare** și **După Direcție Grid**, plus insights automate generate din istoricul real.
    - Buton **`Export .CSV`** în bara sub-tabului (descarcă `native_grid_bots_*.csv` sau `attribution_archive_*.csv` via `/api/bot/export/:dataset`).
@@ -431,7 +431,7 @@ Autentificare rute de control (`requireControlAuth`): header `x-bot-token: <BOT_
 |---|---|
 | Sănătate / Stare / Auth | `GET /api/health`, `GET /api/bot/status`, `POST /api/bot/auth-verify`, `GET /api/bot/logs`, `POST /api/bot/logs/clear`, `GET /api/bot/orders`, `POST /api/bot/orders/clear`, `GET /api/bot/fee-tier` |
 | Mod, Credențiale & Siguranță | `GET/POST /api/bot/mode`, `POST /api/bot/killswitch`, `POST /api/bot/kill-switch`, `POST /api/bot/paper-reset`, `POST /api/bot/credentials`, `POST /api/bot/okx/test-connection`, `GET /api/bot/okx/status`, `GET /api/bot/server-ip`, `POST /api/bot/leverage`, `POST /api/bot/profile`, `POST /api/bot/profile/settings`, `POST /api/bot/position/:symbol/close`, `POST /api/bot/force-sync`, `POST /api/bot/reconcile` |
-| **BTC / ETH / ZEC Signals** | `GET /api/bot/btc-signals/status?asset=BTC\|ETH\|ZEC&sync=1`, `POST /api/bot/btc-signals/analyze`, `POST /api/bot/btc-signals/config`, `POST /api/bot/btc-signals/trailing-tp`, `POST /api/bot/btc-signals/bot-control`, `POST /api/bot/btc-signals/execute-live`, `POST /api/bot/btc-signals/test-telegram` |
+| **BTC / ETH / ZEC / TOP 24H Signals** | `GET /api/bot/btc-signals/status?asset=BTC\|ETH\|ZEC\|TOP_MOVER&sync=1`, `POST /api/bot/btc-signals/analyze`, `POST /api/bot/btc-signals/config`, `POST /api/bot/btc-signals/trailing-tp`, `POST /api/bot/btc-signals/bot-control`, `POST /api/bot/btc-signals/execute-live`, `POST /api/bot/btc-signals/test-telegram` |
 | Grid TB5 (`AUTO-LIMIT`) | `GET /api/bot/grid/bots`, `POST /api/bot/grid/optimize`, `POST /api/bot/grid/create`, `POST /api/bot/grid/:botId/stop`, `POST /api/bot/grid/:botId/risk`, `DELETE /api/bot/grid/:botId`, `GET/POST /api/bot/grid/autopilot`, `POST /api/bot/grid/autopilot/run-now` |
 | Grid Nativ / Sync & Autopilot | `GET /api/bot/native-grid/status`, `POST …/scan`, `GET …/universe`, `POST …/analyze-symbol`, `POST …/min-investment`, `POST …/controlled-live-test/preflight`, `POST …/controlled-live-test/execute`, `POST …/create`, `POST …/:algoId/amend`, `POST …/:algoId/probe-capabilities`, `POST …/:algoId/stop`, `POST …/:algoId/close-position`, `POST …/:algoId/delete`, `POST …/clear-stopped`, `POST …/sync`, `POST …/autopilot`, `GET …/analyzer`, `POST …/analyzer/thresholds`, `POST …/analyzer/evaluate` |
 | **Export `.CSV` din `.data/`** | `GET /api/bot/export/:dataset` — dataset-uri suportate: `grid_arbitrages`, `orders`, `grid_bots`, `native_bots`, `attribution`, `grid_levels`, `audit` |
@@ -465,7 +465,7 @@ Polling prin `getUpdates` (~3.5s); `chatId` se auto-împerechează la primul mes
 | `/vinde`, `/sell` `SIMBOL [CANTITATE]` | închide poziția existentă sau trimite SELL manual |
 | `/ajutor`, `/help`, `/comenzi`, `/ghid`, `/start` | ghidul de comenzi |
 
-Pe lângă rapoartele orare și rezumatul zilnic (ora 21:00 București), modulul **`BTC / ETH / ZEC Signals`** trimite alerte dedicate (configurabile granular din sub-tabul *Setări & Telegram*) pentru: semnale LONG/SHORT, închidere confirmată bot, recomandare bot următor, invalidare semnal, atingere limite, profit disponibil pentru retragere, Trailing Up/Down și risc de inventar IA-ASG.
+Pe lângă rapoartele orare și rezumatul zilnic (ora 21:00 București), modulul **`BTC / ETH / ZEC / TOP 24H Signals`** trimite alerte dedicate (configurabile granular din sub-tabul *Setări & Telegram*) pentru: semnale LONG/SHORT, închidere confirmată bot, recomandare bot următor, invalidare semnal, atingere limite, profit disponibil pentru retragere, Trailing Up/Down și risc de inventar IA-ASG.
 
 ---
 
@@ -477,7 +477,7 @@ Toată starea runtime este persistată atomic în **`.data/`** (gitignored, nici
 |---|---|
 | `config.json`, `okx_credentials.json` | configurare globală TradeBot, mod, kill switches, chei OKX + regiune |
 | `paper_account.json`, `orders.json`, `audit.json` | cont virtual PAPER, istoric ordine și log audit |
-| `btc_xperp_signals.json`, `eth_xperp_signals.json`, `zec_xperp_signals.json` | stare completă pentru modulul BTC/ETH/ZEC: recomandări, istoric semnale, boți monitorizați, Trailing TP, auto-management și arhiva de atribuire post-trade |
+| `btc_xperp_signals.json`, `eth_xperp_signals.json`, `zec_xperp_signals.json`, `top_mover_xperp_signals.json` | stare completă pentru modulul BTC/ETH/ZEC + slotul dinamic TOP 24H: recomandări, istoric semnale, boți monitorizați, Trailing TP, auto-management și arhiva de atribuire post-trade |
 | `grid_bots.json`, `grid_bots_archive.json`, `grid_arbitrages.json`, `grid_intents.json` | boți AUTO-LIMIT activi/arhivați, arbitraje round-trip și jurnal intenții |
 | `native_grid_bots.json`, `native_grid_autopilot.json`, `native_grid_dismissed.json` | boți OKX sincronizați, stare Autopilot și listă dismissed |
 | `grid_analyzer_thresholds.json`, `grid_analyzer_events.json`, `grid_scan_snapshot.json` | praguri analiză, evenimente și ultimul snapshot scanner |
@@ -498,7 +498,7 @@ npm run build  # vite build + esbuild -> dist/server.cjs
 
 ### Acoperirea `npm test` (32 suite)
 
-- **Monitor X-PERP, RPI & IA-ASG**: `btcXPerpSignalMonitor.test.ts` (inclusiv Trailing TP, închideri îmbogățite, distincție `Lățire Bandă` vs Trailing Up/Down și prag de 2 grile contra-trend), `gridInventoryAdvisor.test.ts`, `rpiIntegration.test.ts`.
+- **Monitor X-PERP, RPI & IA-ASG**: `btcXPerpSignalMonitor.test.ts` (inclusiv `TOP_MOVER <= $0.20` + preluare automată boți manuali OKX, Trailing TP, închideri îmbogățite, distincție `Lățire Bandă` vs Trailing Up/Down și prag de 2 grile contra-trend), `gridInventoryAdvisor.test.ts`, `rpiIntegration.test.ts`.
 - **Motor Grid & Risk**: `gridCaseReplay.test.ts`, `nativeGridSizing.test.ts`, `gridPlan.test.ts`, `gridPnlAccounting.test.ts`, `gridProfitGuard.test.ts`, `gridProfitTrailingStop.test.ts`, `gridInventoryGuard.test.ts`, `gridNativeMirror.test.ts`, `gridStopTargets.test.ts`, `gridReasonCodes.test.ts`, `gridRegime.test.ts`, `gridBudgetAllocator.test.ts`, `GridIntentJournal.test.ts`, `gridHistoryRetention.test.ts`, `gridCommandGateway.test.ts`, `gridReconciler.test.ts`, `gridEnvGate.test.ts`, `gridOptimizer.test.ts`.
 - **Exchange OKX**: `okxConditionalStop.test.ts`, `okxWebSocketResubscription.test.ts`.
 - **Research & Backtest**: `gridBacktest.test.ts`.
@@ -530,8 +530,8 @@ Fluxul de sincronizare locală pe Windows (`scripts/sync-repo.ps1`, declanșat �
 | Agentul nu deschide nimic, doar `HOLD` | mod `OFF`/`ADVISOR`, candidat fără 2 confirmări consecutive sau cont `PAPER` | citește respingerile în tab 8; treci pe `AUTONOMOUS` + `LIVE` |
 | Banner `CONFLICT DE AUTORITATE` | Autopilot-ul nativ OKX este activ | oprește Autopilot-ul din tab 1/5 (un singur trader automat o dată) |
 | `ENGINE: LOCAL_FALLBACK` | lipsește cheia DeepSeek sau eroare API | salvează cheia în tab 5 sau tab 8 |
-| Eroare `[OKX EEA GATEWAY 51000]` / `51001` | endpoint-ul OKX `tradingBot/grid` nu acceptă id-uri `_UM_XPERP` | folosește execuția standard **AUTO-LIMIT** (tab 1) sau modulul **BTC/ETH/ZEC Signals** |
-| În tab-ul `BTC/ETH/ZEC Signals` RPI arată `UNAVAILABLE` / `STALE` | feed-ul WS `books-rpi` nu are date proaspete | fallback-ul determinist aplică `0 pct` ajustare; verifică conectivitatea sau apasă `Analiză` |
+| Eroare `[OKX EEA GATEWAY 51000]` / `51001` | endpoint-ul OKX `tradingBot/grid` nu acceptă id-uri `_UM_XPERP` | folosește execuția standard **AUTO-LIMIT** (tab 1) sau modulul **BTC / ETH / ZEC / TOP 24H Signals** |
+| În tab-ul `BTC / ETH / ZEC / TOP 24H Signals` RPI arată `UNAVAILABLE` / `STALE` | feed-ul WS `books-rpi` nu are date proaspete | fallback-ul determinist aplică `0 pct` ajustare; verifică conectivitatea sau apasă `Analiză` |
 | O lărgire manuală de bandă ar apărea ca `Trailing Up/Down` | modificări simetrice sau pe o singură margine | sistemul distinge automat `Lățire Bandă` de translația reală și cere 2 grile contra-trend înainte de `STOP TRAILING / REVIEW` |
 | `401` pe rute de control | `BOT_CONTROL_TOKEN` lipsă sau incorect | trimite header `x-bot-token: $BOT_CONTROL_TOKEN` |
 

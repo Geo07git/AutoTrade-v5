@@ -10,6 +10,8 @@ import {
   RpiSnapshot,
 } from '../../shared/types';
 import { setLiveFeeRates, getLiveFeeRates, calculateVolumeFeeBreakdown } from '../../shared/fees';
+import { extractBaseSymbolFromXPerp } from '../../shared/xPerpFormat';
+import { isTradableXPerp } from '../scanner/UniverseManager';
 import { IExecutionAdapter, InstrumentLotFilter, ConnectionTestResult } from './IExecutionAdapter';
 
 export interface ContractNotionalSpec {
@@ -363,6 +365,7 @@ export class OKXAdapter implements IExecutionAdapter {
   private wsPrivate?: WebSocket;
   private pingInterval?: NodeJS.Timeout;
   private instrumentFilters: Map<string, InstrumentLotFilter> = new Map();
+  private instrumentCatalogMeta: Map<string, { state: string; instCategory: string; settleCcy: string }> = new Map();
   private unlistedSymbols: Set<string> = new Set();
   private configuredLeverageSymbols: Set<string> = new Set();
   private isWsConnected: boolean = false;
@@ -384,6 +387,9 @@ export class OKXAdapter implements IExecutionAdapter {
   // Bulk instrument cache to avoid per-symbol 429 rate limits on /api/v5/public/instruments
   private bulkInstrumentsPromise: Promise<void> | null = null;
   private lastBulkInstrumentsLoadTime: number = 0;
+  private cachedFuturesTickers: { at: number; rows: any[] } | null = null;
+  private futuresTickersPromise: Promise<any[]> | null = null;
+  private static readonly FUTURES_TICKERS_CACHE_TTL_MS = 15_000;
 
   // Rate-limiting & balance cache to avoid OKX 429 Too Many Requests (50011)
   private cachedEquity: number = 0;
@@ -1893,6 +1899,11 @@ export class OKXAdapter implements IExecutionAdapter {
                   ctType: info.ctType || 'linear',
                   instType: info.instType || instType,
                 });
+                this.instrumentCatalogMeta.set(info.instId, {
+                  state: String(info.state || ''),
+                  instCategory: String(info.instCategory || ''),
+                  settleCcy: String(info.settleCcy || 'USDT'),
+                });
               }
             }
           } catch {}
@@ -1906,6 +1917,153 @@ export class OKXAdapter implements IExecutionAdapter {
     })();
 
     return this.bulkInstrumentsPromise;
+  }
+
+  private async getCachedFuturesTickers(): Promise<any[]> {
+    const now = Date.now();
+    if (
+      this.cachedFuturesTickers &&
+      now - this.cachedFuturesTickers.at < OKXAdapter.FUTURES_TICKERS_CACHE_TTL_MS
+    ) {
+      return this.cachedFuturesTickers.rows;
+    }
+    if (this.futuresTickersPromise) {
+      return this.futuresTickersPromise;
+    }
+    this.futuresTickersPromise = (async () => {
+      try {
+        const res = await this.request('GET', '/api/v5/market/tickers?instType=FUTURES', undefined, false);
+        const rows = res?.code === '0' && Array.isArray(res.data) ? res.data : [];
+        if (rows.length > 0) {
+          this.cachedFuturesTickers = { at: Date.now(), rows };
+        }
+        return rows;
+      } catch (err: any) {
+        console.warn('[OKXAdapter] Failed to fetch FUTURES tickers for top gainer scan:', err?.message || err);
+        return this.cachedFuturesTickers?.rows ?? [];
+      } finally {
+        this.futuresTickersPromise = null;
+      }
+    })();
+    return this.futuresTickersPromise;
+  }
+
+  /**
+   * Scans the live OKX EEA crypto `_UM_XPERP` universe (excluding tokenized stocks/metals
+   * and excluded major symbols like BTC/ETH/ZEC) to find the top 24h percentage gainer
+   * whose current price is <= maxPriceUSDT (default $0.20).
+   */
+  public async findTopGainerXPerpCandidate(options?: {
+    maxPriceUSDT?: number;
+    excludeBaseAssets?: string[];
+  }): Promise<{
+    instId: string;
+    baseSymbol: string;
+    currentPrice: number;
+    priceChange24hPct: number;
+    turnover24hUSDT: number;
+  } | null> {
+    const maxPriceUSDT = Number.isFinite(options?.maxPriceUSDT) && (options?.maxPriceUSDT ?? 0) > 0
+      ? Number(options!.maxPriceUSDT)
+      : 0.20;
+    const excludeSet = new Set(
+      (options?.excludeBaseAssets ?? ['BTC', 'ETH', 'ZEC']).map((s) => String(s).trim().toUpperCase())
+    );
+
+    if (
+      this.instrumentFilters.size === 0 ||
+      this.instrumentCatalogMeta.size === 0 ||
+      Date.now() - this.lastBulkInstrumentsLoadTime > 30 * 60 * 1000
+    ) {
+      await this.loadAllInstrumentsBulk();
+    }
+
+    const tickerRows = await this.getCachedFuturesTickers();
+    if (!Array.isArray(tickerRows) || tickerRows.length === 0) return null;
+
+    type CandidateRow = {
+      instId: string;
+      baseSymbol: string;
+      currentPrice: number;
+      priceChange24hPct: number;
+      turnover24hUSDT: number;
+      vol24h: number;
+    };
+
+    const allEligible: CandidateRow[] = [];
+
+    for (const row of tickerRows) {
+      const instId = String(row?.instId || '');
+      if (!instId || !instId.includes('_UM_XPERP')) continue;
+
+      const meta = this.instrumentCatalogMeta.get(instId);
+      if (meta && !isTradableXPerp({ state: meta.state, instId, instCategory: meta.instCategory })) {
+        continue;
+      }
+
+      const baseSymbol = extractBaseSymbolFromXPerp(instId);
+      if (!baseSymbol || excludeSet.has(baseSymbol)) continue;
+
+      const last = parseFloat(row?.last || '0');
+      const open24h = parseFloat(row?.open24h || '0');
+      if (!Number.isFinite(last) || last <= 0 || last > maxPriceUSDT) continue;
+      if (!Number.isFinite(open24h) || open24h <= 0) continue;
+
+      const bidPx = parseFloat(row?.bidPx || '0');
+      const askPx = parseFloat(row?.askPx || '0');
+      if (Number.isFinite(bidPx) && bidPx > 0 && Number.isFinite(askPx) && askPx > 0) {
+        const spreadRatio = (askPx - bidPx) / last;
+        if (spreadRatio >= 0.03) continue; // skip broken/illiquid 3%+ spread quotes
+      }
+
+      const priceChange24hPct = ((last - open24h) / open24h) * 100;
+      if (!Number.isFinite(priceChange24hPct)) continue;
+
+      const vol24h = parseFloat(row?.vol24h || '0') || 0;
+      const volCcy24h = parseFloat(row?.volCcy24h || '0') || 0;
+      const filter = this.instrumentFilters.get(instId);
+      const ctVal = filter?.ctVal && filter.ctVal > 0 ? filter.ctVal : 1;
+
+      let turnover24hUSDT = 0;
+      if (vol24h > 0 && ctVal > 0) {
+        turnover24hUSDT = vol24h * ctVal * last;
+      } else if (volCcy24h > 0) {
+        turnover24hUSDT = volCcy24h * last;
+      }
+
+      allEligible.push({
+        instId,
+        baseSymbol,
+        currentPrice: last,
+        priceChange24hPct: parseFloat(priceChange24hPct.toFixed(2)),
+        turnover24hUSDT: parseFloat(turnover24hUSDT.toFixed(2)),
+        vol24h,
+      });
+    }
+
+    if (allEligible.length === 0) return null;
+
+    const liquidCandidates = allEligible.filter((c) => c.turnover24hUSDT >= 10_000);
+    const pool = liquidCandidates.length > 0
+      ? liquidCandidates
+      : allEligible.filter((c) => c.vol24h > 0 || c.turnover24hUSDT > 0);
+    const finalPool = pool.length > 0 ? pool : allEligible;
+
+    finalPool.sort((a, b) => {
+      if (b.priceChange24hPct !== a.priceChange24hPct) {
+        return b.priceChange24hPct - a.priceChange24hPct;
+      }
+      return b.turnover24hUSDT - a.turnover24hUSDT;
+    });
+
+    const winner = finalPool[0];
+    return {
+      instId: winner.instId,
+      baseSymbol: winner.baseSymbol,
+      currentPrice: winner.currentPrice,
+      priceChange24hPct: winner.priceChange24hPct,
+      turnover24hUSDT: winner.turnover24hUSDT,
+    };
   }
 
   /**

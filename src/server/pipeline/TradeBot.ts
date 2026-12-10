@@ -55,6 +55,7 @@ import {
   computeAttributionSummary,
   computePortfolioCorrelationAndExposure,
 } from '../engine/grid/xPerpAnalytics';
+import { extractBaseSymbolFromXPerp, formatXPerpDisplayInstrument } from '../../shared/xPerpFormat';
 import { NeutralGridAnalyzer } from '../engine/grid/NeutralGridAnalyzer';
 import { GridOptimizer } from '../engine/grid/GridOptimizer';
 import { GridJournal } from '../engine/grid/GridJournal';
@@ -191,6 +192,7 @@ export class TradeBot {
   private btcSignalMonitor: BtcXPerpSignalMonitor;
   private ethSignalMonitor: BtcXPerpSignalMonitor;
   private zecSignalMonitor: BtcXPerpSignalMonitor;
+  private topMoverSignalMonitor: BtcXPerpSignalMonitor;
   private lastXPerpRankingChangeKey: string = '';
   private lastXPerpLiveDecision?: XPerpLiveExecutionRecord;
 
@@ -425,6 +427,9 @@ export class TradeBot {
         const info = this.okxAdapter.getCachedFeeTierInfo();
         return { makerFeeRate: info.makerFeeRate, takerFeeRate: info.takerFeeRate };
       },
+      findTopGainerXPerpCandidate: (opts?: { maxPriceUSDT?: number; excludeBaseAssets?: string[] }) =>
+        this.okxAdapter.findTopGainerXPerpCandidate(opts),
+      registerRpiSymbols: (instIds: string[]) => this.okxAdapter.registerRpiSymbols(instIds),
     };
     const xPerpAuditHook = (
       type: 'CONFIG_UPDATED' | 'GRID_RISK_TRIGGERED' | 'RISK_REJECTED' | 'SCAN_COMPLETED',
@@ -436,6 +441,7 @@ export class TradeBot {
         ['BTC', this.btcSignalMonitor],
         ['ETH', this.ethSignalMonitor],
         ['ZEC', this.zecSignalMonitor],
+        ['TOP_MOVER', this.topMoverSignalMonitor],
       ];
       for (const [peerAsset, peerMonitor] of peers) {
         if (peerAsset !== closedAsset) {
@@ -475,6 +481,13 @@ export class TradeBot {
     });
     this.zecSignalMonitor = new BtcXPerpSignalMonitor(xPerpReadOnlyPort, {
       asset: 'ZEC',
+      telegramPort: telegramService,
+      trailingControlPort: xPerpTrailingControlPort,
+      onAuditEvent: xPerpAuditHook,
+      onBotClosedEvent: onAnyXPerpBotClosed,
+    });
+    this.topMoverSignalMonitor = new BtcXPerpSignalMonitor(xPerpReadOnlyPort, {
+      asset: 'TOP_MOVER',
       telegramPort: telegramService,
       trailingControlPort: xPerpTrailingControlPort,
       onAuditEvent: xPerpAuditHook,
@@ -1431,6 +1444,7 @@ export class TradeBot {
         void this.btcSignalMonitor.syncMonitoredBots().catch(() => {});
         void this.ethSignalMonitor.syncMonitoredBots().catch(() => {});
         void this.zecSignalMonitor.syncMonitoredBots().catch(() => {});
+        void this.topMoverSignalMonitor.syncMonitoredBots().catch(() => {});
       }
     } catch {}
     this.logAudit('CONFIG_UPDATED', `Cheile API OKX (${cleanRegion} | ${isDemo ? 'DEMO' : 'LIVE'}) au fost salvate persistent.`);
@@ -2050,6 +2064,7 @@ export class TradeBot {
         btcSignals: this.btcSignalMonitor.getStatusSummary(),
         ethSignals: this.ethSignalMonitor.getStatusSummary(),
         zecSignals: this.zecSignalMonitor.getStatusSummary(),
+        topMoverSignals: this.topMoverSignalMonitor.getStatusSummary(),
         gridBots: this.gridEngine.getVisibleBots(),
         recentArbitrages: this.journal.getArbitrages(100),
         gridCandidates: this.gridCandidates,
@@ -2139,6 +2154,7 @@ export class TradeBot {
       btcSignals: this.btcSignalMonitor.getStatusSummary(),
       ethSignals: this.ethSignalMonitor.getStatusSummary(),
       zecSignals: this.zecSignalMonitor.getStatusSummary(),
+      topMoverSignals: this.topMoverSignalMonitor.getStatusSummary(),
       gridBots: this.gridEngine.getVisibleBots(),
       recentArbitrages: this.journal.getArbitrages(100),
       gridCandidates: this.gridCandidates,
@@ -2780,11 +2796,12 @@ export class TradeBot {
       this.deepSeekAgent.startLoop();
     }
 
-    // Scoped RPI registration + BTC / ETH / ZEC UM X-PERP Monitors (120s analysis, 30s bot sync)
+    // Scoped RPI registration + BTC / ETH / ZEC / TOP_MOVER UM X-PERP Monitors (120s analysis, 30s bot sync)
     void this.syncScopedRpiSymbols().catch(() => {});
     this.btcSignalMonitor.start();
     this.ethSignalMonitor.start();
     this.zecSignalMonitor.start();
+    this.topMoverSignalMonitor.start();
   }
 
   private async syncScopedRpiSymbols(): Promise<void> {
@@ -2799,6 +2816,15 @@ export class TradeBot {
         }
       })
     );
+    try {
+      const topMover = await this.okxAdapter.findTopGainerXPerpCandidate({
+        maxPriceUSDT: 0.2,
+        excludeBaseAssets: ['BTC', 'ETH', 'ZEC'],
+      });
+      if (topMover?.instId && !resolved.includes(topMover.instId)) {
+        resolved.push(topMover.instId);
+      }
+    } catch {}
     this.okxAdapter.registerRpiSymbols(resolved);
   }
 
@@ -2851,6 +2877,7 @@ export class TradeBot {
   }
 
   private getSignalMonitor(asset: XPerpAssetKey = 'BTC'): BtcXPerpSignalMonitor {
+    if (asset === 'TOP_MOVER') return this.topMoverSignalMonitor;
     if (asset === 'ZEC') return this.zecSignalMonitor;
     if (asset === 'ETH') return this.ethSignalMonitor;
     return this.btcSignalMonitor;
@@ -2929,28 +2956,42 @@ export class TradeBot {
     BTC: BtcSignalsStatusSummary;
     ETH: BtcSignalsStatusSummary;
     ZEC: BtcSignalsStatusSummary;
+    TOP_MOVER: BtcSignalsStatusSummary;
   } {
     return {
       BTC: this.btcSignalMonitor.getStatusSummary(),
       ETH: this.ethSignalMonitor.getStatusSummary(),
       ZEC: this.zecSignalMonitor.getStatusSummary(),
+      TOP_MOVER: this.topMoverSignalMonitor.getStatusSummary(),
     };
   }
 
   public getAllActiveXPerpBots(): XPerpActiveBotEntry[] {
+    const topMoverDisplay = this.topMoverSignalMonitor.getStatusSummary().displayInstrument;
     const monitors: Array<{ asset: XPerpAssetKey; displayInstrument: string; monitor: BtcXPerpSignalMonitor }> = [
       { asset: 'BTC', displayInstrument: 'BTC-USD UM X-PERP', monitor: this.btcSignalMonitor },
       { asset: 'ETH', displayInstrument: 'ETH-USD UM X-PERP', monitor: this.ethSignalMonitor },
       { asset: 'ZEC', displayInstrument: 'ZEC-USD UM X-PERP', monitor: this.zecSignalMonitor },
+      { asset: 'TOP_MOVER', displayInstrument: topMoverDisplay, monitor: this.topMoverSignalMonitor },
     ];
     const out: XPerpActiveBotEntry[] = [];
     for (const entry of monitors) {
       const bots = entry.monitor.getFullStatus().activeBots || [];
       for (const bot of bots) {
+        const resolvedBase =
+          entry.asset === 'TOP_MOVER'
+            ? extractBaseSymbolFromXPerp(bot.instId) ||
+              this.topMoverSignalMonitor.getStatusSummary().baseSymbol ||
+              undefined
+            : entry.asset;
         out.push({
           ...bot,
           asset: entry.asset,
-          displayInstrument: entry.displayInstrument,
+          baseSymbol: resolvedBase,
+          displayInstrument:
+            entry.asset === 'TOP_MOVER' && bot.instId
+              ? formatXPerpDisplayInstrument(bot.instId, entry.displayInstrument)
+              : entry.displayInstrument,
         });
       }
     }
@@ -2972,22 +3013,25 @@ export class TradeBot {
         BTC: this.btcSignalMonitor.getFullStatus().activeRecommendation,
         ETH: this.ethSignalMonitor.getFullStatus().activeRecommendation,
         ZEC: this.zecSignalMonitor.getFullStatus().activeRecommendation,
+        TOP_MOVER: this.topMoverSignalMonitor.getFullStatus().activeRecommendation,
       },
       activeBotsCountByAsset: {
         BTC: summaries.BTC.activeBotsCount,
         ETH: summaries.ETH.activeBotsCount,
         ZEC: summaries.ZEC.activeBotsCount,
+        TOP_MOVER: summaries.TOP_MOVER.activeBotsCount,
       },
     });
     const rankingKey = ranking
-      .map((r) => `${r.asset}:${r.liveEligible}:${r.recommendedBotType}:${Math.round(r.finalScore)}`)
+      .map((r) => `${r.asset}:${r.baseSymbol || r.asset}:${r.liveEligible}:${r.recommendedBotType}:${Math.round(r.finalScore)}`)
       .join('|');
     if (this.lastXPerpRankingChangeKey && this.lastXPerpRankingChangeKey !== rankingKey) {
       const top = ranking[0];
       if (top) {
+        const topLabel = top.asset === 'TOP_MOVER' && top.baseSymbol ? `${top.baseSymbol} (TOP 24H)` : top.asset;
         this.logAudit(
           'SCAN_COMPLETED',
-          `[BTC/ETH/ZEC Clasament] #1 ${top.asset} (Scor ${top.finalScore} | RPI ${top.rpiAdjustment >= 0 ? '+' : ''}${top.rpiAdjustment} | ${top.recommendedBotType} | ${top.eligibilityStatus})`,
+          `[X-PERP Clasament] #1 ${topLabel} (Scor ${top.finalScore} | RPI ${top.rpiAdjustment >= 0 ? '+' : ''}${top.rpiAdjustment} | ${top.recommendedBotType} | ${top.eligibilityStatus})`,
           { ranking }
         );
       }
@@ -3000,14 +3044,17 @@ export class TradeBot {
         BTC: this.btcSignalMonitor.getCachedKlinesForCorrelation(),
         ETH: this.ethSignalMonitor.getCachedKlinesForCorrelation(),
         ZEC: this.zecSignalMonitor.getCachedKlinesForCorrelation(),
+        TOP_MOVER: this.topMoverSignalMonitor.getCachedKlinesForCorrelation(),
       },
       activeBots: allActiveBots,
+      dynamicAssetLabel: summaries.TOP_MOVER.baseSymbol || 'TOP 24H',
     });
 
     const combinedArchive = [
       ...this.btcSignalMonitor.getAttributionArchive(),
       ...this.ethSignalMonitor.getAttributionArchive(),
       ...this.zecSignalMonitor.getAttributionArchive(),
+      ...this.topMoverSignalMonitor.getAttributionArchive(),
     ].sort((a, b) => b.uTime - a.uTime);
 
     return {
@@ -3030,6 +3077,7 @@ export class TradeBot {
       ...(this.btcSignalMonitor?.getFullStatus()?.recentClosedBots || []),
       ...(this.ethSignalMonitor?.getFullStatus()?.recentClosedBots || []),
       ...(this.zecSignalMonitor?.getFullStatus()?.recentClosedBots || []),
+      ...(this.topMoverSignalMonitor?.getFullStatus()?.recentClosedBots || []),
     ].sort((a, b) => b.uTime - a.uTime);
   }
 
@@ -3038,6 +3086,7 @@ export class TradeBot {
       ...this.btcSignalMonitor.getAttributionArchive(),
       ...this.ethSignalMonitor.getAttributionArchive(),
       ...this.zecSignalMonitor.getAttributionArchive(),
+      ...this.topMoverSignalMonitor.getAttributionArchive(),
     ].sort((a, b) => b.uTime - a.uTime);
   }
 
@@ -3052,6 +3101,7 @@ export class TradeBot {
       this.btcSignalMonitor.syncMonitoredBots(),
       this.ethSignalMonitor.syncMonitoredBots(),
       this.zecSignalMonitor.syncMonitoredBots(),
+      this.topMoverSignalMonitor.syncMonitoredBots(),
     ]);
   }
 
@@ -3071,10 +3121,11 @@ export class TradeBot {
       this.btcSignalMonitor.updateConfig({ rpi: mergedRpi });
       this.ethSignalMonitor.updateConfig({ rpi: mergedRpi });
       this.zecSignalMonitor.updateConfig({ rpi: mergedRpi });
+      this.topMoverSignalMonitor.updateConfig({ rpi: mergedRpi });
       config = monitor.getConfig();
       this.logAudit(
         'CONFIG_UPDATED',
-        `[BTC/ETH/ZEC RPI] Configurație RPI actualizată (depth=${mergedRpi.depthLevels}, range=${mergedRpi.maxNegativeAdjustment}..+${mergedRpi.maxPositiveAdjustment}, autoLive=${mergedRpi.autoExecuteLive}).`,
+        `[X-PERP RPI] Configurație RPI actualizată (depth=${mergedRpi.depthLevels}, range=${mergedRpi.maxNegativeAdjustment}..+${mergedRpi.maxPositiveAdjustment}, autoLive=${mergedRpi.autoExecuteLive}).`,
         { rpi: mergedRpi }
       );
     }
@@ -3087,10 +3138,11 @@ export class TradeBot {
       this.btcSignalMonitor.updateConfig({ autoManagement: mergedAuto });
       this.ethSignalMonitor.updateConfig({ autoManagement: mergedAuto });
       this.zecSignalMonitor.updateConfig({ autoManagement: mergedAuto });
+      this.topMoverSignalMonitor.updateConfig({ autoManagement: mergedAuto });
       config = monitor.getConfig();
       this.logAudit(
         'CONFIG_UPDATED',
-        `[BTC/ETH/ZEC AUTO-MGMT] Reguli automatizare post-creare actualizate (autoTrail=${mergedAuto.autoAttachTrailingTp}, breakEven=${mergedAuto.autoBreakEvenLock}, adaptSL=${mergedAuto.autoTightenSlOnRisk}, autoExitIPI=${mergedAuto.autoExitOnCriticalIpi}, autoMargin=${mergedAuto.autoAddMarginOnLiqRisk}).`,
+        `[X-PERP AUTO-MGMT] Reguli automatizare post-creare actualizate (autoTrail=${mergedAuto.autoAttachTrailingTp}, breakEven=${mergedAuto.autoBreakEvenLock}, adaptSL=${mergedAuto.autoTightenSlOnRisk}, autoExitIPI=${mergedAuto.autoExitOnCriticalIpi}, autoMargin=${mergedAuto.autoAddMarginOnLiqRisk}).`,
         { autoManagement: mergedAuto }
       );
     }
@@ -3182,6 +3234,7 @@ export class TradeBot {
       ['BTC', this.btcSignalMonitor],
       ['ETH', this.ethSignalMonitor],
       ['ZEC', this.zecSignalMonitor],
+      ['TOP_MOVER', this.topMoverSignalMonitor],
     ];
     await Promise.allSettled(
       monitors.map(async ([, m]) => {
@@ -3236,7 +3289,7 @@ export class TradeBot {
     const rpiCfg = overview.rpiConfig;
 
     const targetAsset: XPerpAssetKey =
-      options?.asset && ['BTC', 'ETH', 'ZEC'].includes(options.asset)
+      options?.asset && ['BTC', 'ETH', 'ZEC', 'TOP_MOVER'].includes(options.asset)
         ? options.asset
         : overview.ranking[0]?.asset || 'BTC';
     const monitor = this.getSignalMonitor(targetAsset);
@@ -3373,8 +3426,23 @@ export class TradeBot {
       return { success: false, avoided: true, error: reason, decision };
     }
 
-    const marginUSDT = Math.max(5, Number(options?.marginUSDT ?? rpiCfg.liveMarginUSDT) || 25);
-    const leverage = Math.max(1, Math.min(20, Math.round(Number(options?.leverage ?? rpiCfg.liveLeverage) || 3)));
+    const defaultMargin =
+      targetAsset === 'TOP_MOVER' && rec.recommendedMarginUSD
+        ? Math.max(rpiCfg.liveMarginUSDT, rec.recommendedMarginUSD)
+        : rpiCfg.liveMarginUSDT;
+    const defaultLev =
+      targetAsset === 'TOP_MOVER' && rec.recommendedLeverage
+        ? Math.max(rpiCfg.liveLeverage, rec.recommendedLeverage)
+        : rpiCfg.liveLeverage;
+    const marginUSDT = Math.max(5, Number(options?.marginUSDT ?? defaultMargin) || 25);
+    const leverage = Math.max(1, Math.min(20, Math.round(Number(options?.leverage ?? defaultLev) || 3)));
+    const totalNotionalUSD = marginUSDT * leverage;
+    const minNotionalPerGridUSD = 5.0;
+    let effectiveGridNum = Math.max(4, rec.gridNum || 10);
+    if (effectiveGridNum > 6 && totalNotionalUSD / effectiveGridNum < minNotionalPerGridUSD) {
+      const maxEvenGrids = Math.floor(totalNotionalUSD / minNotionalPerGridUSD / 2) * 2;
+      effectiveGridNum = Math.max(6, Math.min(effectiveGridNum, maxEvenGrids));
+    }
     const botDirection: 'neutral' | 'long' | 'short' =
       chosenBotType === 'Long Grid'
         ? 'long'
@@ -3386,7 +3454,7 @@ export class TradeBot {
       instId: rec.instId,
       minPx: rec.minPx,
       maxPx: rec.maxPx,
-      gridNum: rec.gridNum,
+      gridNum: effectiveGridNum,
       runType: '1',
       lever: leverage,
       sz: marginUSDT,
@@ -3412,7 +3480,7 @@ export class TradeBot {
       return { success: false, error: reason, decision };
     }
 
-    const reason = `Bot LIVE ${chosenBotType} deschis pe ${rec.instId} ($${marginUSDT.toFixed(2)} @ ${leverage}x | Scor ${freshFinalScore}, RPI ${freshRpiEval.adjustment >= 0 ? '+' : ''}${freshRpiEval.adjustment}).`;
+    const reason = `Bot LIVE ${chosenBotType} deschis pe ${rec.instId} ($${marginUSDT.toFixed(2)} @ ${leverage}x · ${effectiveGridNum} grile | Scor ${freshFinalScore}, RPI ${freshRpiEval.adjustment >= 0 ? '+' : ''}${freshRpiEval.adjustment}).`;
     const decision = recordDecision('OPENED_LIVE', reason, {
       algoId: createRes.bot.algoId,
       rpiAdjustment: freshRpiEval.adjustment,

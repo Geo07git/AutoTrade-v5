@@ -1603,19 +1603,23 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
           >
             <Activity className="w-3.5 h-3.5 shrink-0" />
             <span>
-              BTC / ETH / ZEC Signals
+              BTC / ETH / ZEC / {status?.topMoverSignals?.baseSymbol || 'TOP 24H'}
               {(() => {
                 const btcDir = status?.btcSignals?.recommendedDirection;
                 const ethDir = status?.ethSignals?.recommendedDirection;
                 const zecDir = status?.zecSignals?.recommendedDirection;
+                const topSym = status?.topMoverSignals?.baseSymbol || 'TOP24H';
+                const topDir = status?.topMoverSignals?.recommendedDirection;
                 const totalActive =
                   (status?.btcSignals?.activeBotsCount || 0) +
                   (status?.ethSignals?.activeBotsCount || 0) +
-                  (status?.zecSignals?.activeBotsCount || 0);
+                  (status?.zecSignals?.activeBotsCount || 0) +
+                  (status?.topMoverSignals?.activeBotsCount || 0);
                 const parts: string[] = [];
                 if (btcDir) parts.push(`BTC:${btcDir}`);
                 if (ethDir) parts.push(`ETH:${ethDir}`);
                 if (zecDir) parts.push(`ZEC:${zecDir}`);
+                if (topDir) parts.push(`${topSym}:${topDir}`);
                 if (totalActive > 0) parts.push(`${totalActive} activ`);
                 return parts.length > 0 ? ` (${parts.join(' · ')})` : '';
               })()}
@@ -3963,7 +3967,7 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
         )}
 
         {/* ================================================================= */}
-        {/* TAB PRINCIPAL DEFAULT: BTC / ETH / ZEC X-PERP & RPI MONITOR       */}
+        {/* TAB PRINCIPAL DEFAULT: BTC / ETH / ZEC / TOP 24H X-PERP & RPI     */}
         {/* ================================================================= */}
         {activeTab === 'BTC_SIGNALS' && (
           <BtcXPerpSignalsPanel
@@ -3973,6 +3977,7 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
             btcSummary={status?.btcSignals}
             ethSummary={status?.ethSignals}
             zecSummary={status?.zecSignals}
+            topMoverSummary={status?.topMoverSignals}
           />
         )}
 
@@ -4510,11 +4515,12 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
         >
           <Activity className="w-4 h-4 mb-0.5" />
           <span>
-            BTC/ETH/ZEC
+            X-PERP
             {((status?.btcSignals?.activeBotsCount || 0) +
               (status?.ethSignals?.activeBotsCount || 0) +
-              (status?.zecSignals?.activeBotsCount || 0)) > 0
-              ? ` (${(status?.btcSignals?.activeBotsCount || 0) + (status?.ethSignals?.activeBotsCount || 0) + (status?.zecSignals?.activeBotsCount || 0)})`
+              (status?.zecSignals?.activeBotsCount || 0) +
+              (status?.topMoverSignals?.activeBotsCount || 0)) > 0
+              ? ` (${(status?.btcSignals?.activeBotsCount || 0) + (status?.ethSignals?.activeBotsCount || 0) + (status?.zecSignals?.activeBotsCount || 0) + (status?.topMoverSignals?.activeBotsCount || 0)})`
               : ''}
           </span>
         </button>

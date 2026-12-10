@@ -927,6 +927,7 @@ export interface BotStatusResponse {
   btcSignals?: BtcSignalsStatusSummary;
   ethSignals?: BtcSignalsStatusSummary;
   zecSignals?: BtcSignalsStatusSummary;
+  topMoverSignals?: BtcSignalsStatusSummary;
   gridBots?: GridBotInstance[];
   recentArbitrages?: GridArbitrageEvent[];
   gridCandidates?: GridCandidateAnalysis[];
@@ -1630,7 +1631,7 @@ export interface BtcHistoricalCalibrationResult {
   note: string;
 }
 
-export type XPerpAssetKey = 'BTC' | 'ETH' | 'ZEC';
+export type XPerpAssetKey = 'BTC' | 'ETH' | 'ZEC' | 'TOP_MOVER';
 
 export type RpiDataState = 'VALID' | 'STALE' | 'UNAVAILABLE' | 'ERROR';
 export type XPerpBotTypeRecommendation = 'Neutral Grid' | 'Long Grid' | 'Short Grid';
@@ -1879,7 +1880,8 @@ export interface XPerpBotUnitEconomics {
 }
 
 export interface XPerpCorrelationPair {
-  pair: 'BTC-ETH' | 'BTC-ZEC' | 'ETH-ZEC';
+  pair: string;
+  pairLabel?: string;
   assetA: XPerpAssetKey;
   assetB: XPerpAssetKey;
   corr4h: number | null;
@@ -1993,8 +1995,10 @@ export interface XPerpAttributionSummary {
 export interface RpiAssetRankingEntry {
   rank: number;
   asset: XPerpAssetKey;
+  baseSymbol?: string;
   instId: string;
   displayInstrument: string;
+  priceChange24hPct?: number | null;
   selected: boolean;
   liveEligible: boolean;
   eligibilityStatus: XPerpLiveEligibilityStatus;
@@ -2053,8 +2057,10 @@ export interface BtcDirectionHysteresisState {
 export interface BtcSignalRecommendation {
   id: string;
   asset?: XPerpAssetKey;
+  baseSymbol?: string;
   instId: string;
   displayInstrument: string;
+  priceChange24hPct?: number | null;
   botType: 'OKX Native Futures Grid' | XPerpBotTypeRecommendation;
   recommendedBotType?: XPerpBotTypeRecommendation;
   recommendedBotTypeReason?: string;
@@ -2069,8 +2075,13 @@ export interface BtcSignalRecommendation {
   minPx: number;
   maxPx: number;
   rangeSpanUSD: number;
-  gridNum: 10;
+  gridNum: number;
   gridStepUSD: number;
+  gridStepPct?: number;
+  recommendedMarginUSD?: number;
+  recommendedLeverage?: number;
+  minMarginForFullGridsUSD?: number;
+  sizingNote?: string;
   tpMarginPct: 5;
   slMarginPct: 2.5;
   tpSlBasis: 'INVESTED_MARGIN';
@@ -2190,6 +2201,7 @@ export interface BtcMonitoredBot {
     minPx: number;
     maxPx: number;
     rangeSpanUSD: number;
+    gridNum?: number;
     gridStepUSD: number;
   };
   rangeShiftCount?: number;
@@ -2308,6 +2320,7 @@ export interface XPerpInventoryAdvisory {
 
 export interface XPerpActiveBotEntry extends BtcMonitoredBot {
   asset: XPerpAssetKey;
+  baseSymbol?: string;
   displayInstrument: string;
 }
 
@@ -2365,7 +2378,10 @@ export interface BtcSignalHistoryEntry {
 
 export interface BtcSignalsStatusSummary {
   asset?: XPerpAssetKey;
+  baseSymbol?: string;
   displayInstrument?: string;
+  priceChange24hPct?: number | null;
+  dynamicMaxPriceUSDT?: number;
   enabled: boolean;
   instId: string;
   currentPrice: number;
@@ -2389,7 +2405,10 @@ export interface BtcSignalsStatusSummary {
 
 export interface BtcSignalsFullStatus {
   asset?: XPerpAssetKey;
+  baseSymbol?: string;
   displayInstrument?: string;
+  priceChange24hPct?: number | null;
+  dynamicMaxPriceUSDT?: number;
   config: BtcSignalsConfig;
   readOnlyGuaranteed: boolean;
   instId: string;

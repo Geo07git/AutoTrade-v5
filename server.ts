@@ -1816,10 +1816,11 @@ async function startServer() {
   });
 
   // =========================================================================
-  // BTC / ETH / ZEC UM X-PERP SIGNAL, RPI LIQUIDITY & GATED LIVE EXECUTION
+  // BTC / ETH / ZEC / TOP 24H UM X-PERP SIGNAL, RPI LIQUIDITY & GATED LIVE EXECUTION
   // =========================================================================
-  const parseXPerpAsset = (raw: unknown): 'BTC' | 'ETH' | 'ZEC' => {
+  const parseXPerpAsset = (raw: unknown): 'BTC' | 'ETH' | 'ZEC' | 'TOP_MOVER' => {
     const up = String(raw ?? '').trim().toUpperCase();
+    if (up === 'TOP_MOVER' || up === 'TOPMOVER' || up === 'TOP_24H') return 'TOP_MOVER';
     if (up === 'ZEC') return 'ZEC';
     if (up === 'ETH') return 'ETH';
     return 'BTC';
@@ -2233,13 +2234,13 @@ async function startServer() {
   app.post('/api/bot/btc-signals/execute-live', requireControlAuth, async (req, res) => {
     try {
       const body = req.body && typeof req.body === 'object' ? req.body : {};
-      let asset: 'BTC' | 'ETH' | 'ZEC' | undefined;
+      let asset: 'BTC' | 'ETH' | 'ZEC' | 'TOP_MOVER' | undefined;
       if (body.asset !== undefined) {
         const rawUp = String(body.asset).trim().toUpperCase();
-        if (rawUp !== 'BTC' && rawUp !== 'ETH' && rawUp !== 'ZEC') {
+        if (rawUp !== 'BTC' && rawUp !== 'ETH' && rawUp !== 'ZEC' && rawUp !== 'TOP_MOVER') {
           return res.status(400).json({
             success: false,
-            error: 'Asset invalid pentru execuție LIVE (permis exclusiv BTC, ETH sau ZEC).',
+            error: 'Asset invalid pentru execuție LIVE (permis exclusiv BTC, ETH, ZEC sau TOP_MOVER).',
           });
         }
         asset = rawUp;

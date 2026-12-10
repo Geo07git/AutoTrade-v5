@@ -60,6 +60,14 @@ import {
   evaluateNativeBotInventoryAdvisory,
   InventoryMarketContext,
 } from './GridInventoryAdvisor';
+import {
+  computeAdaptiveAtrDecimals,
+  computeAdaptiveGridDecimals,
+  computeAdaptivePriceDecimals,
+  computeAdaptiveStepDecimals,
+  extractBaseSymbolFromXPerp,
+  formatXPerpDisplayInstrument,
+} from '../../../shared/xPerpFormat';
 
 export interface BtcReadOnlyOkxPort {
   hasCredentials(): boolean;
@@ -67,6 +75,17 @@ export interface BtcReadOnlyOkxPort {
   getAuthStatus?: () => { failed: boolean; message: string };
   getLastNativeGridError?: () => string;
   resolveLiveInstrumentId(symbol: string): Promise<string>;
+  findTopGainerXPerpCandidate?: (options?: {
+    maxPriceUSDT?: number;
+    excludeBaseAssets?: string[];
+  }) => Promise<{
+    instId: string;
+    baseSymbol: string;
+    currentPrice: number;
+    priceChange24hPct: number;
+    turnover24hUSDT: number;
+  } | null>;
+  registerRpiSymbols?: (symbols: string[]) => void;
   getKlines(symbol: string, interval: string, limit?: number): Promise<Kline[]>;
   getTickerPrice(symbol: string): Promise<number | null>;
   fetchMarketIntelligenceExtras(instId: string): Promise<{
@@ -353,6 +372,9 @@ interface XPerpAssetSpec {
   nonRpiDepthScale: number;
 }
 
+const DYNAMIC_TOP_MOVER_MAX_PRICE_USDT = 0.20;
+const DYNAMIC_TOP_MOVER_BOT_MATCH_MAX_PRICE_USDT = 0.25;
+
 const XPERP_ASSET_SPECS: Record<XPerpAssetKey, XPerpAssetSpec> = {
   BTC: {
     asset: 'BTC',
@@ -387,11 +409,23 @@ const XPERP_ASSET_SPECS: Record<XPerpAssetKey, XPerpAssetSpec> = {
     gridDecimals: 1,
     nonRpiDepthScale: 0.3,
   },
+  TOP_MOVER: {
+    asset: 'TOP_MOVER',
+    defaultInstId: '',
+    displayInstrument: 'TOP MOVER ≤$0.20',
+    stateFileName: 'top_mover_xperp_signals.json',
+    fixedRangeSpanUSD: null,
+    highVolAtrPct: 5.5,
+    priceDecimals: 4,
+    gridDecimals: 4,
+    nonRpiDepthScale: 0.15,
+  },
 };
 
 interface PersistedBtcSignalsState {
   config: BtcSignalsConfig;
   instId: string;
+  dynamicPriceChange24hPct?: number | null;
   currentPrice: number;
   lastAnalysisAt: number;
   lastBotSyncAt: number;
@@ -450,6 +484,19 @@ export function isXPerpInstrumentForAsset(
   const inst = String(rawInstId || '').trim().toUpperCase();
   const family = String(instFamily || '').trim().toUpperCase();
   if (!inst) return false;
+  if (asset === 'TOP_MOVER') {
+    const isMajor =
+      inst.startsWith('BTC-USD') ||
+      inst.startsWith('ETH-USD') ||
+      inst.startsWith('ZEC-USD') ||
+      family.startsWith('BTC-USD') ||
+      family.startsWith('ETH-USD') ||
+      family.startsWith('ZEC-USD');
+    if (isMajor) return false;
+    if (inst.includes('_UM_XPERP')) return true;
+    if (family.includes('-USD') && inst.includes('XPERP')) return true;
+    return false;
+  }
   const prefix = `${asset}-USD`;
   if (inst.startsWith(prefix) && inst.includes('_UM_XPERP')) return true;
   if (family.startsWith(prefix) && inst.includes('XPERP')) return true;
@@ -571,8 +618,9 @@ export function computeAtrUsd(klines: Kline[], period: number = 14): { atrUsd: n
   }
   const atrUsd = sumTr / slice.length;
   const lastClose = usable[usable.length - 1].close;
+  const atrDec = computeAdaptiveAtrDecimals(atrUsd);
   return {
-    atrUsd: parseFloat(atrUsd.toFixed(2)),
+    atrUsd: parseFloat(atrUsd.toFixed(atrDec)),
     atrPct: lastClose > 0 ? parseFloat(((atrUsd / lastClose) * 100).toFixed(3)) : 0,
   };
 }
@@ -679,11 +727,12 @@ export function computeSupportResistanceClusters(klines: Kline[]): BtcSupportRes
     }
   }
 
+  const srDec = currentPrice >= 1000 ? 1 : computeAdaptivePriceDecimals(currentPrice);
   const levels: BtcSupportResistanceLevel[] = clusters.map((c) => {
     const type: 'SUPPORT' | 'RESISTANCE' = c.avgPrice <= currentPrice ? 'SUPPORT' : 'RESISTANCE';
     const distPct = ((c.avgPrice - currentPrice) / currentPrice) * 100;
     return {
-      price: parseFloat(c.avgPrice.toFixed(1)),
+      price: parseFloat(c.avgPrice.toFixed(srDec)),
       type,
       distancePct: parseFloat(distPct.toFixed(2)),
       touchCount: c.touchCount,
@@ -941,6 +990,7 @@ function computeLegacyNeutralBtcGridRange(params: {
  * and >= 75% of the band remains in the favorable trend direction).
  */
 function computeDirectionalAsymmetricRange(params: {
+  asset?: XPerpAssetKey;
   botType: 'Long Grid' | 'Short Grid';
   currentPrice: number;
   rangeSpanUSD: number;
@@ -948,16 +998,33 @@ function computeDirectionalAsymmetricRange(params: {
   minCushionUSD: number;
   floorMinPx?: number;
 }): { minPx: number; maxPx: number } {
-  const { botType, currentPrice, rangeSpanUSD, decimals, minCushionUSD, floorMinPx = 0.01 } = params;
+  const {
+    asset = 'BTC',
+    botType,
+    currentPrice,
+    rangeSpanUSD,
+    decimals,
+    minCushionUSD,
+    floorMinPx = 0.01,
+  } = params;
   const roundPx = (v: number): number => parseFloat(v.toFixed(decimals));
   const safePrice = Math.max(floorMinPx * 2, currentPrice);
-  const nominalAdverseOffset = safePrice * (DIRECTIONAL_ADVERSE_BAND_OFFSET_PCT / 100);
-  const maxAdverseCap = Math.max(minCushionUSD, rangeSpanUSD * 0.25);
+  let effectiveAdverseOffset: number;
+  if (asset === 'TOP_MOVER') {
+    // High-beta sub-$0.20 movers carry wider 12%–22% bands; reserve ~27% adverse breathing room (~4–5%)
+    // and ~73% in the favored trend direction (calibrated after profitable live OKX X-Perp grids).
+    const minAdv = Math.max(minCushionUSD, Math.min(rangeSpanUSD * 0.22, safePrice * 0.025));
+    const maxAdv = Math.max(minAdv, rangeSpanUSD * 0.30);
+    effectiveAdverseOffset = Math.max(minAdv, Math.min(maxAdv, rangeSpanUSD * 0.27));
+  } else {
+    const nominalAdverseOffset = safePrice * (DIRECTIONAL_ADVERSE_BAND_OFFSET_PCT / 100);
+    const maxAdverseCap = Math.max(minCushionUSD, rangeSpanUSD * 0.25);
 
-  const effectiveAdverseOffset =
-    nominalAdverseOffset > rangeSpanUSD * 0.35
-      ? Math.min(nominalAdverseOffset, maxAdverseCap)
-      : Math.max(minCushionUSD, nominalAdverseOffset);
+    effectiveAdverseOffset =
+      nominalAdverseOffset > rangeSpanUSD * 0.35
+        ? Math.min(nominalAdverseOffset, maxAdverseCap)
+        : Math.max(minCushionUSD, nominalAdverseOffset);
+  }
 
   if (botType === 'Long Grid') {
     let minPx = roundPx(Math.max(floorMinPx, safePrice - effectiveAdverseOffset));
@@ -1037,7 +1104,7 @@ function computeLegacyNeutralGridRangeForAsset(params: {
     rangeSpanUSD,
     decimals,
   } = params;
-  const safePrice = Math.max(1, currentPrice);
+  const safePrice = Math.max(1e-6, currentPrice);
   const volShift = Math.min(0.08, Math.max(0, (atr1hUSD / safePrice) * 3));
   const belowRatio = direction === 'LONG' ? 0.36 + volShift * 0.4 : 0.64 - volShift * 0.4;
 
@@ -1071,6 +1138,137 @@ function computeLegacyNeutralGridRangeForAsset(params: {
   return { minPx, maxPx };
 }
 
+function quantizeCleanGridStep(rawStep: number, stepDecimals: number, minFeeSafeStep: number): number {
+  const floorStep = Math.max(Math.pow(10, -stepDecimals), minFeeSafeStep);
+  const safe = Math.max(floorStep, rawStep);
+  const exp = Math.floor(Math.log10(safe));
+  const base = Math.pow(10, exp);
+  const mults = [1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10];
+  let best = parseFloat(safe.toFixed(stepDecimals));
+  let bestDiff = Infinity;
+  for (const e of [exp - 1, exp, exp + 1]) {
+    const b = Math.pow(10, e);
+    for (const m of mults) {
+      const cand = parseFloat((m * b).toFixed(stepDecimals));
+      if (cand < floorStep) continue;
+      const diff = Math.abs(cand - safe);
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        best = cand;
+      }
+    }
+  }
+  return Math.max(floorStep, parseFloat(best.toFixed(stepDecimals)));
+}
+
+function computeOptimalTopMoverGeometry(
+  safePrice: number,
+  atr1hUSD: number,
+  gridDec: number,
+  stepDec: number
+): { rangeSpanUSD: number; gridStepUSD: number; gridNum: number } {
+  const minSpanUSD = safePrice * 0.12;
+  const maxSpanUSD = safePrice * 0.22;
+  const fallbackSpan = safePrice * 0.18;
+  const rawSpan = Math.min(
+    maxSpanUSD,
+    Math.max(minSpanUSD, atr1hUSD > 0 ? atr1hUSD * 5.0 : fallbackSpan)
+  );
+
+  // Target ~0.60% step per grid (fee-safe floor >= 0.35%, e.g. 0.0010 at $0.1625 -> 30 grids)
+  const targetStepRaw = safePrice * 0.006;
+  const minFeeSafeStep = safePrice * 0.0035;
+  const gridStepUSD = quantizeCleanGridStep(targetStepRaw, stepDec, minFeeSafeStep);
+
+  let gridNum = Math.round(rawSpan / gridStepUSD);
+  // Snap to clean even grid count inside [20, 36]
+  gridNum = Math.round(gridNum / 2) * 2;
+  gridNum = Math.max(20, Math.min(36, gridNum));
+
+  let rangeSpanUSD = parseFloat((gridNum * gridStepUSD).toFixed(gridDec));
+  while (rangeSpanUSD > safePrice * 0.24 && gridNum > 16) {
+    gridNum -= 2;
+    rangeSpanUSD = parseFloat((gridNum * gridStepUSD).toFixed(gridDec));
+  }
+  while (rangeSpanUSD < safePrice * 0.10 && gridNum < 40) {
+    gridNum += 2;
+    rangeSpanUSD = parseFloat((gridNum * gridStepUSD).toFixed(gridDec));
+  }
+
+  return {
+    rangeSpanUSD: Math.max(Math.pow(10, -gridDec), rangeSpanUSD),
+    gridStepUSD,
+    gridNum,
+  };
+}
+
+export function computeOptimalXPerpSizing(params: {
+  asset: XPerpAssetKey;
+  currentPrice: number;
+  rangeSpanUSD: number;
+  gridNum: number;
+  gridStepUSD: number;
+  atr1hPct: number;
+  configMarginUSD: number;
+  configLeverage: number;
+}): {
+  recommendedMarginUSD: number;
+  recommendedLeverage: number;
+  minMarginForFullGridsUSD: number;
+  gridStepPct: number;
+  sizingNote: string;
+} {
+  const {
+    asset,
+    currentPrice,
+    gridNum,
+    gridStepUSD,
+    atr1hPct,
+    configMarginUSD,
+    configLeverage,
+  } = params;
+  const safePrice = Math.max(1e-6, currentPrice);
+  const safeGrids = Math.max(2, gridNum || BTC_GRID_COUNT);
+  const gridStepPct = parseFloat(((gridStepUSD / safePrice) * 100).toFixed(3));
+  const minPerGridNotionalUSD = 5.5;
+
+  if (asset !== 'TOP_MOVER') {
+    const lev = Math.max(1, Math.min(20, Math.round(configLeverage || 3)));
+    const minMargin = Math.max(5, Math.ceil((safeGrids * minPerGridNotionalUSD) / lev));
+    const recMargin = Math.max(minMargin, Math.round((configMarginUSD || 25) * 100) / 100);
+    return {
+      recommendedMarginUSD: recMargin,
+      recommendedLeverage: lev,
+      minMarginForFullGridsUSD: minMargin,
+      gridStepPct,
+      sizingNote: `${safeGrids} grile (pas ~${gridStepPct.toFixed(2)}%) · min $${minMargin} @ ${lev}x ($${minPerGridNotionalUSD.toFixed(1)}/grilă).`,
+    };
+  }
+
+  // High-beta TOP_MOVER <= $0.20: size leverage from 1H ATR (5x..10x) & margin so all 20..36 grids
+  // clear exchange minSz (~$5.5/grid floor, ~$10/grid target, comparable to ~$48 @ 10x / $33-$50 @ 6x).
+  const recommendedLeverage =
+    atr1hPct >= 4.5 ? 5 : atr1hPct >= 3.2 ? 6 : atr1hPct >= 2.2 ? 8 : 10;
+  const minMarginForFullGridsUSD = Math.max(
+    10,
+    Math.ceil((safeGrids * minPerGridNotionalUSD) / recommendedLeverage)
+  );
+  const targetMarginUSD = Math.ceil((safeGrids * 10) / recommendedLeverage);
+  const recommendedMarginUSD = Math.max(
+    minMarginForFullGridsUSD,
+    Math.min(65, Math.max(25, targetMarginUSD))
+  );
+  const perGridAtRec = (recommendedMarginUSD * recommendedLeverage) / safeGrids;
+
+  return {
+    recommendedMarginUSD,
+    recommendedLeverage,
+    minMarginForFullGridsUSD,
+    gridStepPct,
+    sizingNote: `Optim ${safeGrids} grile (pas ${gridStepPct.toFixed(2)}%): $${recommendedMarginUSD} @ ${recommendedLeverage}x (~$${perGridAtRec.toFixed(1)}/grilă · min $${minMarginForFullGridsUSD} pt. toate grilele).`,
+  };
+}
+
 export function computeDynamicGridRangeForAsset(params: {
   asset: XPerpAssetKey;
   currentPrice: number;
@@ -1079,7 +1277,7 @@ export function computeDynamicGridRangeForAsset(params: {
   atr1hUSD: number;
   nearestSupport: BtcSupportResistanceLevel | null;
   nearestResistance: BtcSupportResistanceLevel | null;
-}): { minPx: number; maxPx: number; rangeSpanUSD: number; gridStepUSD: number } {
+}): { minPx: number; maxPx: number; rangeSpanUSD: number; gridStepUSD: number; gridNum: number } {
   const { asset, currentPrice, direction, botType, atr1hUSD, nearestSupport, nearestResistance } = params;
   if (asset === 'BTC') {
     const { minPx, maxPx } = computeDynamicBtcGridRange({
@@ -1095,41 +1293,69 @@ export function computeDynamicGridRangeForAsset(params: {
       maxPx,
       rangeSpanUSD: BTC_RANGE_SPAN_USD,
       gridStepUSD: BTC_GRID_STEP_USD,
+      gridNum: BTC_GRID_COUNT,
     };
   }
 
-  // ETH / ZEC / alt-perp dynamic ATR-calibrated band with clean 10-grid step precision.
-  // Cap maximum span proportionally to price so higher-% volatility on lower-priced
-  // assets (e.g. ZEC at ~half of ETH price) cannot inflate to match ETH's USD width.
-  const safePrice = Math.max(1, currentPrice);
-  const minSpanUSD = safePrice * 0.04;
-  const maxSpanUSD = asset === 'ZEC' ? safePrice * 0.055 : safePrice * 0.065;
-  const rawSpan = Math.min(maxSpanUSD, Math.max(minSpanUSD, atr1hUSD * 3.5));
+  const safePrice = Math.max(1e-6, currentPrice);
+  const gridDec = computeAdaptiveGridDecimals(safePrice, asset);
+  const stepDec = computeAdaptiveStepDecimals(safePrice, asset);
+
   let rangeSpanUSD: number;
-  let decimals: number;
-  if (safePrice >= 1600) {
-    rangeSpanUSD = Math.max(20, Math.round(rawSpan / 10) * 10);
-    decimals = 1;
-  } else if (safePrice >= 200) {
-    rangeSpanUSD = Math.max(10, Math.round(rawSpan / 5) * 5);
-    decimals = 1;
-  } else if (safePrice >= 40) {
-    rangeSpanUSD = Math.max(4, Math.round(rawSpan / 2) * 2);
-    decimals = 2;
+  let gridNum = BTC_GRID_COUNT;
+  let gridStepUSD: number;
+
+  if (asset === 'TOP_MOVER') {
+    const opt = computeOptimalTopMoverGeometry(safePrice, atr1hUSD, gridDec, stepDec);
+    rangeSpanUSD = opt.rangeSpanUSD;
+    gridNum = opt.gridNum;
+    gridStepUSD = opt.gridStepUSD;
   } else {
-    rangeSpanUSD = Math.max(1, parseFloat(rawSpan.toFixed(1)));
-    decimals = 2;
+    // ETH / ZEC alt-perp dynamic ATR-calibrated band with clean 10-grid step precision.
+    const isSubDollar = safePrice < 1;
+    const minSpanUSD = isSubDollar ? safePrice * 0.055 : safePrice * 0.04;
+    const maxSpanUSD = isSubDollar
+      ? safePrice * 0.095
+      : asset === 'ZEC'
+      ? safePrice * 0.055
+      : safePrice * 0.065;
+    const rawSpan = Math.min(maxSpanUSD, Math.max(minSpanUSD, atr1hUSD * 3.5));
+    if (safePrice >= 1600) {
+      rangeSpanUSD = Math.max(20, Math.round(rawSpan / 10) * 10);
+    } else if (safePrice >= 200) {
+      rangeSpanUSD = Math.max(10, Math.round(rawSpan / 5) * 5);
+    } else if (safePrice >= 40) {
+      rangeSpanUSD = Math.max(4, Math.round(rawSpan / 2) * 2);
+    } else if (safePrice >= 5) {
+      rangeSpanUSD = Math.max(0.5, parseFloat(rawSpan.toFixed(2)));
+    } else if (safePrice >= 1) {
+      rangeSpanUSD = Math.max(0.05, parseFloat(rawSpan.toFixed(3)));
+    } else if (safePrice >= 0.05) {
+      rangeSpanUSD = Math.max(0.001, parseFloat(rawSpan.toFixed(4)));
+    } else if (safePrice >= 0.005) {
+      rangeSpanUSD = Math.max(0.0001, parseFloat(rawSpan.toFixed(5)));
+    } else {
+      rangeSpanUSD = Math.max(0.00001, parseFloat(rawSpan.toFixed(6)));
+    }
+    gridStepUSD = parseFloat((rangeSpanUSD / gridNum).toFixed(stepDec));
   }
+
+  const floorMinPx = parseFloat((safePrice * 0.5).toFixed(gridDec));
+  const minFloorPx = Math.max(Math.pow(10, -gridDec), floorMinPx);
 
   const bounds =
     botType === 'Long Grid' || botType === 'Short Grid'
       ? computeDirectionalAsymmetricRange({
+          asset,
           botType,
           currentPrice: safePrice,
           rangeSpanUSD,
-          decimals,
-          minCushionUSD: Math.min(rangeSpanUSD * 0.15, safePrice * 0.008),
-          floorMinPx: parseFloat((safePrice * 0.5).toFixed(decimals)),
+          decimals: gridDec,
+          minCushionUSD:
+            asset === 'TOP_MOVER'
+              ? Math.min(rangeSpanUSD * 0.20, safePrice * 0.02)
+              : Math.min(rangeSpanUSD * 0.15, safePrice * 0.008),
+          floorMinPx: minFloorPx,
         })
       : computeLegacyNeutralGridRangeForAsset({
           currentPrice: safePrice,
@@ -1138,11 +1364,10 @@ export function computeDynamicGridRangeForAsset(params: {
           nearestSupport,
           nearestResistance,
           rangeSpanUSD,
-          decimals,
+          decimals: gridDec,
         });
 
-  const gridStepUSD = parseFloat((rangeSpanUSD / BTC_GRID_COUNT).toFixed(2));
-  return { minPx: bounds.minPx, maxPx: bounds.maxPx, rangeSpanUSD, gridStepUSD };
+  return { minPx: bounds.minPx, maxPx: bounds.maxPx, rangeSpanUSD, gridStepUSD, gridNum };
 }
 
 export function computeInitialSignalScore(params: {
@@ -1579,13 +1804,15 @@ export function evaluateTrailingRecommendation(params: {
     };
   }
 
-  const gridDec = XPERP_ASSET_SPECS[asset]?.gridDecimals ?? 0;
-  const safeSpan = rangeSpanUSD > 0 ? rangeSpanUSD : Math.max(0.01, maxPx - minPx);
+  const gridDec = computeAdaptiveGridDecimals(currentPrice, asset);
+  const stepDec = computeAdaptiveStepDecimals(currentPrice, asset);
+  const minFloor = currentPrice > 0 ? Math.max(Math.pow(10, -gridDec), currentPrice * 0.05) : 0.01;
+  const safeSpan = rangeSpanUSD > 0 ? rangeSpanUSD : Math.max(Math.pow(10, -gridDec), maxPx - minPx);
   const safeGrids = Math.max(2, gridNum || BTC_GRID_COUNT);
   const stepUSD =
     params.gridStepUSD && params.gridStepUSD > 0 ? params.gridStepUSD : safeSpan / safeGrids;
   const extGrids = DIRECTIONAL_FAVORABLE_EXTENSION_GRIDS;
-  const extension = parseFloat((stepUSD * extGrids).toFixed(Math.max(2, gridDec)));
+  const extension = parseFloat((stepUSD * extGrids).toFixed(stepDec));
   const adversePct = DIRECTIONAL_ADVERSE_TRAILING_TRIGGER_PCT;
   const adverseTrailingThresholdPx =
     botType === 'Long Grid'
@@ -1621,7 +1848,7 @@ export function evaluateTrailingRecommendation(params: {
   if (botType === 'Long Grid') {
     const trailingUpPrice = parseFloat((maxPx + extension).toFixed(gridDec));
     const shiftedBandAfterExtension = {
-      minPx: parseFloat(Math.max(0.01, trailingUpPrice - safeSpan).toFixed(gridDec)),
+      minPx: parseFloat(Math.max(minFloor, trailingUpPrice - safeSpan).toFixed(gridDec)),
       maxPx: trailingUpPrice,
     };
     if ((adx1h ?? 0) >= 21 && liveDirectionalBias >= 1.5) {
@@ -1650,7 +1877,7 @@ export function evaluateTrailingRecommendation(params: {
 
   // Short Grid
   const trailingDownPrice = parseFloat(
-    Math.max(minPx > 0 ? minPx * 0.2 : 0.01, minPx - extension).toFixed(gridDec)
+    Math.max(minPx > 0 ? minPx * 0.2 : minFloor, minPx - extension).toFixed(gridDec)
   );
   const shiftedBandAfterExtension = {
     minPx: trailingDownPrice,
@@ -1931,14 +2158,14 @@ export function evaluateLiveEligibility(params: {
   };
 }
 
-const ASSET_TIE_ORDER: Record<XPerpAssetKey, number> = { BTC: 0, ETH: 1, ZEC: 2 };
+const ASSET_TIE_ORDER: Record<XPerpAssetKey, number> = { BTC: 0, ETH: 1, ZEC: 2, TOP_MOVER: 3 };
 
 export function rankXPerpCandidates(params: {
   recommendations: Partial<Record<XPerpAssetKey, BtcSignalRecommendation | null>>;
   activeBotsCountByAsset?: Partial<Record<XPerpAssetKey, number>>;
   now?: number;
 }): RpiAssetRankingEntry[] {
-  const assets: XPerpAssetKey[] = ['BTC', 'ETH', 'ZEC'];
+  const assets: XPerpAssetKey[] = ['BTC', 'ETH', 'ZEC', 'TOP_MOVER'];
   const entries: RpiAssetRankingEntry[] = [];
   const now = params.now ?? Date.now();
 
@@ -1950,12 +2177,18 @@ export function rankXPerpCandidates(params: {
       entries.push({
         rank: 0,
         asset,
-        instId: spec.defaultInstId,
+        baseSymbol: asset === 'TOP_MOVER' ? undefined : asset,
+        instId: spec.defaultInstId || (asset === 'TOP_MOVER' ? 'TOP_MOVER' : ''),
         displayInstrument: spec.displayInstrument,
+        priceChange24hPct: null,
         selected: false,
         liveEligible: false,
         eligibilityStatus: 'INFO_ONLY',
-        eligibilityReasons: ['Analiză încă indisponibilă pentru acest instrument.'],
+        eligibilityReasons: [
+          asset === 'TOP_MOVER'
+            ? 'Se scanează universul OKX EEA pentru Top Gainer 24h ≤ $0.20.'
+            : 'Analiză încă indisponibilă pentru acest instrument.',
+        ],
         probabilityStatus: 'INSUFFICIENT_DATA',
         chosenDirectionProbabilityPct: null,
         riskStatus: 'INSUFFICIENT_DATA',
@@ -1994,11 +2227,14 @@ export function rankXPerpCandidates(params: {
       eligibilityReasons.unshift(rec.invalidatedReason);
     }
     const rpiSnap = rec.rpiSnapshot;
+    const resolvedBase = rec.baseSymbol || extractBaseSymbolFromXPerp(rec.instId) || (asset === 'TOP_MOVER' ? undefined : asset);
     entries.push({
       rank: 0,
       asset,
+      baseSymbol: resolvedBase,
       instId: rec.instId,
       displayInstrument: rec.displayInstrument,
+      priceChange24hPct: rec.priceChange24hPct ?? rec.indicators?.priceChange24hPct ?? null,
       selected: false,
       liveEligible,
       eligibilityStatus,
@@ -2032,7 +2268,7 @@ export function rankXPerpCandidates(params: {
   }
 
   // Ranking comparativ independent de pragurile de eligibilitate:
-  // toate cele 3 instrumente rămân în clasament ordonate strict descrescător după finalScore.
+  // toate cele 4 instrumente rămân în clasament ordonate strict descrescător după finalScore.
   entries.sort((a, b) => {
     if (b.finalScore !== a.finalScore) return b.finalScore - a.finalScore;
     if (b.initialScore !== a.initialScore) return b.initialScore - a.initialScore;
@@ -2094,7 +2330,14 @@ export class BtcXPerpSignalMonitor {
     }
   ) {
     const rawAsset = String(options?.asset || 'BTC').toUpperCase();
-    const asset: XPerpAssetKey = rawAsset === 'ZEC' ? 'ZEC' : rawAsset === 'ETH' ? 'ETH' : 'BTC';
+    const asset: XPerpAssetKey =
+      rawAsset === 'ZEC'
+        ? 'ZEC'
+        : rawAsset === 'ETH'
+        ? 'ETH'
+        : rawAsset === 'TOP_MOVER'
+        ? 'TOP_MOVER'
+        : 'BTC';
     this.assetSpec = XPERP_ASSET_SPECS[asset];
     this.okxPort = okxPort;
     this.telegramPort = options?.telegramPort || telegramService;
@@ -2107,6 +2350,35 @@ export class BtcXPerpSignalMonitor {
     }
     this.stateFile = path.join(dataDir, this.assetSpec.stateFileName);
     this.state = this.loadState();
+  }
+
+  private getDisplayInstrument(instId?: string): string {
+    if (this.assetSpec.asset === 'TOP_MOVER') {
+      return formatXPerpDisplayInstrument(instId || this.state.instId, this.assetSpec.displayInstrument);
+    }
+    return this.assetSpec.displayInstrument;
+  }
+
+  private getShortAssetLabel(instId?: string): string {
+    if (this.assetSpec.asset === 'TOP_MOVER') {
+      return extractBaseSymbolFromXPerp(instId || this.state.instId) || 'TOP_MOVER';
+    }
+    return this.assetSpec.asset;
+  }
+
+  private getPriceDecimals(px?: number): number {
+    const refPx = px && px > 0 ? px : this.state.currentPrice;
+    return computeAdaptivePriceDecimals(refPx, this.assetSpec.asset);
+  }
+
+  private getGridDecimals(px?: number): number {
+    const refPx = px && px > 0 ? px : this.state.currentPrice;
+    return computeAdaptiveGridDecimals(refPx, this.assetSpec.asset);
+  }
+
+  private getStepDecimals(px?: number): number {
+    const refPx = px && px > 0 ? px : this.state.currentPrice;
+    return computeAdaptiveStepDecimals(refPx, this.assetSpec.asset);
   }
 
   private loadState(): PersistedBtcSignalsState {
@@ -2439,9 +2711,22 @@ export class BtcXPerpSignalMonitor {
 
   public getStatusSummary(): BtcSignalsStatusSummary {
     const rec = this.state.activeRecommendation;
+    const dynBase =
+      this.assetSpec.asset === 'TOP_MOVER'
+        ? extractBaseSymbolFromXPerp(this.state.instId) || rec?.baseSymbol || undefined
+        : this.assetSpec.asset;
+    const priceChange24hPct =
+      rec?.priceChange24hPct ??
+      rec?.indicators?.priceChange24hPct ??
+      this.state.dynamicPriceChange24hPct ??
+      null;
     return {
       asset: this.assetSpec.asset,
-      displayInstrument: this.assetSpec.displayInstrument,
+      baseSymbol: dynBase,
+      displayInstrument: this.getDisplayInstrument(),
+      priceChange24hPct,
+      dynamicMaxPriceUSDT:
+        this.assetSpec.asset === 'TOP_MOVER' ? DYNAMIC_TOP_MOVER_MAX_PRICE_USDT : undefined,
       enabled: this.state.config.enabled,
       instId: this.state.instId,
       currentPrice: this.state.currentPrice,
@@ -2466,9 +2751,23 @@ export class BtcXPerpSignalMonitor {
 
   public getFullStatus(): BtcSignalsFullStatus {
     const archive = this.getAttributionArchive();
+    const rec = this.state.activeRecommendation;
+    const dynBase =
+      this.assetSpec.asset === 'TOP_MOVER'
+        ? extractBaseSymbolFromXPerp(this.state.instId) || rec?.baseSymbol || undefined
+        : this.assetSpec.asset;
+    const priceChange24hPct =
+      rec?.priceChange24hPct ??
+      rec?.indicators?.priceChange24hPct ??
+      this.state.dynamicPriceChange24hPct ??
+      null;
     return {
       asset: this.assetSpec.asset,
-      displayInstrument: this.assetSpec.displayInstrument,
+      baseSymbol: dynBase,
+      displayInstrument: this.getDisplayInstrument(),
+      priceChange24hPct,
+      dynamicMaxPriceUSDT:
+        this.assetSpec.asset === 'TOP_MOVER' ? DYNAMIC_TOP_MOVER_MAX_PRICE_USDT : undefined,
       config: this.getConfig(),
       readOnlyGuaranteed: !this.hasAnyEnabledTrailingTp() && !this.hasAnyEnabledAutoManagement(),
       instId: this.state.instId,
@@ -2492,6 +2791,65 @@ export class BtcXPerpSignalMonitor {
   }
 
   private async resolveBtcInstrument(): Promise<string> {
+    if (this.assetSpec.asset === 'TOP_MOVER') {
+      try {
+        const candidate = await this.okxPort.findTopGainerXPerpCandidate?.({
+          maxPriceUSDT: DYNAMIC_TOP_MOVER_MAX_PRICE_USDT,
+          excludeBaseAssets: ['BTC', 'ETH', 'ZEC'],
+        });
+        if (candidate && candidate.instId) {
+          const prevInstId = this.state.instId;
+          const prevBase = extractBaseSymbolFromXPerp(prevInstId);
+          const nextBase = candidate.baseSymbol || extractBaseSymbolFromXPerp(candidate.instId);
+          this.state.instId = candidate.instId;
+          this.state.dynamicPriceChange24hPct = candidate.priceChange24hPct;
+          if (candidate.currentPrice > 0) {
+            this.state.currentPrice = candidate.currentPrice;
+          }
+          if (prevBase && nextBase && prevBase !== nextBase) {
+            this.state.directionHysteresisState = undefined;
+            this.state.marketRegimeState = undefined;
+            this.state.lastDispatchedSignalSignature = '';
+            this.state.lastDispatchedSignalId = '';
+            this.state.lastInvalidatedSignalId = '';
+            this.state.lastDispatchedBotType = undefined;
+            this.state.lastDispatchedDirection = undefined;
+            this.lastLoggedRpiState = undefined;
+            this.lastLoggedRapidWithdrawal = false;
+            this.onAuditEvent?.(
+              'SCAN_COMPLETED',
+              `[TOP MOVER] Rotație instrument 24h ≤$${DYNAMIC_TOP_MOVER_MAX_PRICE_USDT.toFixed(2)}: ${prevBase} -> ${nextBase} (${candidate.instId} · $${candidate.currentPrice} · ${candidate.priceChange24hPct >= 0 ? '+' : ''}${candidate.priceChange24hPct}%)`,
+              {
+                prevInstId,
+                nextInstId: candidate.instId,
+                baseSymbol: nextBase,
+                currentPrice: candidate.currentPrice,
+                priceChange24hPct: candidate.priceChange24hPct,
+              }
+            );
+          }
+          this.okxPort.registerRpiSymbols?.([candidate.instId]);
+          return candidate.instId;
+        }
+      } catch {}
+
+      if (this.state.instId) {
+        try {
+          const resolved = await this.okxPort.resolveLiveInstrumentId(this.state.instId);
+          if (resolved && resolved.includes('_UM_XPERP')) {
+            this.state.instId = resolved;
+            this.okxPort.registerRpiSymbols?.([resolved]);
+            return resolved;
+          }
+        } catch {}
+        return this.state.instId;
+      }
+      if (this.state.activeBots.length > 0 && this.state.activeBots[0].instId) {
+        return this.state.activeBots[0].instId;
+      }
+      return '';
+    }
+
     try {
       const resolved = await this.okxPort.resolveLiveInstrumentId(this.assetSpec.defaultInstId);
       if (resolved && resolved.includes(this.assetSpec.asset) && resolved.includes('_UM_XPERP')) {
@@ -2500,6 +2858,30 @@ export class BtcXPerpSignalMonitor {
       }
     } catch {}
     return this.state.instId || this.assetSpec.defaultInstId;
+  }
+
+  private matchesTopMoverBotRow(raw: any): boolean {
+    if (!raw || !isXPerpInstrumentForAsset('TOP_MOVER', raw?.instId, raw?.instFamily)) {
+      return false;
+    }
+    const algoId = String(raw?.algoId || '');
+    if (algoId) {
+      if (this.state.activeBots.some((b) => b.algoId === algoId)) return true;
+      if (this.state.recentClosedBots.some((b) => b.algoId === algoId)) return true;
+      if ((this.state.attributionArchive || []).some((r) => r.algoId === algoId)) return true;
+      if ((this.state.config.trackedAlgoIds || []).includes(algoId)) return true;
+    }
+    const rowBase = extractBaseSymbolFromXPerp(raw?.instId);
+    const activeBase = extractBaseSymbolFromXPerp(this.state.instId);
+    if (activeBase && rowBase && activeBase === rowBase) {
+      return true;
+    }
+    const minPx = parseFloat(raw?.minPx || '0') || 0;
+    const maxPx = parseFloat(raw?.maxPx || '0') || 0;
+    const refPx =
+      parseFloat(raw?.last || raw?.curPx || raw?.openPx || raw?.runPx || raw?.triggerPx || '0') ||
+      (minPx > 0 && maxPx > 0 ? (minPx + maxPx) / 2 : 0);
+    return refPx > 0 && refPx <= DYNAMIC_TOP_MOVER_BOT_MATCH_MAX_PRICE_USDT;
   }
 
   private mapRawBot(raw: any, fallbackPrice: number): BtcMonitoredBot {
@@ -2810,7 +3192,9 @@ export class BtcXPerpSignalMonitor {
 
     try {
       const instId = await this.resolveBtcInstrument();
-      const livePx = (await this.okxPort.getTickerPrice(instId).catch(() => null)) || this.state.currentPrice;
+      const livePx = instId
+        ? (await this.okxPort.getTickerPrice(instId).catch(() => null)) || this.state.currentPrice
+        : this.state.currentPrice;
       if (livePx && livePx > 0) {
         this.state.currentPrice = livePx;
       }
@@ -2860,10 +3244,14 @@ export class BtcXPerpSignalMonitor {
       );
 
       const btcPendingRaw = pendingRaw.filter((r) =>
-        isXPerpInstrumentForAsset(this.assetSpec.asset, r?.instId, r?.instFamily)
+        this.assetSpec.asset === 'TOP_MOVER'
+          ? this.matchesTopMoverBotRow(r)
+          : isXPerpInstrumentForAsset(this.assetSpec.asset, r?.instId, r?.instFamily)
       );
       const btcHistoryRaw = historyRaw.filter((r) =>
-        isXPerpInstrumentForAsset(this.assetSpec.asset, r?.instId, r?.instFamily)
+        this.assetSpec.asset === 'TOP_MOVER'
+          ? this.matchesTopMoverBotRow(r)
+          : isXPerpInstrumentForAsset(this.assetSpec.asset, r?.instId, r?.instFamily)
       );
 
       const pendingAlgoIds = new Set(
@@ -2872,6 +3260,26 @@ export class BtcXPerpSignalMonitor {
       const historyAlgoIds = new Set(
         btcHistoryRaw.map((r) => String(r?.algoId || '')).filter(Boolean)
       );
+
+      const perSyncPriceCache = new Map<string, number>();
+      if (instId && this.state.currentPrice > 0) {
+        perSyncPriceCache.set(instId, this.state.currentPrice);
+      }
+      const getFallbackPriceForInst = async (rowInstId?: string): Promise<number> => {
+        const cleanInst = String(rowInstId || '').trim();
+        if (!cleanInst || cleanInst === instId) {
+          return this.state.currentPrice;
+        }
+        if (perSyncPriceCache.has(cleanInst)) {
+          return perSyncPriceCache.get(cleanInst)!;
+        }
+        const fetched = await this.okxPort.getTickerPrice(cleanInst).catch(() => null);
+        if (fetched && fetched > 0) {
+          perSyncPriceCache.set(cleanInst, fetched);
+          return fetched;
+        }
+        return this.state.currentPrice;
+      };
 
       const activeBots: BtcMonitoredBot[] = [];
       const freshTelemetryIds = new Set<string>();
@@ -2887,7 +3295,12 @@ export class BtcXPerpSignalMonitor {
             return null;
           });
         const merged = details ? { ...raw, ...details } : raw;
-        const mapped = this.mapRawBot(merged, this.state.currentPrice);
+        const botInst = String(merged.instId || instId || '');
+        if (this.assetSpec.asset === 'TOP_MOVER' && botInst) {
+          this.okxPort.registerRpiSymbols?.([botInst]);
+        }
+        const fallbackPx = await getFallbackPriceForInst(botInst);
+        const mapped = this.mapRawBot(merged, fallbackPx);
         if (mapped.state === 'running' || mapped.state === 'stopping') {
           activeBots.push(mapped);
           if (details || (!detailsErrored && (raw.totalPnl !== undefined || raw.gridProfit !== undefined))) {
@@ -2908,10 +3321,18 @@ export class BtcXPerpSignalMonitor {
         if (!details) continue;
         const detInst = String(details.instId || '').toUpperCase();
         const isAssetContract =
-          isXPerpInstrumentForAsset(this.assetSpec.asset, details.instId, details.instFamily) ||
-          detInst.startsWith(assetPrefix);
+          this.assetSpec.asset === 'TOP_MOVER'
+            ? isXPerpInstrumentForAsset('TOP_MOVER', details.instId, details.instFamily) ||
+              (!detInst.startsWith('BTC-') && !detInst.startsWith('ETH-') && !detInst.startsWith('ZEC-'))
+            : isXPerpInstrumentForAsset(this.assetSpec.asset, details.instId, details.instFamily) ||
+              detInst.startsWith(assetPrefix);
         if (!isAssetContract) continue;
-        const mapped = this.mapRawBot(details, this.state.currentPrice);
+        const botInst = String(details.instId || instId || '');
+        if (this.assetSpec.asset === 'TOP_MOVER' && botInst) {
+          this.okxPort.registerRpiSymbols?.([botInst]);
+        }
+        const fallbackPx = await getFallbackPriceForInst(botInst);
+        const mapped = this.mapRawBot(details, fallbackPx);
         if (mapped.state === 'running' || mapped.state === 'stopping') {
           activeBots.push(mapped);
           freshTelemetryIds.add(trackedId);
@@ -2956,9 +3377,10 @@ export class BtcXPerpSignalMonitor {
           continue;
         }
 
+        const fallbackPx = await getFallbackPriceForInst(merged.instId);
         const closedBot = this.mapRawBot(
           { ...merged, state: remState === 'no_close_position' ? 'no_close_position' : 'stopped' },
-          this.state.currentPrice
+          fallbackPx
         );
         closedBot.confirmedClosedAt = Date.now();
         newlyClosedBots.push(this.enrichClosedBotMetadata(closedBot));
@@ -2971,7 +3393,7 @@ export class BtcXPerpSignalMonitor {
       }
       for (const h of [...btcHistoryRaw, ...extraClosedFromTracked]) {
         const mapped = this.enrichClosedBotMetadata(
-          this.mapRawBot({ ...h, state: h.state || 'stopped' }, this.state.currentPrice)
+          this.mapRawBot({ ...h, state: h.state || 'stopped' }, perSyncPriceCache.get(String(h?.instId || '')) || this.state.currentPrice)
         );
         if (!closedMap.has(mapped.algoId)) {
           closedMap.set(mapped.algoId, mapped);
@@ -3182,17 +3604,21 @@ export class BtcXPerpSignalMonitor {
     }
 
     const activeRec = this.state.activeRecommendation;
+    const sameInstAsRec =
+      Boolean(activeRec) &&
+      (this.assetSpec.asset !== 'TOP_MOVER' ||
+        extractBaseSymbolFromXPerp(activeRec?.instId) === extractBaseSymbolFromXPerp(bot.instId));
     const suggestedDirection: BtcGridDirection =
-      activeRec && !activeRec.invalidatedAt
+      sameInstAsRec && activeRec && !activeRec.invalidatedAt
         ? activeRec.direction
         : bot.direction === 'short'
         ? 'SHORT'
         : bot.direction === 'long'
         ? 'LONG'
-        : activeRec?.direction || 'LONG';
+        : (sameInstAsRec && activeRec?.direction) || 'LONG';
 
-    const cachedInd = activeRec?.indicators;
-    const fallbackAtr = Math.max(0.01, (bot.maxPx - bot.minPx) * 0.35);
+    const cachedInd = sameInstAsRec ? activeRec?.indicators : undefined;
+    const fallbackAtr = Math.max(1e-6, (bot.maxPx - bot.minPx) * 0.35);
     const atr1hUSD =
       cachedInd && cachedInd.atr1hUSD > 0 ? cachedInd.atr1hUSD : fallbackAtr;
 
@@ -3218,11 +3644,12 @@ export class BtcXPerpSignalMonitor {
       minPx: dynRange.minPx,
       maxPx: dynRange.maxPx,
       rangeSpanUSD: dynRange.rangeSpanUSD,
+      gridNum: dynRange.gridNum,
       gridStepUSD: dynRange.gridStepUSD,
     };
 
-    const pxDec = this.assetSpec.priceDecimals;
-    const gridDec = this.assetSpec.gridDecimals;
+    const pxDec = this.getPriceDecimals(bot.currentPx);
+    const gridDec = this.getGridDecimals(bot.minPx || bot.currentPx);
     const pxStr = `$${bot.currentPx.toFixed(pxDec)}`;
     const minStr = `$${bot.minPx.toFixed(gridDec)}`;
     const maxStr = `$${bot.maxPx.toFixed(gridDec)}`;
@@ -3293,20 +3720,21 @@ export class BtcXPerpSignalMonitor {
 
       if (!sendEnabled || !bot.suggestedNewRange) continue;
 
-      const pxDec = this.assetSpec.priceDecimals;
-      const gridDec = this.assetSpec.gridDecimals;
-      const stepDec = this.assetSpec.asset === 'ZEC' ? 2 : 0;
+      const pxDec = this.getPriceDecimals(bot.currentPx);
+      const gridDec = this.getGridDecimals(bot.minPx || bot.currentPx);
+      const stepDec = this.getStepDecimals(bot.currentPx);
+      const dispInst = this.getDisplayInstrument(bot.instId);
       const pnlSign = bot.totalPnlUSD >= 0 ? '+' : '';
       const dirLabel = bot.direction.toUpperCase();
       const title = isBreach
-        ? `🚨 BOT ${this.assetSpec.displayInstrument} LA LIMITĂ / ÎN AFARA BENZII (#${bot.algoId} · ${dirLabel})`
-        : `⚠️ BOT ${this.assetSpec.displayInstrument} APROAPE DE LIMITĂ (#${bot.algoId} · ${dirLabel})`;
+        ? `🚨 BOT ${dispInst} LA LIMITĂ / ÎN AFARA BENZII (#${bot.algoId} · ${dirLabel})`
+        : `⚠️ BOT ${dispInst} APROAPE DE LIMITĂ (#${bot.algoId} · ${dirLabel})`;
 
       const msg =
         `${title}\n` +
         `Actual: $${bot.minPx.toFixed(gridDec)}–$${bot.maxPx.toFixed(gridDec)} | Preț: $${bot.currentPx.toFixed(pxDec)} | PnL: ${pnlSign}$${bot.totalPnlUSD.toFixed(2)}\n` +
         `📐 RECOMANDARE SCHIMBARE LIMITE:\n` +
-        `Nou: $${bot.suggestedNewRange.minPx.toFixed(gridDec)}–$${bot.suggestedNewRange.maxPx.toFixed(gridDec)} | 10 grile (pas $${bot.suggestedNewRange.gridStepUSD.toFixed(stepDec)}) | ${bot.suggestedNewRange.direction} | TP 5% / SL 2.5%`;
+        `Nou: $${bot.suggestedNewRange.minPx.toFixed(gridDec)}–$${bot.suggestedNewRange.maxPx.toFixed(gridDec)} | ${bot.suggestedNewRange.gridNum || BTC_GRID_COUNT} grile (pas $${bot.suggestedNewRange.gridStepUSD.toFixed(stepDec)}) | ${bot.suggestedNewRange.direction} | TP 5% / SL 2.5%`;
 
       await this.telegramPort.sendMessage(msg).catch(() => false);
     }
@@ -3318,7 +3746,7 @@ export class BtcXPerpSignalMonitor {
     }
 
     if (bot.minPx > 0 && bot.maxPx > bot.minPx) {
-      const eps = Math.max(1e-4, (bot.maxPx - bot.minPx) * 0.0005);
+      const eps = Math.max(1e-7, (bot.maxPx - bot.minPx) * 0.0005);
       const hist = this.state.botRangeHistory[bot.algoId];
       if (!hist) {
         this.state.botRangeHistory[bot.algoId] = {
@@ -3346,7 +3774,7 @@ export class BtcXPerpSignalMonitor {
           const isBandWidening = isSingleEdgeOrSymmetricWidening || isSignificantWidthExpansion;
 
           if (isBandWidening) {
-            const gridDec = this.assetSpec.gridDecimals;
+            const gridDec = this.getGridDecimals(bot.minPx || bot.currentPx);
             const prevBandStr = `$${hist.minPx.toFixed(gridDec)} – $${hist.maxPx.toFixed(gridDec)}`;
             const newBandStr = `$${bot.minPx.toFixed(gridDec)} – $${bot.maxPx.toFixed(gridDec)}`;
             hist.prevMinPx = hist.minPx;
@@ -3357,7 +3785,7 @@ export class BtcXPerpSignalMonitor {
             hist.lastBandWidenedAt = Date.now();
             this.onAuditEvent?.(
               'SCAN_COMPLETED',
-              `[Lățire Bandă ${this.assetSpec.asset}] Bot #${bot.algoId} (${bot.direction.toUpperCase()}) ajustare lățime interval: ${prevBandStr} -> ${newBandStr} (nu este treaptă Trailing Up/Down)`,
+              `[Lățire Bandă ${this.getShortAssetLabel(bot.instId)}] Bot #${bot.algoId} (${bot.direction.toUpperCase()}) ajustare lățime interval: ${prevBandStr} -> ${newBandStr} (nu este treaptă Trailing Up/Down)`,
               {
                 algoId: bot.algoId,
                 direction: bot.direction,
@@ -3667,15 +4095,17 @@ export class BtcXPerpSignalMonitor {
   private async checkAndHandleInventoryRiskAlerts(botsToAlert: BtcMonitoredBot[]): Promise<void> {
     if (!botsToAlert.length) return;
     const sendEnabled = this.state.config.telegramPreferences.onInventoryRiskAlert !== false;
-    const pxDec = this.assetSpec.priceDecimals;
 
     for (const bot of botsToAlert) {
       const adv = bot.inventoryAdvisory;
       if (!adv) continue;
+      const pxDec = this.getPriceDecimals(bot.currentPx);
+      const dispInst = this.getDisplayInstrument(bot.instId);
+      const shortAsset = this.getShortAssetLabel(bot.instId);
 
       this.onAuditEvent?.(
         'GRID_RISK_TRIGGERED',
-        `[IA-ASG ${this.assetSpec.asset}] Bot #${bot.algoId} (${bot.direction.toUpperCase()}) ${adv.action} | IPI ${adv.ipi} | Risc ${adv.dominantRiskDriver} | η=${adv.netGridEfficiency.toFixed(2)}`,
+        `[IA-ASG ${shortAsset}] Bot #${bot.algoId} (${bot.direction.toUpperCase()}) ${adv.action} | IPI ${adv.ipi} | Risc ${adv.dominantRiskDriver} | η=${adv.netGridEfficiency.toFixed(2)}`,
         {
           algoId: bot.algoId,
           direction: bot.direction,
@@ -3693,10 +4123,10 @@ export class BtcXPerpSignalMonitor {
 
       const header =
         adv.action === 'CRITICAL — REVIEW EXIT'
-          ? `🚨 IA-ASG RISC CRITIC INVENTAR — ${this.assetSpec.displayInstrument} (#${bot.algoId})`
+          ? `🚨 IA-ASG RISC CRITIC INVENTAR — ${dispInst} (#${bot.algoId})`
           : adv.action === 'PREPARE MANUAL RECENTERING'
-          ? `⚠️ IA-ASG PREGĂTIRE RECENTRAJ — ${this.assetSpec.displayInstrument} (#${bot.algoId})`
-          : `🛑 IA-ASG OPREȘTE TRAILING / REVIZUIRE — ${this.assetSpec.displayInstrument} (#${bot.algoId})`;
+          ? `⚠️ IA-ASG PREGĂTIRE RECENTRAJ — ${dispInst} (#${bot.algoId})`
+          : `🛑 IA-ASG OPREȘTE TRAILING / REVIZUIRE — ${dispInst} (#${bot.algoId})`;
 
       const msg =
         `${header}\n` +
@@ -3733,7 +4163,9 @@ export class BtcXPerpSignalMonitor {
         const imr = parseFloat(row.imr ?? '');
         const mmr = parseFloat(row.mmr ?? '');
         if (Number.isFinite(posVal)) bot.exactPosContracts = posVal;
-        if (Number.isFinite(avgPx) && avgPx > 0) bot.exactPosAvgPx = parseFloat(avgPx.toFixed(4));
+        if (Number.isFinite(avgPx) && avgPx > 0) {
+          bot.exactPosAvgPx = parseFloat(avgPx.toFixed(avgPx < 0.05 ? 6 : 4));
+        }
         if (Number.isFinite(notional) && notional >= 0) bot.exactNotionalUSD = parseFloat(notional.toFixed(2));
         if (Number.isFinite(mgnRatio) && mgnRatio > 0) bot.exactMgnRatio = parseFloat(mgnRatio.toFixed(2));
         if (Number.isFinite(imr) && imr >= 0) bot.exactImrUSD = parseFloat(imr.toFixed(4));
@@ -3823,13 +4255,15 @@ export class BtcXPerpSignalMonitor {
       protect.lastAutoAction = `Auto-Trailing TP activat (+${initialTp}% / -${res.trailingTp.pullbackPp} pp / rezervă +${res.trailingTp.reserveTpPct}%)`;
       protect.lastAutoActionAt = Date.now();
       bot.autoProtection = { ...protect };
+      const shortAsset = this.getShortAssetLabel(bot.instId);
+      const dispInst = this.getDisplayInstrument(bot.instId);
       this.onAuditEvent?.(
         'CONFIG_UPDATED',
-        `[Auto-Mgmt ${this.assetSpec.asset}] Trailing TP activat automat pe bot #${bot.algoId} (start +${initialTp}%, retragere ${res.trailingTp.pullbackPp} pp, OKX rezervă +${res.trailingTp.reserveTpPct}%).`,
+        `[Auto-Mgmt ${shortAsset}] Trailing TP activat automat pe bot #${bot.algoId} (start +${initialTp}%, retragere ${res.trailingTp.pullbackPp} pp, OKX rezervă +${res.trailingTp.reserveTpPct}%).`,
         { algoId: bot.algoId, trailingTp: res.trailingTp }
       );
       const msg =
-        `🤖 AUTO-TRAILING TP ACTIVAT — ${this.assetSpec.displayInstrument} (#${bot.algoId})\n` +
+        `🤖 AUTO-TRAILING TP ACTIVAT — ${dispInst} (#${bot.algoId})\n` +
         `Start: +${initialTp}% · Retragere: ${res.trailingTp.pullbackPp} pp · Rezervă OKX: +${res.trailingTp.reserveTpPct}%`;
       await this.telegramPort.sendMessage(msg).catch(() => false);
     }
@@ -3854,6 +4288,9 @@ export class BtcXPerpSignalMonitor {
     const netPct = bot.netRealizablePnlPct ?? bot.totalPnlPct;
     const now = Date.now();
 
+    const shortAsset = this.getShortAssetLabel(bot.instId);
+    const dispInst = this.getDisplayInstrument(bot.instId);
+
     // 1. Break-Even Profit Lock (before Trailing TP arms)
     if (auto.autoBreakEvenLock) {
       if (!protect.breakEvenArmed && netPct >= auto.breakEvenActivatePct) {
@@ -3863,7 +4300,7 @@ export class BtcXPerpSignalMonitor {
         protect.lastAutoActionAt = now;
         this.onAuditEvent?.(
           'CONFIG_UPDATED',
-          `[Auto-Mgmt ${this.assetSpec.asset}] Break-Even armat pe #${bot.algoId}: net +${netPct.toFixed(2)}% >= +${auto.breakEvenActivatePct}% (prag +${auto.breakEvenFloorPct}%).`,
+          `[Auto-Mgmt ${shortAsset}] Break-Even armat pe #${bot.algoId}: net +${netPct.toFixed(2)}% >= +${auto.breakEvenActivatePct}% (prag +${auto.breakEvenFloorPct}%).`,
           { algoId: bot.algoId, netPct }
         );
       } else if (
@@ -3879,11 +4316,11 @@ export class BtcXPerpSignalMonitor {
           protect.lastAutoActionAt = now;
           this.onAuditEvent?.(
             'GRID_RISK_TRIGGERED',
-            `[Auto-Mgmt ${this.assetSpec.asset}] Break-Even declanșat pe #${bot.algoId} la +${netPct.toFixed(2)}% net.`,
+            `[Auto-Mgmt ${shortAsset}] Break-Even declanșat pe #${bot.algoId} la +${netPct.toFixed(2)}% net.`,
             { algoId: bot.algoId, netPct, floor }
           );
           const msg =
-            `🛡️ BREAK-EVEN LOCK DECLANȘAT — ${this.assetSpec.displayInstrument} (#${bot.algoId})\n` +
+            `🛡️ BREAK-EVEN LOCK DECLANȘAT — ${dispInst} (#${bot.algoId})\n` +
             `PnL Net: ${netPct >= 0 ? '+' : ''}${netPct.toFixed(2)}% <= Prag +${floor.toFixed(2)}% — bot închis automat.`;
           await this.telegramPort.sendMessage(msg).catch(() => false);
           bot.autoProtection = { ...protect };
@@ -3923,11 +4360,11 @@ export class BtcXPerpSignalMonitor {
         bot.slMarginPct = auto.adaptiveTightSlPct;
         this.onAuditEvent?.(
           'CONFIG_UPDATED',
-          `[Auto-Mgmt ${this.assetSpec.asset}] SL strâns automat pe OKX (#${bot.algoId}) la -${auto.adaptiveTightSlPct}% (IPI ${adv.ipi}, ${adv.action}).`,
+          `[Auto-Mgmt ${shortAsset}] SL strâns automat pe OKX (#${bot.algoId}) la -${auto.adaptiveTightSlPct}% (IPI ${adv.ipi}, ${adv.action}).`,
           { algoId: bot.algoId, slRatio: targetSlRatio, ipi: adv.ipi }
         );
         const msg =
-          `🛡️ SL ADAPTIV STRÂNS PE OKX — ${this.assetSpec.displayInstrument} (#${bot.algoId})\n` +
+          `🛡️ SL ADAPTIV STRÂNS PE OKX — ${dispInst} (#${bot.algoId})\n` +
           `IPI ${adv.ipi} (${adv.action}) · SL redus automat la -${auto.adaptiveTightSlPct}%`;
         await this.telegramPort.sendMessage(msg).catch(() => false);
       }
@@ -3952,11 +4389,11 @@ export class BtcXPerpSignalMonitor {
           protect.lastAutoActionAt = now;
           this.onAuditEvent?.(
             'GRID_RISK_TRIGGERED',
-            `[Auto-Mgmt ${this.assetSpec.asset}] Bot #${bot.algoId} oprit automat pe CRITICAL — REVIEW EXIT (${confCount} confirmări, PnL ${bot.totalPnlPct.toFixed(2)}%).`,
+            `[Auto-Mgmt ${shortAsset}] Bot #${bot.algoId} oprit automat pe CRITICAL — REVIEW EXIT (${confCount} confirmări, PnL ${bot.totalPnlPct.toFixed(2)}%).`,
             { algoId: bot.algoId, ipi: adv.ipi, totalPnlPct: bot.totalPnlPct }
           );
           const msg =
-            `🚨 AUTO-EXIT IA-ASG CRITIC — ${this.assetSpec.displayInstrument} (#${bot.algoId})\n` +
+            `🚨 AUTO-EXIT IA-ASG CRITIC — ${dispInst} (#${bot.algoId})\n` +
             `IPI ${adv.ipi}/100 · PnL ${bot.totalPnlPct.toFixed(2)}% · Confirmări: ${confCount}`;
           await this.telegramPort.sendMessage(msg).catch(() => false);
           bot.autoProtection = { ...protect };
@@ -4003,11 +4440,11 @@ export class BtcXPerpSignalMonitor {
             protect.lastAutoActionAt = now;
             this.onAuditEvent?.(
               'CONFIG_UPDATED',
-              `[Auto-Mgmt ${this.assetSpec.asset}] Marjă suplimentată automat +$${addAmt.toFixed(2)} pe #${bot.algoId} (Liq dist ${adv.liqDistancePct.toFixed(1)}%).`,
+              `[Auto-Mgmt ${shortAsset}] Marjă suplimentată automat +$${addAmt.toFixed(2)} pe #${bot.algoId} (Liq dist ${adv.liqDistancePct.toFixed(1)}%).`,
               { algoId: bot.algoId, addAmt, totalAdded: protect.totalAddedMarginUSD }
             );
             const msg =
-              `🛟 GARDA DE LICHIDARE — ${this.assetSpec.displayInstrument} (#${bot.algoId})\n` +
+              `🛟 GARDA DE LICHIDARE — ${dispInst} (#${bot.algoId})\n` +
               `Distanță Liq: ${adv.liqDistancePct.toFixed(1)}% < ${auto.liqGuardMinDistPct}% · Adăugat +$${addAmt.toFixed(2)} USDC (total +$${protect.totalAddedMarginUSD.toFixed(2)}).`;
             await this.telegramPort.sendMessage(msg).catch(() => false);
           } else {
@@ -4031,11 +4468,12 @@ export class BtcXPerpSignalMonitor {
     const algoId = String(params.algoId || '').trim();
     const bot = this.state.activeBots.find((b) => b.algoId === algoId && b.state === 'running');
     if (!bot) {
-      return { success: false, error: `Botul #${algoId} nu este activ pe ${this.assetSpec.displayInstrument}.` };
+      return { success: false, error: `Botul #${algoId} nu este activ pe ${this.getDisplayInstrument()}.` };
     }
     if (!this.trailingControlPort) {
       return { success: false, error: 'Controlul OKX este indisponibil în modul read-only.' };
     }
+    const shortAsset = this.getShortAssetLabel(bot.instId);
 
     if (params.action === 'amend_tp_sl') {
       const payload: { algoId: string; instId: string; tpRatio?: number; slRatio?: number; isDemo: boolean } = {
@@ -4055,7 +4493,7 @@ export class BtcXPerpSignalMonitor {
       const ok = await this.trailingControlPort.amendNativeContractGrid(payload).catch((err: any) => {
         this.onAuditEvent?.(
           'GRID_RISK_TRIGGERED',
-          `[Control ${this.assetSpec.asset}] Eșec amend TP/SL pe #${algoId}: ${err?.message || 'OKX reject'}`,
+          `[Control ${shortAsset}] Eșec amend TP/SL pe #${algoId}: ${err?.message || 'OKX reject'}`,
           { algoId, payload, error: err?.message }
         );
         return false;
@@ -4065,7 +4503,7 @@ export class BtcXPerpSignalMonitor {
       }
       this.onAuditEvent?.(
         'CONFIG_UPDATED',
-        `[Control ${this.assetSpec.asset}] TP/SL actualizat manual pe #${algoId}: ${payload.tpRatio !== undefined ? `TP ${(payload.tpRatio * 100).toFixed(1)}% ` : ''}${payload.slRatio !== undefined ? `SL ${(payload.slRatio * 100).toFixed(1)}%` : ''}`.trim(),
+        `[Control ${shortAsset}] TP/SL actualizat manual pe #${algoId}: ${payload.tpRatio !== undefined ? `TP ${(payload.tpRatio * 100).toFixed(1)}% ` : ''}${payload.slRatio !== undefined ? `SL ${(payload.slRatio * 100).toFixed(1)}%` : ''}`.trim(),
         { algoId, payload }
       );
       await this.syncMonitoredBots();
@@ -4095,7 +4533,7 @@ export class BtcXPerpSignalMonitor {
       if (!comp.ok) {
         this.onAuditEvent?.(
           'GRID_RISK_TRIGGERED',
-          `[Control ${this.assetSpec.asset}] Eșec compute margin-balance pe #${algoId}: ${comp.error || 'refuzat'}`,
+          `[Control ${shortAsset}] Eșec compute margin-balance pe #${algoId}: ${comp.error || 'refuzat'}`,
           { algoId, amt, comp }
         );
         return { success: false, error: comp.error || 'compute-margin-balance a respins cererea.' };
@@ -4115,7 +4553,7 @@ export class BtcXPerpSignalMonitor {
       if (!res.ok) {
         this.onAuditEvent?.(
           'GRID_RISK_TRIGGERED',
-          `[Control ${this.assetSpec.asset}] Eșec adăugare marjă pe #${algoId}: ${res.msg || res.code || 'refuzat'}`,
+          `[Control ${shortAsset}] Eșec adăugare marjă pe #${algoId}: ${res.msg || res.code || 'refuzat'}`,
           { algoId, amt, res }
         );
         return { success: false, error: res.msg || `OKX a respins margin-balance (${res.code || '?'})` };
@@ -4128,7 +4566,7 @@ export class BtcXPerpSignalMonitor {
       this.saveState();
       this.onAuditEvent?.(
         'CONFIG_UPDATED',
-        `[Control ${this.assetSpec.asset}] Marjă adăugată manual +$${amt.toFixed(2)} pe bot #${algoId} (total +$${protect.totalAddedMarginUSD}).`,
+        `[Control ${shortAsset}] Marjă adăugată manual +$${amt.toFixed(2)} pe bot #${algoId} (total +$${protect.totalAddedMarginUSD}).`,
         { algoId, amt, totalAddedMarginUSD: protect.totalAddedMarginUSD }
       );
       await this.syncMonitoredBots();
@@ -4150,7 +4588,7 @@ export class BtcXPerpSignalMonitor {
         errStr = err?.message || 'stop-order-algo failed';
         this.onAuditEvent?.(
           'GRID_RISK_TRIGGERED',
-          `[Control ${this.assetSpec.asset}] Eșec oprire stop-order-algo pe #${algoId}: ${errStr}`,
+          `[Control ${shortAsset}] Eșec oprire stop-order-algo pe #${algoId}: ${errStr}`,
           { algoId, stopType, error: errStr }
         );
         if (stopType === '1') {
@@ -4162,14 +4600,14 @@ export class BtcXPerpSignalMonitor {
       if (!ok) {
         this.onAuditEvent?.(
           'GRID_RISK_TRIGGERED',
-          `[Control ${this.assetSpec.asset}] Oprire manuală eșuată complet pe #${algoId}: ${errStr}`,
+          `[Control ${shortAsset}] Oprire manuală eșuată complet pe #${algoId}: ${errStr}`,
           { algoId, stopType }
         );
         return { success: false, error: errStr || 'OKX a respins oprirea botului.' };
       }
       this.onAuditEvent?.(
         'GRID_RISK_TRIGGERED',
-        `[Control ${this.assetSpec.asset}] Bot #${algoId} oprit manual (${stopType === '1' ? 'cu închidere poziție' : 'poziție păstrată'}).`,
+        `[Control ${shortAsset}] Bot #${algoId} oprit manual (${stopType === '1' ? 'cu închidere poziție' : 'poziție păstrată'}).`,
         { algoId, stopType }
       );
       await this.syncMonitoredBots();
@@ -4261,7 +4699,7 @@ export class BtcXPerpSignalMonitor {
     if (!activeBot || activeBot.state !== 'running') {
       return {
         success: false,
-        error: `Botul #${algoId} nu este activ pe ${this.assetSpec.displayInstrument}.`,
+        error: `Botul #${algoId} nu este activ pe ${this.getDisplayInstrument()}.`,
       };
     }
     if (!this.trailingControlPort) {
@@ -4380,7 +4818,7 @@ export class BtcXPerpSignalMonitor {
         bot.tpMarginPct = entry.reserveTpPct;
         this.onAuditEvent?.(
           'CONFIG_UPDATED',
-          `[Trailing TP ${this.assetSpec.asset}] Bot #${bot.algoId}: TP rezervă OKX ridicat la +${entry.reserveTpPct}% (Trailing pornește la +${entry.initialTpPct}%, retragere ${entry.pullbackPp} pp).`,
+          `[Trailing TP ${this.getShortAssetLabel(bot.instId)}] Bot #${bot.algoId}: TP rezervă OKX ridicat la +${entry.reserveTpPct}% (Trailing pornește la +${entry.initialTpPct}%, retragere ${entry.pullbackPp} pp).`,
           { algoId: bot.algoId, reserveTpPct: entry.reserveTpPct, initialTpPct: entry.initialTpPct }
         );
       } else {
@@ -4441,11 +4879,11 @@ export class BtcXPerpSignalMonitor {
         entry.floorPnlPct = parseFloat((netPct - entry.pullbackPp).toFixed(2));
         this.onAuditEvent?.(
           'SCAN_COMPLETED',
-          `[Trailing TP ${this.assetSpec.asset}] Bot #${bot.algoId} ARMAT la +${netPct.toFixed(2)}% net (prag închidere +${entry.floorPnlPct.toFixed(2)}%, retragere ${entry.pullbackPp} pp).`,
+          `[Trailing TP ${this.getShortAssetLabel(bot.instId)}] Bot #${bot.algoId} ARMAT la +${netPct.toFixed(2)}% net (prag închidere +${entry.floorPnlPct.toFixed(2)}%, retragere ${entry.pullbackPp} pp).`,
           { algoId: bot.algoId, netPct, peakPnlPct: entry.peakPnlPct, floorPnlPct: entry.floorPnlPct }
         );
         const msg =
-          `📈 TRAILING TP ARMAT — ${this.assetSpec.displayInstrument} (#${bot.algoId})\n` +
+          `📈 TRAILING TP ARMAT — ${this.getDisplayInstrument(bot.instId)} (#${bot.algoId})\n` +
           `Net: +${netPct.toFixed(2)}% (Peak +${entry.peakPnlPct.toFixed(2)}%) | Prag: ${entry.floorPnlPct >= 0 ? '+' : ''}${entry.floorPnlPct.toFixed(2)}% (-${entry.pullbackPp} pp)`;
         await this.telegramPort.sendMessage(msg).catch(() => false);
       }
@@ -4528,11 +4966,11 @@ export class BtcXPerpSignalMonitor {
         bot.trailingTp = { ...entry };
         this.onAuditEvent?.(
           'GRID_RISK_TRIGGERED',
-          `[Trailing TP ${this.assetSpec.asset}] Bot #${bot.algoId} ÎNCHIS la +${netPct.toFixed(2)}% net (Peak +${(entry.peakPnlPct ?? netPct).toFixed(2)}%, Prag +${floor.toFixed(2)}%).`,
+          `[Trailing TP ${this.getShortAssetLabel(bot.instId)}] Bot #${bot.algoId} ÎNCHIS la +${netPct.toFixed(2)}% net (Peak +${(entry.peakPnlPct ?? netPct).toFixed(2)}%, Prag +${floor.toFixed(2)}%).`,
           { algoId: bot.algoId, netPct, peakPnlPct: entry.peakPnlPct, floorPnlPct: floor }
         );
         const msg =
-          `🎯 TRAILING TP DECLANȘAT — ${this.assetSpec.displayInstrument} (#${bot.algoId})\n` +
+          `🎯 TRAILING TP DECLANȘAT — ${this.getDisplayInstrument(bot.instId)} (#${bot.algoId})\n` +
           `Net: ${netPct >= 0 ? '+' : ''}${netPct.toFixed(2)}% | Peak: +${(entry.peakPnlPct ?? netPct).toFixed(2)}% | Prag: +${floor.toFixed(2)}%`;
         await this.telegramPort.sendMessage(msg).catch(() => false);
       } else {
@@ -4544,7 +4982,7 @@ export class BtcXPerpSignalMonitor {
       if (entry.consecutiveErrors >= 3) {
         entry.status = 'ERROR';
         const errMsg =
-          `⚠️ EROARE TRAILING TP — ${this.assetSpec.displayInstrument} (#${bot.algoId})\n` +
+          `⚠️ EROARE TRAILING TP — ${this.getDisplayInstrument(bot.instId)} (#${bot.algoId})\n` +
           `Nu s-a putut închide automat după 3 încercări: ${entry.lastError}`;
         await this.telegramPort.sendMessage(errMsg).catch(() => false);
       } else {
@@ -4615,8 +5053,6 @@ export class BtcXPerpSignalMonitor {
       this.state.botTrailingAlerts = {};
     }
     const sendEnabled = this.state.config.telegramPreferences.onTrailingShiftDetected !== false;
-    const gridDec = this.assetSpec.gridDecimals;
-    const pxDec = this.assetSpec.priceDecimals;
     const now = Date.now();
 
     for (const bot of activeBots) {
@@ -4629,6 +5065,11 @@ export class BtcXPerpSignalMonitor {
 
       this.state.botTrailingAlerts[bot.algoId] = { shiftCount, alertedAt: now };
 
+      const gridDec = this.getGridDecimals(bot.minPx || bot.currentPx);
+      const pxDec = this.getPriceDecimals(bot.currentPx);
+      const dispInst = this.getDisplayInstrument(bot.instId);
+      const shortAsset = this.getShortAssetLabel(bot.instId);
+
       const prevBand =
         bot.previousMinPx !== undefined && bot.previousMaxPx !== undefined
           ? `$${bot.previousMinPx.toFixed(gridDec)} – $${bot.previousMaxPx.toFixed(gridDec)}`
@@ -4638,7 +5079,7 @@ export class BtcXPerpSignalMonitor {
 
       this.onAuditEvent?.(
         bot.isCounterTrendShift ? 'GRID_RISK_TRIGGERED' : 'SCAN_COMPLETED',
-        `[Trailing ${this.assetSpec.asset}] Bot #${bot.algoId} (${bot.direction.toUpperCase()}) deplasare interval #${shiftCount} (${shiftLabel}): ${prevBand} -> ${newBand}${bot.isCounterTrendShift ? ' [CONTRA-TREND]' : ''}`,
+        `[Trailing ${shortAsset}] Bot #${bot.algoId} (${bot.direction.toUpperCase()}) deplasare interval #${shiftCount} (${shiftLabel}): ${prevBand} -> ${newBand}${bot.isCounterTrendShift ? ' [CONTRA-TREND]' : ''}`,
         {
           algoId: bot.algoId,
           direction: bot.direction,
@@ -4655,8 +5096,8 @@ export class BtcXPerpSignalMonitor {
       if (!sendEnabled) continue;
 
       const header = bot.isCounterTrendShift
-        ? `⚠️ TRAILING CONTRA-TREND DETECTAT — ${this.assetSpec.displayInstrument} (#${bot.algoId})`
-        : `🔄 TRAILING ACTUALIZAT — ${this.assetSpec.displayInstrument} (#${bot.algoId})`;
+        ? `⚠️ TRAILING CONTRA-TREND DETECTAT — ${dispInst} (#${bot.algoId})`
+        : `🔄 TRAILING ACTUALIZAT — ${dispInst} (#${bot.algoId})`;
       const counterWarning = bot.isCounterTrendShift
         ? `\nAtenție: deplasare (${shiftLabel}) contra ${bot.direction.toUpperCase()} — risc expunere neîmperecheată.`
         : '';
@@ -4712,12 +5153,13 @@ export class BtcXPerpSignalMonitor {
       if (!sendEnabled) continue;
 
       const ccy = bot.investmentCcy || 'USDC';
+      const dispInst = this.getDisplayInstrument(bot.instId);
       const okxTag =
         adv.okxReportedProfitUSD !== undefined
           ? ` | OKX: $${adv.okxReportedProfitUSD.toFixed(2)}`
           : '';
       const msg =
-        `💰 PROFIT DISPONIBIL PENTRU RETRAGERE MANUALĂ — ${this.assetSpec.displayInstrument} (#${bot.algoId})\n` +
+        `💰 PROFIT DISPONIBIL PENTRU RETRAGERE MANUALĂ — ${dispInst} (#${bot.algoId})\n` +
         `Sigur de retras: ~$${adv.estimatedSafeUSD.toFixed(2)} ${ccy} (Grid +$${bot.gridProfitUSD.toFixed(2)} | Unpaired ${bot.floatProfitUSD >= 0 ? '+' : ''}$${bot.floatProfitUSD.toFixed(2)} | Rez $${adv.unpairedReserveUSD.toFixed(2)}${okxTag})\n` +
         `PnL Total: ${bot.totalPnlUSD >= 0 ? '+' : ''}$${bot.totalPnlUSD.toFixed(2)} (${bot.totalPnlPct >= 0 ? '+' : ''}${bot.totalPnlPct.toFixed(2)}%)${bot.actualLever !== undefined ? ` | Lev: ${bot.actualLever.toFixed(2)}x` : ''}`;
 
@@ -4740,11 +5182,17 @@ export class BtcXPerpSignalMonitor {
     const rec = this.state.activeRecommendation;
     const px = this.state.currentPrice;
     if (!rec || rec.invalidatedAt || !(px > 0)) return;
+    if (this.assetSpec.asset === 'TOP_MOVER' && this.state.instId && rec.instId !== this.state.instId) {
+      return;
+    }
 
+    const pxDec = this.getPriceDecimals(px);
+    const shortAsset = this.getShortAssetLabel(rec.instId);
+    const dispInst = this.getDisplayInstrument(rec.instId);
     const outOfBand = px < rec.minPx || px > rec.maxPx;
     let reason: string | undefined;
     if (outOfBand) {
-      reason = `Prețul ${this.assetSpec.asset} ($${px.toFixed(this.assetSpec.priceDecimals)}) a ieșit din intervalul recomandat ($${rec.minPx} – $${rec.maxPx}).`;
+      reason = `Prețul ${shortAsset} ($${px.toFixed(pxDec)}) a ieșit din intervalul recomandat ($${rec.minPx} – $${rec.maxPx}).`;
     } else if (Date.now() > rec.validUntil) {
       reason = `Semnalul a expirat după fereastra de valabilitate (${formatBucharestDateTime(new Date(rec.validUntil))}).`;
     }
@@ -4781,8 +5229,8 @@ export class BtcXPerpSignalMonitor {
       const dirOrBotLabel =
         rec.recommendedBotType === 'Neutral Grid' ? 'Neutral Grid' : rec.direction;
       const msg =
-        `⚠️ INVALIDARE SEMNAL ${this.assetSpec.displayInstrument} (${dirOrBotLabel})\n` +
-        `Preț $${px.toFixed(this.assetSpec.priceDecimals)} în afara benzii $${rec.minPx}–$${rec.maxPx}`;
+        `⚠️ INVALIDARE SEMNAL ${dispInst} (${dirOrBotLabel})\n` +
+        `Preț $${px.toFixed(pxDec)} în afara benzii $${rec.minPx}–$${rec.maxPx}`;
       await this.telegramPort.sendMessage(msg).catch(() => false);
     }
   }
@@ -4791,9 +5239,12 @@ export class BtcXPerpSignalMonitor {
     if (!this.state.config.telegramPreferences.onBotClosed) return;
     const dirLabel = closedBot.direction.toUpperCase();
     const pnlSign = closedBot.totalPnlUSD >= 0 ? '+' : '';
+    const refPx = closedBot.currentPx || this.state.currentPrice;
+    const pxDec = this.getPriceDecimals(refPx);
+    const dispInst = this.getDisplayInstrument(closedBot.instId);
     const closeMsg =
-      `🏁 BOT ${this.assetSpec.displayInstrument} ÎNCHIS (${dirLabel}) #${closedBot.algoId}\n` +
-      `Motiv: ${closedBot.closeReasonLabel || closedBot.state} | Preț: $${(this.state.currentPrice || closedBot.currentPx).toFixed(this.assetSpec.priceDecimals)}\n` +
+      `🏁 BOT ${dispInst} ÎNCHIS (${dirLabel}) #${closedBot.algoId}\n` +
+      `Motiv: ${closedBot.closeReasonLabel || closedBot.state} | Preț: $${refPx.toFixed(pxDec)}\n` +
       `PnL: ${pnlSign}$${closedBot.totalPnlUSD.toFixed(2)} (${pnlSign}${closedBot.totalPnlPct.toFixed(2)}%) | Marjă: $${closedBot.investedMarginUSD.toFixed(2)} | Arb: ${closedBot.arbitrageNum}`;
     await this.telegramPort.sendMessage(closeMsg).catch(() => false);
   }
@@ -4824,8 +5275,8 @@ export class BtcXPerpSignalMonitor {
   }
 
   /**
-   * Runs full multi-timeframe BTC-USD UM X-PERP market analysis, computes verifiable calibrated
-   * LONG/SHORT probabilities, builds the $1,000 / 10-grid / TP 5% / SL 2.5% recommendation, and
+   * Runs full multi-timeframe X-PERP market analysis, computes verifiable calibrated
+   * LONG/SHORT probabilities, builds the ATR/range 10-grid / TP 5% / SL 2.5% recommendation, and
    * notifies Telegram when a new non-duplicate opportunity or invalidation occurs.
    */
   public async runMarketAnalysis(
@@ -4840,6 +5291,11 @@ export class BtcXPerpSignalMonitor {
 
     try {
       const instId = await this.resolveBtcInstrument();
+      if (!instId) {
+        throw new Error(
+          `Nu a fost găsit niciun contract live OKX EEA _UM_XPERP eligibil cu preț ≤ $${DYNAMIC_TOP_MOVER_MAX_PRICE_USDT.toFixed(2)}.`
+        );
+      }
       const rpiCfg = sanitizeRpiConfig(this.state.config.rpi);
 
       const [klines15m, klines1h, klines4h, tickerPx, extras, rpiSnapshot] = await Promise.all([
@@ -4919,6 +5375,9 @@ export class BtcXPerpSignalMonitor {
       const low24h = bars24h.length > 0 ? Math.min(...bars24h.map((k) => k.low)) : currentPrice;
       const open24h = bars24h.length > 0 ? bars24h[0].open || currentPrice : currentPrice;
       const priceChange24hPct = parseFloat((((currentPrice - open24h) / open24h) * 100).toFixed(2));
+      if (this.assetSpec.asset === 'TOP_MOVER' && (this.state.dynamicPriceChange24hPct === undefined || this.state.dynamicPriceChange24hPct === null)) {
+        this.state.dynamicPriceChange24hPct = priceChange24hPct;
+      }
       const volume24hUSD = Math.round(
         bars24h.reduce((s, k) => s + (Number(k.volume) || 0) * k.close, 0)
       );
@@ -4937,10 +5396,11 @@ export class BtcXPerpSignalMonitor {
       const ema20_4hSeries = computeEmaSeries(closes4h, 20);
       const ema50_4hSeries = computeEmaSeries(closes4h, 50);
 
-      const ema20_1h = parseFloat((ema20_1hSeries[ema20_1hSeries.length - 1] || currentPrice).toFixed(1));
-      const ema50_1h = parseFloat((ema50_1hSeries[ema50_1hSeries.length - 1] || currentPrice).toFixed(1));
-      const ema20_4h = parseFloat((ema20_4hSeries[ema20_4hSeries.length - 1] || currentPrice).toFixed(1));
-      const ema50_4h = parseFloat((ema50_4hSeries[ema50_4hSeries.length - 1] || currentPrice).toFixed(1));
+      const pxDec = this.getPriceDecimals(currentPrice);
+      const ema20_1h = parseFloat((ema20_1hSeries[ema20_1hSeries.length - 1] || currentPrice).toFixed(pxDec));
+      const ema50_1h = parseFloat((ema50_1hSeries[ema50_1hSeries.length - 1] || currentPrice).toFixed(pxDec));
+      const ema20_4h = parseFloat((ema20_4hSeries[ema20_4hSeries.length - 1] || currentPrice).toFixed(pxDec));
+      const ema50_4h = parseFloat((ema50_4hSeries[ema50_4hSeries.length - 1] || currentPrice).toFixed(pxDec));
 
       const structure1h = detectMarketStructure(klines1h.slice(-48));
       const structure4h = detectMarketStructure(klines4h.slice(-48));
@@ -5170,7 +5630,7 @@ export class BtcXPerpSignalMonitor {
         favoredDirection: 'NEUTRAL',
         longWeight: 0,
         shortWeight: 0,
-        detail: `ATR 15m: $${atr15m.atrUsd} (${atr15m.atrPct}%) — folosit la calibrarea benzii de $1,000`,
+        detail: `ATR 15m: $${atr15m.atrUsd} (${atr15m.atrPct}%) — folosit la ${this.assetSpec.asset === 'BTC' ? 'calibrarea benzii de $1,000' : 'calibrarea benzii dinamice ATR'}`,
       });
 
       const totalLongWeight = contributions.reduce((s, c) => s + c.longWeight, 0);
@@ -5328,7 +5788,7 @@ export class BtcXPerpSignalMonitor {
 
       // Resolve range explicitly per strategy type so Neutral Grid remains untouched while
       // Long Grid / Short Grid apply the asymmetric directional calculation model.
-      const { minPx, maxPx, rangeSpanUSD, gridStepUSD } = computeDynamicGridRangeForAsset({
+      const { minPx, maxPx, rangeSpanUSD, gridStepUSD, gridNum } = computeDynamicGridRangeForAsset({
         asset: this.assetSpec.asset,
         currentPrice,
         direction,
@@ -5372,6 +5832,8 @@ export class BtcXPerpSignalMonitor {
       const reuseExistingProposal =
         (trigger === 'SCHEDULE' || trigger === 'STARTUP' || trigger === 'CAPITAL_RELEASED') &&
         prevRec !== null &&
+        (this.assetSpec.asset !== 'TOP_MOVER' ||
+          (prevRec.instId === instId && prevRec.gridNum === gridNum)) &&
         this.isRecommendationStillValid(prevRec, currentPrice) &&
         prevRec.direction === direction &&
         prevRec.recommendedBotType === botTypeEval.botType &&
@@ -5386,6 +5848,26 @@ export class BtcXPerpSignalMonitor {
       const effMaxPx = reuseExistingProposal ? prevRec.maxPx : maxPx;
       const effRangeSpanUSD = reuseExistingProposal ? prevRec.rangeSpanUSD : rangeSpanUSD;
       const effGridStepUSD = reuseExistingProposal ? prevRec.gridStepUSD : gridStepUSD;
+      const effGridNum = reuseExistingProposal && prevRec.gridNum ? prevRec.gridNum : gridNum;
+
+      const sizing = computeOptimalXPerpSizing({
+        asset: this.assetSpec.asset,
+        currentPrice,
+        rangeSpanUSD: effRangeSpanUSD,
+        gridNum: effGridNum,
+        gridStepUSD: effGridStepUSD,
+        atr1hPct: atr1h.atrPct,
+        configMarginUSD: rpiCfg.liveMarginUSDT,
+        configLeverage: rpiCfg.liveLeverage,
+      });
+      const simMarginUSD =
+        this.assetSpec.asset === 'TOP_MOVER'
+          ? Math.max(rpiCfg.liveMarginUSDT, sizing.recommendedMarginUSD)
+          : rpiCfg.liveMarginUSDT;
+      const simLeverage =
+        this.assetSpec.asset === 'TOP_MOVER'
+          ? Math.max(rpiCfg.liveLeverage, sizing.recommendedLeverage)
+          : rpiCfg.liveLeverage;
 
       const eligibilityEval = evaluateLiveEligibility({
         recommendation: {
@@ -5425,7 +5907,7 @@ export class BtcXPerpSignalMonitor {
         minPx: effMinPx,
         maxPx: effMaxPx,
         rangeSpanUSD: effRangeSpanUSD,
-        gridNum: BTC_GRID_COUNT,
+        gridNum: effGridNum,
         gridStepUSD: effGridStepUSD,
         liveDirectionalBias,
         adx1h: di1h.adx,
@@ -5439,11 +5921,11 @@ export class BtcXPerpSignalMonitor {
         currentPrice,
         minPx: effMinPx,
         maxPx: effMaxPx,
-        gridNum: BTC_GRID_COUNT,
+        gridNum: effGridNum,
         botType: botTypeEval.botType,
         openPositionOnCreation: openPosEval.openPositionOnCreation,
-        marginUSD: rpiCfg.liveMarginUSDT,
-        leverage: rpiCfg.liveLeverage,
+        marginUSD: simMarginUSD,
+        leverage: simLeverage,
         atr1hPct: atr1h.atrPct,
         atr15mPct: atr15m.atrPct,
       });
@@ -5456,9 +5938,9 @@ export class BtcXPerpSignalMonitor {
       const preTradeUnitEconomics = computePreTradeUnitEconomics({
         currentPrice,
         gridStepUSD: effGridStepUSD,
-        gridNum: BTC_GRID_COUNT,
-        marginUSD: rpiCfg.liveMarginUSDT,
-        leverage: rpiCfg.liveLeverage,
+        gridNum: effGridNum,
+        marginUSD: simMarginUSD,
+        leverage: simLeverage,
         makerFeeRate: feeRates.makerFeeRate,
         takerFeeRate: feeRates.takerFeeRate,
         spreadBps: extras.spreadBps,
@@ -5466,16 +5948,17 @@ export class BtcXPerpSignalMonitor {
         botType: botTypeEval.botType,
       });
 
+      const gridDec = this.getGridDecimals(currentPrice);
       const directionalCalculation = computeDirectionalGridModel({
         asset: this.assetSpec.asset,
         botType: botTypeEval.botType,
         openPrice: currentPrice,
         rangeSpanUSD: effRangeSpanUSD,
-        gridNum: BTC_GRID_COUNT,
+        gridNum: effGridNum,
         minPx: effMinPx,
         maxPx: effMaxPx,
-        marginUSD: rpiCfg.liveMarginUSDT,
-        leverage: rpiCfg.liveLeverage,
+        marginUSD: simMarginUSD,
+        leverage: simLeverage,
         slMarginPct: BTC_SL_MARGIN_PCT,
         tpMarginPct: BTC_TP_MARGIN_PCT,
         openPositionOnCreation: openPosEval.openPositionOnCreation,
@@ -5483,15 +5966,24 @@ export class BtcXPerpSignalMonitor {
         takerFeeRate: feeRates.takerFeeRate,
         spreadBps: extras.spreadBps,
         fundingRate8hPct: extras.fundingRatePct,
-        priceDecimals: this.assetSpec.priceDecimals,
-        gridDecimals: this.assetSpec.gridDecimals,
+        priceDecimals: pxDec,
+        gridDecimals: gridDec,
       });
 
+      const resolvedBaseSymbol =
+        this.assetSpec.asset === 'TOP_MOVER'
+          ? extractBaseSymbolFromXPerp(instId) || undefined
+          : this.assetSpec.asset;
       const recommendation: BtcSignalRecommendation = {
         id: proposalId,
         asset: this.assetSpec.asset,
+        baseSymbol: resolvedBaseSymbol,
         instId,
-        displayInstrument: this.assetSpec.displayInstrument,
+        displayInstrument: this.getDisplayInstrument(instId),
+        priceChange24hPct:
+          this.assetSpec.asset === 'TOP_MOVER'
+            ? this.state.dynamicPriceChange24hPct ?? priceChange24hPct
+            : priceChange24hPct,
         botType: 'OKX Native Futures Grid',
         recommendedBotType: botTypeEval.botType,
         recommendedBotTypeReason: botTypeEval.reason,
@@ -5502,12 +5994,17 @@ export class BtcXPerpSignalMonitor {
         preferredAlternationFrom: null,
         liveDirectionalBias: parseFloat(liveDirectionalBias.toFixed(2)),
         directionHysteresis: dirHysteresis.nextState,
-        currentPrice: parseFloat(currentPrice.toFixed(this.assetSpec.priceDecimals)),
+        currentPrice: parseFloat(currentPrice.toFixed(pxDec)),
         minPx: effMinPx,
         maxPx: effMaxPx,
         rangeSpanUSD: effRangeSpanUSD,
-        gridNum: BTC_GRID_COUNT,
+        gridNum: effGridNum,
         gridStepUSD: effGridStepUSD,
+        gridStepPct: sizing.gridStepPct,
+        recommendedMarginUSD: sizing.recommendedMarginUSD,
+        recommendedLeverage: sizing.recommendedLeverage,
+        minMarginForFullGridsUSD: sizing.minMarginForFullGridsUSD,
+        sizingNote: sizing.sizingNote,
         tpMarginPct: BTC_TP_MARGIN_PCT,
         slMarginPct: BTC_SL_MARGIN_PCT,
         tpSlBasis: 'INVESTED_MARGIN',
@@ -5672,13 +6169,18 @@ export class BtcXPerpSignalMonitor {
   }
 
   private buildSignalSignature(rec: BtcSignalRecommendation): string {
-    const bucketUnit = Math.max(1, rec.gridStepUSD || 100);
-    const minBucket = Math.round(rec.minPx / bucketUnit) * bucketUnit;
+    const fallbackBucket = rec.currentPrice > 0 ? Math.max(1e-5, rec.currentPrice * 0.005) : 1;
+    const bucketUnit = rec.gridStepUSD && rec.gridStepUSD > 0 ? rec.gridStepUSD : fallbackBucket;
+    const minBucket = Number((Math.round(rec.minPx / bucketUnit) * bucketUnit).toFixed(6));
     const botType = rec.recommendedBotType || 'Neutral Grid';
+    const assetKeyPart =
+      this.assetSpec.asset === 'TOP_MOVER'
+        ? `TOP_MOVER:${extractBaseSymbolFromXPerp(rec.instId) || rec.instId}`
+        : this.assetSpec.asset;
     if (botType === 'Neutral Grid') {
-      return `${this.assetSpec.asset}:Neutral Grid:${minBucket}`;
+      return `${assetKeyPart}:Neutral Grid:${minBucket}`;
     }
-    return `${this.assetSpec.asset}:${botType}:${rec.direction}:${minBucket}`;
+    return `${assetKeyPart}:${botType}:${rec.direction}:${minBucket}`;
   }
 
   private async maybeSendOpportunityTelegram(
@@ -5738,11 +6240,12 @@ export class BtcXPerpSignalMonitor {
       return false;
     }
 
+    const dispInst = this.getDisplayInstrument(rec.instId);
     const title = isNeutralBot
-      ? `⚪ ${trigger === 'BOT_CLOSED' ? 'RECOMANDARE DUPĂ ÎNCHIDERE' : 'RECOMANDARE'} NEUTRAL GRID — ${this.assetSpec.displayInstrument}`
+      ? `⚪ ${trigger === 'BOT_CLOSED' ? 'RECOMANDARE DUPĂ ÎNCHIDERE' : 'RECOMANDARE'} NEUTRAL GRID — ${dispInst}`
       : rec.direction === 'LONG'
-      ? `🟢 ${trigger === 'BOT_CLOSED' ? 'RECOMANDARE DUPĂ ÎNCHIDERE' : 'RECOMANDARE'} LONG — ${this.assetSpec.displayInstrument}`
-      : `🔴 ${trigger === 'BOT_CLOSED' ? 'RECOMANDARE DUPĂ ÎNCHIDERE' : 'RECOMANDARE'} SHORT — ${this.assetSpec.displayInstrument}`;
+      ? `🟢 ${trigger === 'BOT_CLOSED' ? 'RECOMANDARE DUPĂ ÎNCHIDERE' : 'RECOMANDARE'} LONG — ${dispInst}`
+      : `🔴 ${trigger === 'BOT_CLOSED' ? 'RECOMANDARE DUPĂ ÎNCHIDERE' : 'RECOMANDARE'} SHORT — ${dispInst}`;
 
     const text = this.formatRecommendationTelegramMessage(rec, title);
     const sent = await this.telegramPort.sendMessage(text).catch(() => false);
@@ -5760,8 +6263,9 @@ export class BtcXPerpSignalMonitor {
     rec: BtcSignalRecommendation,
     header: string
   ): string {
-    const stepDec = this.assetSpec.asset === 'ZEC' ? 2 : 0;
-    const gridDec = this.assetSpec.gridDecimals;
+    const pxDec = this.getPriceDecimals(rec.currentPrice);
+    const stepDec = this.getStepDecimals(rec.currentPrice);
+    const gridDec = this.getGridDecimals(rec.minPx || rec.currentPrice);
     const probStr =
       rec.probabilityStatus === 'CALIBRATED' && rec.chosenDirectionProbabilityPct !== null
         ? `${rec.chosenDirectionProbabilityPct}%`
@@ -5800,11 +6304,17 @@ export class BtcXPerpSignalMonitor {
       ? `Prag advers $${tr.adverseTrailingThresholdPx}`
       : 'N/A';
 
+    const sizingLine =
+      rec.asset === 'TOP_MOVER' && rec.recommendedMarginUSD && rec.recommendedLeverage
+        ? `Sizing optim: $${rec.recommendedMarginUSD} @ ${rec.recommendedLeverage}x (min $${rec.minMarginForFullGridsUSD ?? rec.recommendedMarginUSD})\n`
+        : '';
+
     return (
       `${header}\n` +
       `Tip: ${rec.recommendedBotType || 'Neutral Grid'} · Open a position on creation: ${rec.openPositionOnCreation ? 'DA (ON)' : 'NU (OFF)'}\n` +
-      `Interval: $${rec.minPx.toFixed(gridDec)}–$${rec.maxPx.toFixed(gridDec)} | ${rec.gridNum} grile (pas $${rec.gridStepUSD.toFixed(stepDec)})\n` +
-      `Preț: $${rec.currentPrice.toFixed(this.assetSpec.priceDecimals)} | TP ${rec.tpMarginPct}% / SL ${rec.slMarginPct}% marjă\n` +
+      `Interval: $${rec.minPx.toFixed(gridDec)}–$${rec.maxPx.toFixed(gridDec)} | ${rec.gridNum} grile (pas $${rec.gridStepUSD.toFixed(stepDec)}${rec.gridStepPct ? ` / ${rec.gridStepPct.toFixed(2)}%` : ''})\n` +
+      sizingLine +
+      `Preț: $${rec.currentPrice.toFixed(pxDec)} | TP ${rec.tpMarginPct}% / SL ${rec.slMarginPct}% marjă\n` +
       `Trailing: ${trailingLine}\n` +
       `Scor: ${scoreStr} (RPI ${rpiAdjStr}) | Prob: ${probStr}` +
       riskLine
@@ -5825,11 +6335,12 @@ export class BtcXPerpSignalMonitor {
     }
     const botType = rec.recommendedBotType || 'Neutral Grid';
     const isNeutralBot = botType === 'Neutral Grid';
+    const dispInst = this.getDisplayInstrument(rec.instId);
     const header = isNeutralBot
-      ? `⚪ SEMNAL ${this.assetSpec.displayInstrument} — NEUTRAL GRID`
+      ? `⚪ SEMNAL ${dispInst} — NEUTRAL GRID`
       : rec.direction === 'LONG'
-      ? `🟢 SEMNAL ${this.assetSpec.displayInstrument} — LONG`
-      : `🔴 SEMNAL ${this.assetSpec.displayInstrument} — SHORT`;
+      ? `🟢 SEMNAL ${dispInst} — LONG`
+      : `🔴 SEMNAL ${dispInst} — SHORT`;
     const sent = await this.telegramPort.sendMessage(
       this.formatRecommendationTelegramMessage(rec, header),
       undefined,

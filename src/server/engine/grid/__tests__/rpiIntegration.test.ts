@@ -557,7 +557,7 @@ test('ranking, bot-type & GridOptimizer: ranks ETH above BTC when RPI tilts fina
   });
 
   const ranked = rankXPerpCandidates({ recommendations: { BTC: btcRec, ETH: ethRec, ZEC: zecRec } });
-  eq(ranked.length, 3, 'ranks all 3 scoped assets');
+  eq(ranked.length, 4, 'ranks all 4 scoped assets');
   eq(ranked[0].asset, 'ZEC', 'ZEC (finalScore 83) ranks #1 strictly by finalScore even when INFO_ONLY');
   eq(ranked[0].liveEligible, false, 'ZEC keeps INFO_ONLY / liveEligible=false warning flag');
   ok(
@@ -567,6 +567,7 @@ test('ranking, bot-type & GridOptimizer: ranks ETH above BTC when RPI tilts fina
   eq(ranked[0].selected, true, '#1 entry is marked selected');
   eq(ranked[1].asset, 'ETH', 'ETH (76.5) ranks #2');
   eq(ranked[2].asset, 'BTC', 'BTC (70) ranks #3');
+  eq(ranked[3].asset, 'TOP_MOVER', 'un-analyzed TOP_MOVER ranks #4');
 
   // Bot type recommendation checks
   const rangeBot = evaluateRecommendedBotType({
@@ -1200,10 +1201,11 @@ test('always-available proposals & Telegram: generates/transmits weak signals (<
       activeBotsCountByAsset: { BTC: 0, ETH: 0, ZEC: 0 },
     });
 
-    eq(fullRanking.length, 3, 'ranking permanently contains all 3 coins BTC, ETH, ZEC');
+    eq(fullRanking.length, 4, 'ranking permanently contains all 4 slots BTC, ETH, ZEC, TOP_MOVER');
     ok(
       fullRanking[0].finalScore >= fullRanking[1].finalScore &&
-        fullRanking[1].finalScore >= fullRanking[2].finalScore,
+        fullRanking[1].finalScore >= fullRanking[2].finalScore &&
+        fullRanking[2].finalScore >= fullRanking[3].finalScore,
       'ranking is sorted strictly descending by finalScore'
     );
     const btcRankRow = fullRanking.find((r) => r.asset === 'BTC')!;

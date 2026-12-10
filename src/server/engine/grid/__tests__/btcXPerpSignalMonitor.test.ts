@@ -27,11 +27,13 @@ import {
   calibrateBtcHistoricalProbabilities,
   computeDynamicBtcGridRange,
   computeDynamicGridRangeForAsset,
+  computeOptimalXPerpSizing,
   evaluateRecommendedBotType,
   evaluateTrailingRecommendation,
   evaluateWithdrawProfitAdvisory,
   isBtcXPerpInstrument,
   isXPerpInstrumentForAsset,
+  rankXPerpCandidates,
   resolveDirectionWithHysteresis,
   resolveRecommendedDirection,
 } from '../BtcXPerpSignalMonitor';
@@ -46,6 +48,12 @@ import {
   detectUtcMarketSession,
   evaluateVolatilityRegime,
 } from '../xPerpAnalytics';
+import {
+  computeAdaptiveGridDecimals,
+  computeAdaptivePriceDecimals,
+  extractBaseSymbolFromXPerp,
+  formatXPerpDisplayInstrument,
+} from '../../../../shared/xPerpFormat';
 import type { BtcMonitoredBot, Kline, XPerpActiveBotEntry } from '../../../../shared/types';
 
 const tests: { name: string; fn: () => void | Promise<void> }[] = [];
@@ -3178,6 +3186,329 @@ test('post-creation autoManagement & controlActiveBot: exact positions, auto-Tra
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// ---------------------------------------------------------------------------
+// 19. TOP_MOVER (4th dynamic coin <= $0.20): selection, adaptive decimals, 4-way ranking & correlation
+// ---------------------------------------------------------------------------
+test('TOP_MOVER dynamic slot: resolves top 24h <= $0.20 coin, computes adaptive sub-dollar range, ranks 4 assets, and computes 4-way correlation', async () => {
+  const dir = makeTempDir();
+  try {
+    const makeSubDollarKlines = (count: number, basePrice = 0.0842): Kline[] => {
+      const out: Kline[] = [];
+      const startTs = Date.UTC(2026, 10, 1, 0, 0, 0);
+      let prevClose = basePrice * 0.78;
+      for (let i = 0; i < count; i++) {
+        const trend = (i / count) * (basePrice * 0.25);
+        const wave = Math.sin(i / 5) * (basePrice * 0.025) + Math.cos(i / 9) * (basePrice * 0.015);
+        const close = Math.max(0.01, basePrice * 0.78 + trend + wave);
+        const open = prevClose;
+        const high = Math.max(open, close) + basePrice * 0.012;
+        const low = Math.min(open, close) - basePrice * 0.012;
+        out.push({
+          timestamp: startTs + i * 3600_000,
+          open: Number(open.toFixed(5)),
+          high: Number(high.toFixed(5)),
+          low: Number(low.toFixed(5)),
+          close: Number(close.toFixed(5)),
+          volume: 450_000 + Math.abs(Math.sin(i)) * 180_000,
+        });
+        prevClose = close;
+      }
+      return out;
+    };
+
+    const klines1h = makeSubDollarKlines(180, 0.0842);
+    const klines15m = makeSubDollarKlines(120, 0.0842);
+    const klines4h = makeSubDollarKlines(80, 0.0842);
+    const currentPx = klines15m[klines15m.length - 1].close;
+
+    eq(extractBaseSymbolFromXPerp('ALLO-USD_UM_XPERP-310530'), 'ALLO', 'extracts ALLO base symbol');
+    eq(formatXPerpDisplayInstrument('ALLO-USD_UM_XPERP-310530'), 'ALLO-USD UM X-PERP', 'formats ALLO display label');
+    eq(computeAdaptivePriceDecimals(0.0842), 4, 'uses 4 price decimals for sub-$0.10 coin');
+    eq(computeAdaptiveGridDecimals(0.0842), 4, 'uses 4 grid decimals for sub-$0.10 coin');
+
+    const registeredRpi: string[] = [];
+    const okxPort: BtcReadOnlyOkxPort = {
+      hasCredentials: () => false,
+      isCredentialsPermanentlyFailed: () => false,
+      resolveLiveInstrumentId: async () => 'ALLO-USD_UM_XPERP-310530',
+      findTopGainerXPerpCandidate: async (opts) => {
+        eq(opts?.maxPriceUSDT, 0.2, 'requests maxPriceUSDT=0.20 filter');
+        ok((opts?.excludeBaseAssets || []).includes('BTC'), 'excludes BTC from TOP_MOVER discovery');
+        ok((opts?.excludeBaseAssets || []).includes('ETH'), 'excludes ETH from TOP_MOVER discovery');
+        ok((opts?.excludeBaseAssets || []).includes('ZEC'), 'excludes ZEC from TOP_MOVER discovery');
+        return {
+          instId: 'ALLO-USD_UM_XPERP-310530',
+          baseSymbol: 'ALLO',
+          currentPrice: currentPx,
+          priceChange24hPct: 38.4,
+          turnover24hUSDT: 4_200_000,
+        };
+      },
+      registerRpiSymbols: (syms) => {
+        registeredRpi.push(...syms);
+      },
+      getKlines: async (_sym, interval) =>
+        interval === '15m' ? klines15m : interval === '4H' ? klines4h : klines1h,
+      getTickerPrice: async () => currentPx,
+      fetchMarketIntelligenceExtras: async () => ({
+        openInterestUSD: 3_200_000,
+        fundingRatePct: 0.014,
+        nextFundingRatePct: 0.012,
+        orderBookImbalance: 0.12,
+        orderBookDepthUSD: 140_000,
+        spreadBps: 4.5,
+      }),
+      getNativeContractGridBots: async () => [],
+      getNativeContractGridDetails: async () => null,
+    };
+
+    const monitor = new BtcXPerpSignalMonitor(okxPort, { asset: 'TOP_MOVER', dataDir: dir });
+    const rec = await monitor.runMarketAnalysis('MANUAL');
+    ok(Boolean(rec), 'produces a TOP_MOVER recommendation');
+
+    eq(rec.asset, 'TOP_MOVER', 'recommendation asset is TOP_MOVER');
+    eq(rec.baseSymbol, 'ALLO', 'recommendation carries resolved baseSymbol ALLO');
+    eq(rec.instId, 'ALLO-USD_UM_XPERP-310530', 'recommendation targets live ALLO contract');
+    eq(rec.displayInstrument, 'ALLO-USD UM X-PERP', 'displayInstrument renders ALLO-USD UM X-PERP');
+    eq(rec.priceChange24hPct, 38.4, 'preserves 24h gain percentage');
+    ok(rec.gridNum >= 20 && rec.gridNum <= 36 && rec.gridNum % 2 === 0, `scales TOP_MOVER gridNum into 20..36 even grids (got ${rec.gridNum})`);
+    ok(
+      rec.rangeSpanUSD >= currentPx * 0.10 && rec.rangeSpanUSD <= currentPx * 0.24,
+      `TOP_MOVER band width targets 12%..22% tolerance (span=${rec.rangeSpanUSD}, px=${currentPx})`
+    );
+    ok((rec.gridStepPct ?? 0) >= 0.35, `TOP_MOVER grid step clears 0.35% fee-safe floor (got ${rec.gridStepPct}%)`);
+    ok(
+      (rec.recommendedMarginUSD ?? 0) >= (rec.minMarginForFullGridsUSD ?? 0) &&
+        ((rec.recommendedMarginUSD ?? 0) * (rec.recommendedLeverage ?? 1)) / rec.gridNum >= 5.5,
+      'TOP_MOVER sizing guarantees >= $5.50 notional per grid across all grids'
+    );
+    eq(rec.tpMarginPct, 5, 'preserves 5% TP on margin');
+    eq(rec.slMarginPct, 2.5, 'preserves 2.5% SL on margin');
+    ok(rec.minPx > 0 && rec.minPx < currentPx && currentPx < rec.maxPx, 'sub-$0.20 range brackets current price without clamp loss');
+    ok(rec.maxPx - rec.minPx > 0.001 && rec.maxPx - rec.minPx < 0.1, 'adaptive sub-$0.20 grid span scales proportionally to price/ATR');
+    ok(registeredRpi.includes('ALLO-USD_UM_XPERP-310530'), 'registers resolved TOP_MOVER contract in RPI feed');
+    ok(fs.existsSync(path.join(dir, 'top_mover_xperp_signals.json')), 'persists state to top_mover_xperp_signals.json');
+
+    // 4-asset ranking
+    const ranking = rankXPerpCandidates({
+      recommendations: { TOP_MOVER: rec },
+      activeBotsCountByAsset: { BTC: 0, ETH: 0, ZEC: 0, TOP_MOVER: 1 },
+    });
+    eq(ranking.length, 4, 'ranking returns all 4 X-PERP slots (BTC, ETH, ZEC, TOP_MOVER)');
+    const topEntry = ranking.find((r) => r.asset === 'TOP_MOVER');
+    ok(Boolean(topEntry), 'TOP_MOVER entry exists in ranking');
+    eq(topEntry?.baseSymbol, 'ALLO', 'ranking entry preserves ALLO baseSymbol');
+    eq(topEntry?.priceChange24hPct, 38.4, 'ranking entry preserves 24h % change');
+    eq(topEntry?.activeBotsCount, 1, 'ranking entry reflects active TOP_MOVER bot count');
+
+    // 4-asset portfolio correlation & exposure
+    const btcKlines = makeOscillatingBtcKlines(180, 90000);
+    const ethKlines = makeOscillatingBtcKlines(180, 3100);
+    const zecKlines = makeOscillatingBtcKlines(180, 420);
+    const activeBot: XPerpActiveBotEntry = {
+      algoId: '991100223344',
+      instId: 'ALLO-USD_UM_XPERP-310530',
+      displayInstrument: 'ALLO-USD UM X-PERP',
+      asset: 'TOP_MOVER',
+      baseSymbol: 'ALLO',
+      direction: 'long',
+      state: 'running',
+      currentPx,
+      minPx: rec.minPx,
+      maxPx: rec.maxPx,
+      gridNum: rec.gridNum,
+      lever: rec.recommendedLeverage ?? 6,
+      actualLever: 3,
+      investedMarginUSD: 25,
+      gridProfitUSD: 0.3,
+      floatProfitUSD: 0.1,
+      totalPnlUSD: 0.4,
+      totalPnlPct: 1.6,
+      arbitrageNum: 2,
+      bandPositionPct: 50,
+      tpProgressPct: 32,
+      slProgressPct: 0,
+      cTime: Date.now() - 3600_000,
+      uTime: Date.now(),
+    };
+    const portfolio = computePortfolioCorrelationAndExposure({
+      activeBots: [activeBot],
+      klinesByAsset: {
+        BTC: { klines15m: btcKlines, klines1h: btcKlines },
+        ETH: { klines15m: ethKlines, klines1h: ethKlines },
+        ZEC: { klines15m: zecKlines, klines1h: zecKlines },
+        TOP_MOVER: { klines15m: klines15m, klines1h: klines1h },
+      },
+      dynamicAssetLabel: 'ALLO',
+    });
+    eq(portfolio.pairs.length, 6, 'computes all 6 correlation pairs when TOP_MOVER klines exist');
+    ok(
+      portfolio.pairs.some((p) => p.pair === 'BTC-TOP_MOVER' && p.pairLabel === 'BTC-ALLO'),
+      'tags dynamic pair with resolved BTC-ALLO label'
+    );
+    eq(portfolio.exposure.byAsset.TOP_MOVER?.botsCount, 1, 'tracks TOP_MOVER active bot count in portfolio exposure');
+    eq(portfolio.exposure.byAsset.TOP_MOVER?.marginUSD, 25, 'tracks TOP_MOVER margin exposure');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 20. TOP_MOVER manual OKX bot auto-pickup & coin rotation resilience
+// ---------------------------------------------------------------------------
+test('TOP_MOVER manual bot auto-pickup: discovers manual ALLO bot, excludes BTC/ETH/ZEC and >$0.25 bots, and keeps tracking across coin rotation', async () => {
+  const dir = makeTempDir();
+  try {
+    let activeTopMover = {
+      instId: 'ALLO-USD_UM_XPERP-310530',
+      baseSymbol: 'ALLO',
+      currentPrice: 0.084,
+      priceChange24hPct: 34.5,
+      turnover24hUSDT: 3_500_000,
+    };
+
+    const manualAlloBot = {
+      algoId: '770011223344',
+      instId: 'ALLO-USD_UM_XPERP-310530',
+      direction: 'long',
+      minPx: '0.0780',
+      maxPx: '0.0900',
+      gridNum: '10',
+      investment: '30',
+      actualLever: '3',
+      totalPnl: '1.25',
+      gridProfit: '0.95',
+      floatProfit: '0.30',
+      arbitrageNum: '4',
+      last: '0.0842',
+      state: 'running',
+      cTime: String(Date.now() - 1800_000),
+      uTime: String(Date.now()),
+    };
+    const btcBot = {
+      ...manualAlloBot,
+      algoId: '770011223345',
+      instId: 'BTC-USD_UM_XPERP-310530',
+      minPx: '89000',
+      maxPx: '90000',
+      last: '89500',
+    };
+    const expensiveOtherBot = {
+      ...manualAlloBot,
+      algoId: '770011223346',
+      instId: 'SOL-USD_UM_XPERP-310530',
+      minPx: '140',
+      maxPx: '160',
+      last: '150',
+    };
+
+    const okxPort: BtcReadOnlyOkxPort = {
+      hasCredentials: () => true,
+      isCredentialsPermanentlyFailed: () => false,
+      resolveLiveInstrumentId: async () => activeTopMover.instId,
+      findTopGainerXPerpCandidate: async () => activeTopMover,
+      getKlines: async () => [],
+      getTickerPrice: async (instId) => (instId.startsWith('ALLO') ? 0.0845 : 0.061),
+      fetchMarketIntelligenceExtras: async () => ({
+        openInterestUSD: 2_000_000,
+        fundingRatePct: 0.01,
+        nextFundingRatePct: 0.01,
+        orderBookImbalance: 0,
+        orderBookDepthUSD: 100_000,
+        spreadBps: 4,
+      }),
+      getNativeContractGridBots: async (mode) =>
+        mode === 'pending' ? [manualAlloBot, btcBot, expensiveOtherBot] : [],
+      getNativeContractGridDetails: async (algoId) =>
+        algoId === manualAlloBot.algoId ? manualAlloBot : null,
+      getNativeContractGridPositions: async () => [
+        { pos: '120', avgPx: '0.0830', notionalUsd: '10.08', mgnRatio: '18.2' },
+      ],
+      getNativeContractGridSubOrders: async () => [{ ordId: '1' }],
+    };
+
+    const monitor = new BtcXPerpSignalMonitor(okxPort, { asset: 'TOP_MOVER', dataDir: dir });
+
+    // Initial sync: must pick up manual ALLO bot and ignore BTC + SOL ($150 > $0.25)
+    const s1 = await monitor.syncMonitoredBots();
+    eq(s1.activeBots.length, 1, 'automatically picks up manual ALLO OKX bot and excludes BTC and >$0.25 bots');
+    eq(s1.activeBots[0].algoId, manualAlloBot.algoId, 'tracks exact ALLO algoId');
+    eq(s1.activeBots[0].instId, 'ALLO-USD_UM_XPERP-310530', 'preserves ALLO instId');
+    eq(extractBaseSymbolFromXPerp(s1.activeBots[0].instId), 'ALLO', 'bot instId resolves baseSymbol ALLO');
+
+    // Rotate top 24h gainer to a completely different sub-$0.20 coin (DOGE / MEME)
+    activeTopMover = {
+      instId: 'MEME-USD_UM_XPERP-310530',
+      baseSymbol: 'MEME',
+      currentPrice: 0.061,
+      priceChange24hPct: 52.0,
+      turnover24hUSDT: 5_100_000,
+    };
+
+    // Second sync: active ALLO bot must STILL remain tracked & monitored even after rotation!
+    const s2 = await monitor.syncMonitoredBots();
+    const full2 = monitor.getFullStatus();
+    eq(s2.activeBots.length, 1, 'retains active manual ALLO bot even after TOP_MOVER rotates to MEME');
+    eq(s2.activeBots[0].algoId, manualAlloBot.algoId, 'keeps monitoring ALLO algoId after rotation');
+    eq(full2.instId, 'MEME-USD_UM_XPERP-310530', 'updates monitor candidate instId to newly rotated MEME');
+    eq(full2.baseSymbol, 'MEME', 'updates monitor baseSymbol to newly rotated MEME');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 21. TOP_MOVER ALLO $0.1625 calibration: 30 grids, 0.001 step, asymmetric ~27%/73% band & sizing
+// ---------------------------------------------------------------------------
+test('TOP_MOVER ALLO $0.1625 calibration: reproduces ~0.030 span, 30 grids, 0.001 step, asymmetric directional split & safe margin/leverage', () => {
+  const alloPrice = 0.1625;
+  const alloAtr1h = 0.006;
+  const shortBand = computeDynamicGridRangeForAsset({
+    asset: 'TOP_MOVER',
+    currentPrice: alloPrice,
+    direction: 'SHORT',
+    botType: 'Short Grid',
+    atr1hUSD: alloAtr1h,
+    nearestSupport: null,
+    nearestResistance: null,
+  });
+
+  eq(shortBand.gridStepUSD, 0.001, 'selects clean 0.0010 USD step (~0.615%/grid) at $0.1625');
+  eq(shortBand.gridNum, 30, 'selects 30 grids matching 0.0300 span / 0.0010 step');
+  ok(
+    Math.abs(shortBand.rangeSpanUSD - 0.03) <= 0.0021,
+    `span matches ~18.5% ALLO band (~0.030 USD, got ${shortBand.rangeSpanUSD})`
+  );
+
+  const upperAdverse = shortBand.maxPx - alloPrice;
+  const lowerFavorable = alloPrice - shortBand.minPx;
+  const adverseShare = upperAdverse / (shortBand.maxPx - shortBand.minPx);
+  ok(
+    adverseShare >= 0.20 && adverseShare <= 0.35 && lowerFavorable > upperAdverse * 1.8,
+    `Short asymmetric band reserves ~27% adverse headroom above price and ~73% capture room below (adverseShare=${adverseShare.toFixed(3)})`
+  );
+
+  const sizing = computeOptimalXPerpSizing({
+    asset: 'TOP_MOVER',
+    currentPrice: alloPrice,
+    rangeSpanUSD: shortBand.rangeSpanUSD,
+    gridNum: shortBand.gridNum,
+    gridStepUSD: shortBand.gridStepUSD,
+    atr1hPct: (alloAtr1h / alloPrice) * 100,
+    configMarginUSD: 25,
+    configLeverage: 3,
+  });
+
+  ok(sizing.recommendedLeverage >= 5 && sizing.recommendedLeverage <= 10, `selects 5x..10x volatility leverage (got ${sizing.recommendedLeverage}x)`);
+  ok(sizing.minMarginForFullGridsUSD >= 15, `computes positive minimum margin floor (${sizing.minMarginForFullGridsUSD})`);
+  ok(sizing.recommendedMarginUSD >= sizing.minMarginForFullGridsUSD, 'recommended margin clears full 30-grid minimum floor');
+  ok(
+    (sizing.recommendedMarginUSD * sizing.recommendedLeverage) / shortBand.gridNum >= 5.5,
+    'per-grid notional clears $5.50 minimum exchange threshold'
+  );
+  ok(sizing.gridStepPct >= 0.55 && sizing.gridStepPct <= 0.70, `gridStepPct matches ~0.615% (got ${sizing.gridStepPct}%)`);
 });
 
 // ---------------------------------------------------------------------------

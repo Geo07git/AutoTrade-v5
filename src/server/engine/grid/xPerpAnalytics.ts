@@ -20,6 +20,12 @@ import {
   XPerpVolatilityRegime,
   XPerpVolatilityRegimeAssessment,
 } from '../../../shared/types';
+import {
+  computeAdaptiveGridDecimals,
+  computeAdaptivePriceDecimals,
+  computeAdaptiveStepDecimals,
+  extractBaseSymbolFromXPerp,
+} from '../../../shared/xPerpFormat';
 import { wilderAdx } from './gridRegime';
 
 export interface MarketRegimeHysteresisState {
@@ -495,8 +501,8 @@ export function computeSlStressTest(params: {
     ? 'DOWN_TO_MIN'
     : 'UP_TO_MAX';
 
-  // Approximate liquidation distance using Tier-1 conservative MMR 0.5%
-  const approxMmr = asset === 'ZEC' ? 0.01 : 0.005;
+  // Approximate liquidation distance using Tier-1 conservative MMR 0.5% (1% ZEC/TOP_MOVER)
+  const approxMmr = asset === 'ZEC' || asset === 'TOP_MOVER' ? 0.01 : 0.005;
   const maxAdverseBeforeLiqFrac = Math.max(0.01, (1 - approxMmr) / safeLev);
   const estimatedLiqPxRaw =
     botType === 'Short Grid'
@@ -507,7 +513,7 @@ export function computeSlStressTest(params: {
       ? safePx * (1 - maxAdverseBeforeLiqFrac * 1.15)
       : safePx * (1 + maxAdverseBeforeLiqFrac * 1.15);
 
-  const pxDecimals = asset === 'BTC' ? 1 : 2;
+  const pxDecimals = computeAdaptivePriceDecimals(safePx, asset);
   const estimatedLiqPx = estimatedLiqPxRaw > 0 ? parseFloat(estimatedLiqPxRaw.toFixed(pxDecimals)) : null;
   const liqDistancePct =
     estimatedLiqPx !== null ? round2((Math.abs(estimatedLiqPx - safePx) / safePx) * 100) : null;
@@ -523,7 +529,7 @@ export function computeSlStressTest(params: {
   const atr1hToBandRatioPct = round2((atr1hPct / (bandHalfPct * 2 * 100)) * 100);
 
   const limitations: string[] = [
-    'Lichidarea estimată presupune MMR Tier-1 (0.5% BTC/ETH, 1% ZEC) la expunere completă; OKX calculează liqPx dinamic pe baza poziției nete reale și a balanței cross/isolated.',
+    'Lichidarea estimată presupune MMR Tier-1 (0.5% BTC/ETH, 1% ZEC/TOP MOVER) la expunere completă; OKX calculează liqPx dinamic pe baza poziției nete reale și a balanței cross/isolated.',
     'Pentru Neutral Grid și acumulări treptate, pierderea reală la limită este path-dependent (oscilațiile din bandă adaugă Grid Profit care compensează parțial drawdown-ul).',
   ];
   if (slInside15mAtrNoise) {
@@ -694,14 +700,14 @@ export function computeDirectionalGridModel(params: {
   }
 
   const direction: BtcGridDirection = botType === 'Long Grid' ? 'LONG' : 'SHORT';
-  const pxDec = params.priceDecimals ?? (asset === 'BTC' ? 1 : 2);
-  const gridDec = params.gridDecimals ?? (asset === 'BTC' ? 0 : asset === 'ZEC' && openPrice < 200 ? 2 : 1);
+  const pxDec = params.priceDecimals ?? computeAdaptivePriceDecimals(openPrice, asset);
+  const gridDec = params.gridDecimals ?? computeAdaptiveGridDecimals(openPrice, asset);
   const roundPx = (v: number): number => parseFloat(v.toFixed(pxDec));
   const roundGrid = (v: number): number => parseFloat(v.toFixed(gridDec));
 
   const safeOpen = Math.max(1e-6, openPrice);
   const safeGridNum = Math.max(2, Math.round(gridNum || 10));
-  const safeSpan = Math.max(1e-4, rangeSpanUSD);
+  const safeSpan = Math.max(1e-6, rangeSpanUSD);
   const safeAdversePct = Math.max(0.05, adverseBandOffsetPct);
   const safeTrailingPct = Math.max(safeAdversePct, adverseTrailingTriggerPct);
   const extGrids = Math.max(1, Math.round(favorableExtensionGrids));
@@ -751,20 +757,20 @@ export function computeDirectionalGridModel(params: {
     }
   }
 
-  const actualSpan = Math.max(1e-6, roundGrid(maxPx - minPx));
-  const stepDec = Math.max(2, gridDec);
+  const actualSpan = Math.max(Math.pow(10, -gridDec), roundGrid(maxPx - minPx));
+  const stepDec = computeAdaptiveStepDecimals(safeOpen, asset);
   const gridStepUSD = parseFloat((actualSpan / safeGridNum).toFixed(stepDec));
   const gridStepPct = round4((gridStepUSD / safeOpen) * 100);
 
   const adverseLimitPx = direction === 'SHORT' ? maxPx : minPx;
   const adverseRoomUSD =
     direction === 'SHORT'
-      ? round2(Math.max(0, maxPx - safeOpen))
-      : round2(Math.max(0, safeOpen - minPx));
+      ? round4(Math.max(0, maxPx - safeOpen))
+      : round4(Math.max(0, safeOpen - minPx));
   const favorableRoomUSD =
     direction === 'SHORT'
-      ? round2(Math.max(0, safeOpen - minPx))
-      : round2(Math.max(0, maxPx - safeOpen));
+      ? round4(Math.max(0, safeOpen - minPx))
+      : round4(Math.max(0, maxPx - safeOpen));
   const adverseOffsetCapped =
     Math.abs(adverseRoomUSD - nominalAdverseOffsetUSD) >
     Math.max(Math.pow(10, -gridDec) * 1.5, actualSpan * 0.02);
@@ -790,6 +796,7 @@ export function computeDirectionalGridModel(params: {
   const favorableTrailingTargetPx =
     direction === 'SHORT' ? trailingDownTriggerPx : trailingUpTriggerPx;
 
+  const minFloorPx = Math.pow(10, -gridDec);
   const shiftedBandAfterExtension =
     direction === 'SHORT'
       ? {
@@ -797,7 +804,7 @@ export function computeDirectionalGridModel(params: {
           maxPx: roundGrid(trailingDownTriggerPx + actualSpan),
         }
       : {
-          minPx: roundGrid(Math.max(0.01, trailingUpTriggerPx - actualSpan)),
+          minPx: roundGrid(Math.max(minFloorPx, trailingUpTriggerPx - actualSpan)),
           maxPx: trailingUpTriggerPx,
         };
 
@@ -1102,21 +1109,32 @@ export function computePortfolioCorrelationAndExposure(params: {
     Record<XPerpAssetKey, { klines15m: Array<{ timestamp: number; close: number }>; klines1h: Array<{ timestamp: number; close: number }> }>
   >;
   activeBots: XPerpActiveBotEntry[];
+  dynamicAssetLabel?: string;
   nowMs?: number;
 }): XPerpPortfolioRiskSnapshot {
-  const { klinesByAsset, activeBots, nowMs = Date.now() } = params;
+  const { klinesByAsset, activeBots, dynamicAssetLabel, nowMs = Date.now() } = params;
+  const dynLabel = dynamicAssetLabel?.trim().toUpperCase() || 'TOP_MOVER';
 
   const pairDefs: Array<{
     pair: XPerpCorrelationPair['pair'];
+    pairLabel?: string;
     assetA: XPerpAssetKey;
     assetB: XPerpAssetKey;
   }> = [
-    { pair: 'BTC-ETH', assetA: 'BTC', assetB: 'ETH' },
-    { pair: 'BTC-ZEC', assetA: 'BTC', assetB: 'ZEC' },
-    { pair: 'ETH-ZEC', assetA: 'ETH', assetB: 'ZEC' },
+    { pair: 'BTC-ETH', pairLabel: 'BTC-ETH', assetA: 'BTC', assetB: 'ETH' },
+    { pair: 'BTC-ZEC', pairLabel: 'BTC-ZEC', assetA: 'BTC', assetB: 'ZEC' },
+    { pair: 'ETH-ZEC', pairLabel: 'ETH-ZEC', assetA: 'ETH', assetB: 'ZEC' },
   ];
 
-  const pairs: XPerpCorrelationPair[] = pairDefs.map(({ pair, assetA, assetB }) => {
+  if (klinesByAsset.TOP_MOVER || activeBots.some((b) => b.asset === 'TOP_MOVER') || dynamicAssetLabel) {
+    pairDefs.push(
+      { pair: 'BTC-TOP_MOVER', pairLabel: `BTC-${dynLabel}`, assetA: 'BTC', assetB: 'TOP_MOVER' },
+      { pair: 'ETH-TOP_MOVER', pairLabel: `ETH-${dynLabel}`, assetA: 'ETH', assetB: 'TOP_MOVER' },
+      { pair: 'ZEC-TOP_MOVER', pairLabel: `ZEC-${dynLabel}`, assetA: 'ZEC', assetB: 'TOP_MOVER' }
+    );
+  }
+
+  const pairs: XPerpCorrelationPair[] = pairDefs.map(({ pair, pairLabel, assetA, assetB }) => {
     const a = klinesByAsset[assetA];
     const b = klinesByAsset[assetB];
     const c4h = computeSynchronizedPearsonCorrelation(
@@ -1155,6 +1173,7 @@ export function computePortfolioCorrelationAndExposure(params: {
 
     return {
       pair,
+      pairLabel,
       assetA,
       assetB,
       corr4h: c4h.corr,
@@ -1172,6 +1191,7 @@ export function computePortfolioCorrelationAndExposure(params: {
     BTC: { botsCount: 0, marginUSD: 0, netDeltaUSD: 0, grossNotionalUSD: 0 },
     ETH: { botsCount: 0, marginUSD: 0, netDeltaUSD: 0, grossNotionalUSD: 0 },
     ZEC: { botsCount: 0, marginUSD: 0, netDeltaUSD: 0, grossNotionalUSD: 0 },
+    TOP_MOVER: { botsCount: 0, marginUSD: 0, netDeltaUSD: 0, grossNotionalUSD: 0 },
   };
 
   let totalMarginUSD = 0;
@@ -1184,7 +1204,7 @@ export function computePortfolioCorrelationAndExposure(params: {
     const effLev = bot.actualLever && bot.actualLever > 0 ? bot.actualLever : Math.max(1, bot.lever || 1);
     const notional = Math.max(0, bot.investedMarginUSD) * effLev;
     totalMarginUSD += Math.max(0, bot.investedMarginUSD);
-    const bucket = byAsset[bot.asset];
+    const bucket = byAsset[bot.asset] ?? byAsset.TOP_MOVER;
     bucket.botsCount += 1;
     bucket.marginUSD = round2(bucket.marginUSD + bot.investedMarginUSD);
     bucket.grossNotionalUSD = round2(bucket.grossNotionalUSD + notional);
@@ -1214,15 +1234,16 @@ export function computePortfolioCorrelationAndExposure(params: {
     );
   }
 
-  for (const assetKey of ['BTC', 'ETH', 'ZEC'] as XPerpAssetKey[]) {
+  for (const assetKey of ['BTC', 'ETH', 'ZEC', 'TOP_MOVER'] as XPerpAssetKey[]) {
     if (
       totalMarginUSD > 0 &&
       runningBots.length >= 2 &&
       byAsset[assetKey].marginUSD / totalMarginUSD > 0.72
     ) {
       const pct = Math.round((byAsset[assetKey].marginUSD / totalMarginUSD) * 100);
+      const displayKey = assetKey === 'TOP_MOVER' ? dynLabel : assetKey;
       concentrationWarnings.push(
-        `Concentrare capital pe ${assetKey} (${pct}% din marja totală activă).`
+        `Concentrare capital pe ${displayKey} (${pct}% din marja totală activă).`
       );
     }
   }
@@ -1232,16 +1253,19 @@ export function computePortfolioCorrelationAndExposure(params: {
       const corrShown = p.corr24h ?? p.corr7d ?? p.corr4h ?? 0;
       const botsA = runningBots.filter((b) => b.asset === p.assetA);
       const botsB = runningBots.filter((b) => b.asset === p.assetB);
+      const labelPair = p.pairLabel || p.pair;
+      const labelA = p.assetA === 'TOP_MOVER' ? dynLabel : p.assetA;
+      const labelB = p.assetB === 'TOP_MOVER' ? dynLabel : p.assetB;
       const sameSideConcurrent = botsA.some((ba) =>
         botsB.some((bb) => ba.direction !== 'neutral' && ba.direction === bb.direction)
       );
       if (sameSideConcurrent) {
         diversificationAlerts.push(
-          `Risc dublu ${p.pair}: corelație ${corrShown.toFixed(2)} cu boți activi pe aceeași direcție — diversificarea ${p.assetB} față de ${p.assetA} este insuficientă.`
+          `Risc dublu ${labelPair}: corelație ${corrShown.toFixed(2)} cu boți activi pe aceeași direcție — diversificarea ${labelB} față de ${labelA} este insuficientă.`
         );
       } else {
         diversificationAlerts.push(
-          `Corelație ridicată ${p.pair} (${corrShown.toFixed(2)} pe 24H/7D) — deschiderea simultană pe aceeași direcție amplifică expunerea comună.`
+          `Corelație ridicată ${labelPair} (${corrShown.toFixed(2)} pe 24H/7D) — deschiderea simultană pe aceeași direcție amplifică expunerea comună.`
         );
       }
     }
@@ -1334,7 +1358,9 @@ export function computeAttributionSummary(
       ? round2(records.reduce((s, r) => s + (r.holdHours || 0), 0) / totalClosedBots)
       : 0;
 
-  const byAsset = aggregateAttributionBuckets(records, (r) => r.asset);
+  const byAsset = aggregateAttributionBuckets(records, (r) =>
+    r.asset === 'TOP_MOVER' ? extractBaseSymbolFromXPerp(r.instId) || 'TOP_MOVER' : r.asset
+  );
   const byDirection = aggregateAttributionBuckets(records, (r) => r.direction.toUpperCase());
   const byMarketRegime = aggregateAttributionBuckets(
     records,

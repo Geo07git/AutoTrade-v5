@@ -49,6 +49,14 @@ import {
   Zap,
 } from 'lucide-react';
 
+import {
+  computeAdaptiveAtrDecimals,
+  computeAdaptiveGridDecimals,
+  computeAdaptivePriceDecimals,
+  computeAdaptiveStepDecimals,
+  extractBaseSymbolFromXPerp,
+} from '../shared/xPerpFormat';
+
 interface BtcXPerpSignalsPanelProps {
   controlToken: string;
   onNotify: (banner: { type: 'success' | 'error' | 'info'; text: string }) => void;
@@ -56,6 +64,7 @@ interface BtcXPerpSignalsPanelProps {
   btcSummary?: BtcSignalsStatusSummary | null;
   ethSummary?: BtcSignalsStatusSummary | null;
   zecSummary?: BtcSignalsStatusSummary | null;
+  topMoverSummary?: BtcSignalsStatusSummary | null;
 }
 
 type PanelSubTab = 'OPERATE' | 'ANALYSIS' | 'INDICATORS' | 'HISTORY' | 'SETTINGS';
@@ -95,8 +104,38 @@ const directionTextClass = (dir?: string | null): string => {
   return 'text-cyan-300';
 };
 
-const displayInstrumentFor = (asset: XPerpAssetKey): string =>
-  asset === 'ETH' ? 'ETH-USD UM X-PERP' : asset === 'ZEC' ? 'ZEC-USD UM X-PERP' : 'BTC-USD UM X-PERP';
+const displayInstrumentFor = (
+  asset: XPerpAssetKey,
+  sum?: BtcSignalsStatusSummary | null,
+  statusObj?: BtcSignalsFullStatus | null
+): string => {
+  if (asset === 'ETH') return 'ETH-USD UM X-PERP';
+  if (asset === 'ZEC') return 'ZEC-USD UM X-PERP';
+  if (asset === 'TOP_MOVER') {
+    return (
+      statusObj?.displayInstrument ||
+      sum?.displayInstrument ||
+      (sum?.baseSymbol ? `${sum.baseSymbol}-USD UM X-PERP` : 'TOP 24H ≤$0.20 UM X-PERP')
+    );
+  }
+  return 'BTC-USD UM X-PERP';
+};
+
+const shortAssetLabelFor = (
+  asset: XPerpAssetKey,
+  sum?: BtcSignalsStatusSummary | null,
+  statusObj?: BtcSignalsFullStatus | null
+): string => {
+  if (asset === 'TOP_MOVER') {
+    return (
+      statusObj?.baseSymbol ||
+      sum?.baseSymbol ||
+      (statusObj?.instId ? extractBaseSymbolFromXPerp(statusObj.instId) : '') ||
+      'TOP 24H'
+    );
+  }
+  return asset;
+};
 
 const rpiStateBadgeClass = (state?: RpiSnapshot['dataState']): string => {
   if (state === 'VALID') return 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300';
@@ -149,6 +188,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
   btcSummary,
   ethSummary,
   zecSummary,
+  topMoverSummary,
 }) => {
   const [selectedAsset, setSelectedAsset] = useState<XPerpAssetKey>('BTC');
   const [subTab, setSubTab] = useState<PanelSubTab>('OPERATE');
@@ -200,11 +240,38 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
   const [selectedClosedBot, setSelectedClosedBot] = useState<BtcMonitoredBot | null>(null);
 
   const status = statusByAsset[selectedAsset] || null;
-  const priceDecimals = selectedAsset === 'BTC' ? 1 : 2;
-  const gridBoundDecimals = selectedAsset === 'BTC' ? 0 : 1;
-  const stepDecimals = selectedAsset === 'BTC' ? 0 : 2;
-  const atrDecimals = selectedAsset === 'BTC' ? 0 : 2;
-  const displayInstrument = status?.displayInstrument || displayInstrumentFor(selectedAsset);
+  const effectiveSelectedSum =
+    summaries[selectedAsset] ||
+    (selectedAsset === 'BTC'
+      ? btcSummary
+      : selectedAsset === 'ETH'
+      ? ethSummary
+      : selectedAsset === 'ZEC'
+      ? zecSummary
+      : topMoverSummary) ||
+    null;
+  const priceRefForDecimals =
+    status?.currentPrice ||
+    status?.activeRecommendation?.currentPrice ||
+    effectiveSelectedSum?.currentPrice ||
+    0;
+  const priceDecimals = computeAdaptivePriceDecimals(priceRefForDecimals, selectedAsset);
+  const gridBoundDecimals = computeAdaptiveGridDecimals(priceRefForDecimals, selectedAsset);
+  const stepDecimals = computeAdaptiveStepDecimals(
+    status?.activeRecommendation?.gridStepUSD ||
+      (priceRefForDecimals > 0 ? priceRefForDecimals * 0.01 : 0),
+    selectedAsset
+  );
+  const atrDecimals = computeAdaptiveAtrDecimals(
+    status?.activeRecommendation?.indicators?.atr1hUSD || priceRefForDecimals,
+    selectedAsset
+  );
+  const displayInstrument = displayInstrumentFor(selectedAsset, effectiveSelectedSum, status);
+  const topMoverBaseLabel =
+    summaries.TOP_MOVER?.baseSymbol ||
+    topMoverSummary?.baseSymbol ||
+    (statusByAsset.TOP_MOVER?.baseSymbol ?? 'TOP 24H');
+  const selectedShortLabel = shortAssetLabelFor(selectedAsset, effectiveSelectedSum, status);
 
   const applyServerOverview = useCallback((data: any) => {
     if (data?.summaries) {
@@ -251,7 +318,13 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
         const data = await res.json();
         if (data?.success && data.status) {
           const resolvedAsset: XPerpAssetKey =
-            data.asset === 'ZEC' ? 'ZEC' : data.asset === 'ETH' ? 'ETH' : targetAsset;
+            data.asset === 'TOP_MOVER'
+              ? 'TOP_MOVER'
+              : data.asset === 'ZEC'
+              ? 'ZEC'
+              : data.asset === 'ETH'
+              ? 'ETH'
+              : targetAsset;
           setStatusByAsset((prev) => ({ ...prev, [resolvedAsset]: data.status }));
         }
         applyServerOverview(data);
@@ -293,7 +366,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
 
   const handleAnalyzeNow = async () => {
     const targetAsset = selectedAsset;
-    const label = displayInstrumentFor(targetAsset);
+    const label = displayInstrumentFor(targetAsset, effectiveSummary(targetAsset), statusByAsset[targetAsset]);
     setIsAnalyzingNow(true);
     try {
       const res = await fetch('/api/bot/btc-signals/analyze', {
@@ -348,18 +421,19 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
       await fetchStatus(false, selectedAsset);
       if (data?.success) {
         const top = Array.isArray(data.ranking) ? data.ranking[0] : null;
+        const topLabel = top ? (top.asset === 'TOP_MOVER' && top.baseSymbol ? `${top.baseSymbol} (TOP 24H)` : top.asset) : '';
         onNotify({
           type: 'success',
           text: top
-            ? `Clasament BTC/ETH/ZEC actualizat: #1 ${top.asset} (Scor ${top.finalScore}, RPI ${top.rpiAdjustment >= 0 ? '+' : ''}${top.rpiAdjustment}, ${top.recommendedBotType}).`
-            : 'Analiza BTC/ETH/ZEC a fost finalizată.',
+            ? `Clasament X-PERP actualizat: #1 ${topLabel} (Scor ${top.finalScore}, RPI ${top.rpiAdjustment >= 0 ? '+' : ''}${top.rpiAdjustment}, ${top.recommendedBotType}).`
+            : 'Analiza X-PERP (BTC/ETH/ZEC/TOP 24H) a fost finalizată.',
         });
         onRefreshParent?.();
       } else {
-        onNotify({ type: 'error', text: data?.error || 'Eroare la analiza BTC/ETH/ZEC.' });
+        onNotify({ type: 'error', text: data?.error || 'Eroare la analiza X-PERP.' });
       }
     } catch (err: any) {
-      onNotify({ type: 'error', text: err?.message || 'Eroare de rețea la analiza BTC/ETH/ZEC.' });
+      onNotify({ type: 'error', text: err?.message || 'Eroare de rețea la analiza X-PERP.' });
     } finally {
       setIsAnalyzingAll(false);
     }
@@ -506,7 +580,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
 
   const handleSendTelegramNow = async () => {
     const targetAsset = selectedAsset;
-    const label = displayInstrumentFor(targetAsset);
+    const label = displayInstrumentFor(targetAsset, effectiveSummary(targetAsset), statusByAsset[targetAsset]);
     setIsSendingTelegram(true);
     try {
       const res = await fetch('/api/bot/btc-signals/test-telegram', {
@@ -637,7 +711,12 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
       `Scor: ${rec.finalScore ?? '—'} (Inițial ${rec.initialScore ?? '—'}, RPI ${rec.rpiAdjustment !== undefined ? (rec.rpiAdjustment >= 0 ? `+${rec.rpiAdjustment}` : rec.rpiAdjustment) : '0'})`,
       `Preț minim: ${rec.minPx}`,
       `Preț maxim: ${rec.maxPx}`,
-      `Număr grile: ${rec.gridNum} (pas ${formatUsd(rec.gridStepUSD, stepDecimals)})`,
+      `Număr grile: ${rec.gridNum} (pas ${formatUsd(rec.gridStepUSD, stepDecimals)}${rec.gridStepPct ? ` / ${rec.gridStepPct.toFixed(2)}%` : ''})`,
+      ...(rec.recommendedMarginUSD && rec.recommendedLeverage
+        ? [
+            `Sizing optim recomandat: $${rec.recommendedMarginUSD} @ ${rec.recommendedLeverage}x (min pt. ${rec.gridNum} grile: $${rec.minMarginForFullGridsUSD ?? rec.recommendedMarginUSD})`,
+          ]
+        : []),
       `Take Profit: ${rec.tpMarginPct}% din invested margin`,
       `Stop Loss: ${rec.slMarginPct}% din invested margin`,
       ...directionalExtra,
@@ -797,7 +876,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
       : activeBots.map((b) => ({
           ...b,
           asset: selectedAsset,
-          displayInstrument: displayInstrumentFor(selectedAsset),
+          displayInstrument: displayInstrumentFor(selectedAsset, effectiveSelectedSum, status),
         }));
   const visibleActiveBots =
     botsFilter === 'ALL'
@@ -814,7 +893,13 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
 
   const effectiveSummary = (asset: XPerpAssetKey): BtcSignalsStatusSummary | null =>
     summaries[asset] ||
-    (asset === 'BTC' ? btcSummary : asset === 'ETH' ? ethSummary : zecSummary) ||
+    (asset === 'BTC'
+      ? btcSummary
+      : asset === 'ETH'
+      ? ethSummary
+      : asset === 'ZEC'
+      ? zecSummary
+      : topMoverSummary) ||
     null;
 
   // ---------------------------------------------------------------------------
@@ -854,7 +939,12 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
             </thead>
             <tbody className="divide-y divide-zinc-900">
               {ranking.map((row) => {
-                const rowDecimals = row.asset === 'BTC' ? 1 : 2;
+                const rowDecimals = computeAdaptivePriceDecimals(row.currentPrice, row.asset);
+                const rowGridDecimals = computeAdaptiveGridDecimals(row.currentPrice, row.asset);
+                const rowLabel =
+                  row.asset === 'TOP_MOVER'
+                    ? `${row.baseSymbol || extractBaseSymbolFromXPerp(row.instId) || 'TOP 24H'}-USD X-PERP`
+                    : `${row.asset}-USD X-PERP`;
                 const canLiveClick =
                   row.liveEligible && executionMode === 'LIVE' && !killSwitchEngaged && !isExecutingLive;
                 const combinedWarnings = Array.from(
@@ -879,16 +969,31 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                         onClick={() => handleSelectAsset(row.asset)}
                         className="font-bold text-white hover:text-amber-300 cursor-pointer text-left"
                       >
-                        <div>
-                          {row.asset}-USD X-PERP
+                        <div className="flex flex-wrap items-center gap-1">
+                          <span>{rowLabel}</span>
+                          {row.asset === 'TOP_MOVER' && (
+                            <span className="text-[10px] font-mono text-amber-300">
+                              [TOP 24H ≤$0.20]
+                            </span>
+                          )}
                           {(row.activeBotsCount ?? 0) > 0 && (
-                            <span className="ml-1.5 text-[10px] font-mono text-emerald-300">
+                            <span className="ml-0.5 text-[10px] font-mono text-emerald-300">
                               · {row.activeBotsCount} activ
                             </span>
                           )}
                         </div>
                         <div className="text-[10px] font-mono text-zinc-400">
                           {row.currentPrice > 0 ? formatUsd(row.currentPrice, rowDecimals) : '—'}
+                          {row.asset === 'TOP_MOVER' && row.priceChange24hPct !== undefined && (
+                            <span
+                              className={`ml-1.5 font-bold ${
+                                row.priceChange24hPct >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                              }`}
+                            >
+                              {row.priceChange24hPct >= 0 ? '+' : ''}
+                              {row.priceChange24hPct.toFixed(1)}%
+                            </span>
+                          )}
                         </div>
                       </button>
                     </td>
@@ -903,11 +1008,11 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                         Open pos: {row.openPositionOnCreation ? 'ON' : 'OFF'}
                         {row.trailingRecommendation?.supportedByBotType
                           ? row.trailingRecommendation.trailingUp
-                            ? ` · Trail Up ${formatUsd(row.trailingRecommendation.trailingUpPrice || 0, rowDecimals === 1 ? 0 : 1)}`
+                            ? ` · Trail Up ${formatUsd(row.trailingRecommendation.trailingUpPrice || 0, rowGridDecimals)}`
                             : row.trailingRecommendation.trailingDown
-                            ? ` · Trail Down ${formatUsd(row.trailingRecommendation.trailingDownPrice || 0, rowDecimals === 1 ? 0 : 1)}`
+                            ? ` · Trail Down ${formatUsd(row.trailingRecommendation.trailingDownPrice || 0, rowGridDecimals)}`
                             : row.trailingRecommendation.adverseTrailingThresholdPx
-                            ? ` · Prag ${formatUsd(row.trailingRecommendation.adverseTrailingThresholdPx, rowDecimals === 1 ? 0 : 1)}`
+                            ? ` · Prag ${formatUsd(row.trailingRecommendation.adverseTrailingThresholdPx, rowGridDecimals)}`
                             : ''
                           : ''}
                       </div>
@@ -1004,7 +1109,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
         </div>
       ) : (
         <div className="text-xs text-zinc-400 p-3 bg-black/50 border border-zinc-800 rounded">
-          Se calculează clasamentul BTC / ETH / ZEC. Apasă „Analizează Toate” pentru evaluare completă imediată.
+          Se calculează clasamentul BTC / ETH / ZEC / TOP 24H (≤$0.20). Apasă „Analizează Toate” pentru evaluare completă imediată.
         </div>
       )}
 
@@ -1311,7 +1416,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
             <Activity className="w-4 h-4 text-cyan-400" />
             <span>
               {botsFilter === 'ALL'
-                ? 'Supraveghere Boți Activi OKX (BTC / ETH / ZEC)'
+                ? `Supraveghere Boți Activi OKX (BTC / ETH / ZEC / ${topMoverBaseLabel})`
                 : `Boți Activi OKX ${displayInstrument}`}
             </span>
           </h3>
@@ -1321,7 +1426,8 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
               <>
                 {' · '}BTC:{unifiedActiveBots.filter((b) => b.asset === 'BTC').length} · ETH:
                 {unifiedActiveBots.filter((b) => b.asset === 'ETH').length} · ZEC:
-                {unifiedActiveBots.filter((b) => b.asset === 'ZEC').length}
+                {unifiedActiveBots.filter((b) => b.asset === 'ZEC').length} · {topMoverBaseLabel}:
+                {unifiedActiveBots.filter((b) => b.asset === 'TOP_MOVER').length}
               </>
             )}
           </span>
@@ -1345,7 +1451,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                 botsFilter === 'SELECTED' ? 'bg-amber-400 text-black' : 'text-zinc-300 hover:text-white'
               }`}
             >
-              Doar {selectedAsset} ({activeBots.length})
+              Doar {selectedShortLabel} ({activeBots.length})
             </button>
           </div>
 
@@ -1369,8 +1475,8 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
               type="text"
               value={manualAlgoIdInput}
               onChange={(e) => setManualAlgoIdInput(e.target.value)}
-              placeholder={`Pin Bot ID ${selectedAsset} (read-only)`}
-              aria-label={`Pin Bot ID OKX ${selectedAsset} read-only`}
+              placeholder={`Pin Bot ID ${selectedShortLabel} (read-only)`}
+              aria-label={`Pin Bot ID OKX ${selectedShortLabel} read-only`}
               className="bg-black border border-zinc-700 rounded px-2.5 py-1 text-[11px] font-mono text-white w-48 focus:outline-none focus:border-cyan-400"
             />
             <button
@@ -1384,7 +1490,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
 
           {(cfg?.trackedAlgoIds?.length || 0) > 0 && (
             <div className="flex flex-wrap items-center gap-2 text-[11px] text-zinc-400">
-              <span>Fixate ({selectedAsset}):</span>
+              <span>Fixate ({selectedShortLabel}):</span>
               {(cfg?.trackedAlgoIds || []).map((tid) => (
                 <span
                   key={tid}
@@ -1414,8 +1520,13 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
             .map((b) => {
               const isBreach = b.limitStatus === 'OUT_LOW' || b.limitStatus === 'OUT_HIGH';
               const sr = b.suggestedNewRange;
-              const botBoundDecimals = b.asset === 'BTC' ? 0 : 1;
-              const botStepDecimals = b.asset === 'BTC' ? 0 : 2;
+              const botShortAsset =
+                b.asset === 'TOP_MOVER' ? extractBaseSymbolFromXPerp(b.instId) || 'TOP 24H' : b.asset;
+              const botBoundDecimals = computeAdaptiveGridDecimals(b.minPx || b.currentPx, b.asset);
+              const botStepDecimals = computeAdaptiveStepDecimals(
+                sr?.gridStepUSD || (b.currentPx > 0 ? b.currentPx * 0.01 : 0),
+                b.asset
+              );
               return (
                 <div
                   key={`limit-advisory-${b.asset}-${b.algoId}`}
@@ -1434,7 +1545,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                       />
                       <div className="space-y-0.5">
                         <div className="font-bold">
-                          [{b.asset}] {isBreach
+                          [{botShortAsset}] {isBreach
                             ? `Bot #${b.algoId} (${b.direction.toUpperCase()}) a ajuns la limită / în afara benzii`
                             : `Bot #${b.algoId} (${b.direction.toUpperCase()}) se apropie de limită`}
                         </div>
@@ -1453,7 +1564,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                             `Direcție analizată: ${sr.direction}`,
                             `Preț minim nou: ${sr.minPx}`,
                             `Preț maxim nou: ${sr.maxPx}`,
-                            `Număr grile: 10 (pas ${formatUsd(sr.gridStepUSD, botStepDecimals)})`,
+                            `Număr grile: ${sr.gridNum || b.gridNum || 10} (pas ${formatUsd(sr.gridStepUSD, botStepDecimals)})`,
                             `Take Profit: 5% din invested margin`,
                             `Stop Loss: 2.5% din invested margin`,
                           ].join('\n');
@@ -1481,7 +1592,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                         <strong className="text-rose-300">{formatUsd(sr.maxPx, botBoundDecimals)}</strong>
                       </span>
                       <span className="text-zinc-300">
-                        10 grile · Pas {formatUsd(sr.gridStepUSD, botStepDecimals)}
+                        {sr.gridNum || b.gridNum || 10} grile · Pas {formatUsd(sr.gridStepUSD, botStepDecimals)}
                       </span>
                       <span className={directionTextClass(sr.direction)}>
                         Direcție: <strong>{sr.direction}</strong>
@@ -1497,7 +1608,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
       {visibleActiveBots.length === 0 ? (
         <div className="bg-black/50 border border-zinc-800 rounded p-4 text-center text-xs text-zinc-400">
           {botsFilter === 'ALL'
-            ? 'Niciun bot activ detectat momentan pe BTC, ETH sau ZEC.'
+            ? 'Niciun bot activ detectat momentan pe BTC, ETH, ZEC sau TOP 24H.'
             : `Niciun bot activ detectat momentan pe ${displayInstrument}.`}
         </div>
       ) : (
@@ -1519,8 +1630,12 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
             </thead>
             <tbody className="divide-y divide-zinc-900">
               {visibleActiveBots.map((bot) => {
-                const botPriceDecimals = bot.asset === 'BTC' ? 1 : 2;
-                const botBoundDecimals = bot.asset === 'BTC' ? 0 : 1;
+                const botPriceDecimals = computeAdaptivePriceDecimals(bot.currentPx, bot.asset);
+                const botBoundDecimals = computeAdaptiveGridDecimals(bot.minPx || bot.currentPx, bot.asset);
+                const botShortLabel =
+                  bot.asset === 'TOP_MOVER'
+                    ? extractBaseSymbolFromXPerp(bot.instId) || topMoverBaseLabel
+                    : bot.asset;
                 const isFocusedAsset = bot.asset === selectedAsset;
                 const rowKey = `${bot.asset}-${bot.algoId}`;
                 const isDetailOpen = Boolean(expandedBotDetails[rowKey]);
@@ -1537,9 +1652,9 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                                 ? 'bg-amber-400 text-black border-amber-300'
                                 : 'bg-zinc-900 text-cyan-300 border-zinc-700 hover:border-amber-400'
                             }`}
-                            title={`Selectează ${bot.asset}`}
+                            title={`Selectează ${botShortLabel}`}
                           >
-                            {bot.asset}
+                            {botShortLabel}
                           </button>
                           <span className={`font-black uppercase ${directionTextClass(bot.direction)}`}>
                             {bot.direction}
@@ -2115,7 +2230,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
   return (
     <div className="space-y-4 p-1">
       {/* =================================================================== */}
-      {/* 1. HEADER COMPACT: SELECTOR BTC/ETH/ZEC + ACȚIUNI + SUB-TABURI      */}
+      {/* 1. HEADER COMPACT: SELECTOR BTC/ETH/ZEC/TOP24H + ACȚIUNI + SUB-TAB  */}
       {/* =================================================================== */}
       <section className="bg-zinc-950 border border-zinc-800 rounded p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -2124,12 +2239,18 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
             aria-label="Selector contract X-PERP"
             className="inline-flex flex-wrap bg-black border border-zinc-800 rounded p-1 gap-1"
           >
-            {(['BTC', 'ETH', 'ZEC'] as XPerpAssetKey[]).map((assetKey) => {
+            {(['BTC', 'ETH', 'ZEC', 'TOP_MOVER'] as XPerpAssetKey[]).map((assetKey) => {
               const isActive = selectedAsset === assetKey;
               const sum = effectiveSummary(assetKey);
-              const decimals = assetKey === 'BTC' ? 1 : 2;
+              const decimals = computeAdaptivePriceDecimals(sum?.currentPrice || 0, assetKey);
               const dir = sum?.recommendedDirection;
               const botsCount = sum?.activeBotsCount || 0;
+              const btnLabel =
+                assetKey === 'TOP_MOVER'
+                  ? sum?.baseSymbol
+                    ? `${sum.baseSymbol}-USD · TOP 24H ≤$0.20`
+                    : 'TOP 24H ≤$0.20'
+                  : `${assetKey}-USD UM X-PERP`;
               return (
                 <button
                   key={assetKey}
@@ -2138,13 +2259,29 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                   className={`px-3.5 py-2 rounded text-xs font-bold flex items-center gap-2 cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
                     isActive
                       ? 'bg-amber-400 text-black'
+                      : assetKey === 'TOP_MOVER'
+                      ? 'text-cyan-200 hover:text-white hover:bg-zinc-900 border border-cyan-500/20'
                       : 'text-zinc-300 hover:text-white hover:bg-zinc-900'
                   }`}
                 >
-                  <span>{assetKey}-USD UM X-PERP</span>
+                  <span>{btnLabel}</span>
                   {sum && sum.currentPrice > 0 && (
                     <span className={`font-mono tabular-nums ${isActive ? 'text-black/80' : 'text-zinc-400'}`}>
                       {formatUsd(sum.currentPrice, decimals)}
+                    </span>
+                  )}
+                  {assetKey === 'TOP_MOVER' && sum?.priceChange24hPct !== undefined && (
+                    <span
+                      className={`font-mono text-[11px] font-bold ${
+                        isActive
+                          ? 'text-black'
+                          : sum.priceChange24hPct >= 0
+                          ? 'text-emerald-400'
+                          : 'text-rose-400'
+                      }`}
+                    >
+                      {sum.priceChange24hPct >= 0 ? '+' : ''}
+                      {sum.priceChange24hPct.toFixed(1)}%
                     </span>
                   )}
                   {sum?.finalScore !== undefined && (
@@ -2179,7 +2316,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
               className="px-3.5 py-2 rounded bg-cyan-500 hover:bg-cyan-400 disabled:opacity-50 text-black font-bold text-xs flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 transition-colors"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${isAnalyzingNow ? 'animate-spin' : ''}`} />
-              <span>{isAnalyzingNow ? 'Se analizează...' : `Analiză ${selectedAsset}`}</span>
+              <span>{isAnalyzingNow ? 'Se analizează...' : `Analiză ${selectedShortLabel}`}</span>
             </button>
 
             <button
@@ -2354,6 +2491,26 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                   <span className="text-[11px] text-zinc-400">x</span>
                 </label>
 
+                {rec?.recommendedMarginUSD &&
+                  rec?.recommendedLeverage &&
+                  (Math.abs((Number(liveMarginInput) || 0) - rec.recommendedMarginUSD) >= 1 ||
+                    Math.round(Number(liveLeverageInput) || 0) !== rec.recommendedLeverage) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLiveMarginInput(String(rec.recommendedMarginUSD));
+                        setLiveLeverageInput(String(rec.recommendedLeverage));
+                      }}
+                      title={
+                        rec.sizingNote ||
+                        `Setează marja optimă $${rec.recommendedMarginUSD} și levierul ${rec.recommendedLeverage}x pentru ${rec.gridNum} grile`
+                      }
+                      className="px-2.5 py-1.5 rounded bg-emerald-950/60 hover:bg-emerald-900/70 border border-emerald-500/40 text-emerald-300 font-bold text-[11px] cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      Optim ${rec.recommendedMarginUSD} · {rec.recommendedLeverage}x
+                    </button>
+                  )}
+
                 <button
                   type="button"
                   disabled={!rec}
@@ -2410,7 +2567,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
             ) : !rec ? (
               <div className="bg-black/50 border border-zinc-800 rounded p-5 text-center text-xs text-zinc-400 space-y-1.5">
                 <p className="text-amber-300 font-semibold">Nicio recomandare disponibilă încă.</p>
-                <p>Apasă „Analiză {selectedAsset}” pentru a genera parametrii de deschidere.</p>
+                <p>Apasă „Analiză {selectedShortLabel}” pentru a genera parametrii de deschidere.</p>
               </div>
             ) : (
               <>
@@ -2472,8 +2629,18 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                       {rec.gridNum} grile · {formatUsd(rec.gridStepUSD, stepDecimals)}
                     </div>
                     <div className="text-[10px] text-zinc-500 mt-0.5 font-mono">
-                      Lățime {formatUsd(rec.rangeSpanUSD, gridBoundDecimals)}
+                      Lățime {formatUsd(rec.rangeSpanUSD, gridBoundDecimals)} ·{' '}
+                      {(
+                        rec.gridStepPct ??
+                        (currentPrice > 0 ? (rec.gridStepUSD / currentPrice) * 100 : 0)
+                      ).toFixed(2)}
+                      %/g
                     </div>
+                    {rec.sizingNote && (
+                      <div className="text-[10px] text-cyan-300/90 mt-0.5 leading-tight">
+                        {rec.sizingNote}
+                      </div>
+                    )}
                   </div>
 
                   <div className="bg-black/60 border border-zinc-800 rounded p-2.5">
@@ -2592,7 +2759,14 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
               >
                 {showRankingPanel ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
                 <span>
-                  Clasament BTC/ETH/ZEC{topCandidate ? ` (#1 ${topCandidate.asset})` : ''}
+                  Clasament X-PERP
+                  {topCandidate
+                    ? ` (#1 ${
+                        topCandidate.asset === 'TOP_MOVER' && topCandidate.baseSymbol
+                          ? topCandidate.baseSymbol
+                          : topCandidate.asset
+                      })`
+                    : ''}
                 </span>
               </button>
 
@@ -2660,7 +2834,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 pb-2">
               <h3 className="font-bold text-sm text-white flex items-center gap-2">
                 <Award className="w-4 h-4 text-amber-400" />
-                <span>Clasament &amp; Decizie LIVE (BTC / ETH / ZEC)</span>
+                <span>Clasament &amp; Decizie LIVE (BTC / ETH / ZEC / {topMoverBaseLabel})</span>
               </h3>
               <span className="text-[11px] text-zinc-400">
                 RPI nu poate transforma un candidat neeligibil în LIVE.
@@ -2691,7 +2865,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
 
             {!rec ? (
               <div className="bg-black/50 border border-zinc-800 rounded p-6 text-center text-xs text-zinc-400">
-                Nicio recomandare disponibilă încă. Apasă „Analiză {selectedAsset}” pentru calcul complet.
+                Nicio recomandare disponibilă încă. Apasă „Analiză {selectedShortLabel}” pentru calcul complet.
               </div>
             ) : (
               <div className="space-y-3">
@@ -2835,7 +3009,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
               <div className="flex items-center gap-2">
                 <Layers className="w-4 h-4 text-cyan-400" />
                 <h3 className="font-bold text-sm text-white">
-                  Monitor Lichiditate RPI ({selectedAsset} — OKX books-rpi &amp; bbo-rpi-tbt)
+                  Monitor Lichiditate RPI ({selectedShortLabel} — OKX books-rpi &amp; bbo-rpi-tbt)
                 </h3>
               </div>
               <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-zinc-400">
@@ -3114,7 +3288,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
             <section className="bg-zinc-950 border border-zinc-800 rounded p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 pb-2">
                 <h3 className="font-bold text-sm text-white">
-                  Corelație BTC / ETH / ZEC (4H · 24H · 7D) &amp; Expunere Cumulată
+                  Corelație BTC / ETH / ZEC / {topMoverBaseLabel} (4H · 24H · 7D) &amp; Expunere Cumulată
                 </h3>
                 <span className="text-[11px] font-mono text-zinc-400 tabular-nums">
                   Randamente logaritmice sincronizate
@@ -3136,7 +3310,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                     <tbody className="divide-y divide-zinc-900 font-mono">
                       {portfolioRisk.pairs.map((p) => (
                         <tr key={p.pair} className="hover:bg-zinc-900/40">
-                          <td className="py-1.5 px-2 font-bold text-white">{p.pair}</td>
+                          <td className="py-1.5 px-2 font-bold text-white">{p.pairLabel || p.pair}</td>
                           <td className={`py-1.5 px-2 text-right ${corrCellClass(p.corr4h)}`}>
                             {p.corr4h !== null ? p.corr4h.toFixed(2) : `Insuf (${p.bars4h})`}
                           </td>
@@ -3211,11 +3385,12 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                     </div>
                   </div>
                   <div className="text-[10px] font-mono text-zinc-400 flex flex-wrap gap-3">
-                    {(['BTC', 'ETH', 'ZEC'] as XPerpAssetKey[]).map((a) => {
-                      const ab = portfolioRisk.exposure.byAsset[a];
+                    {(['BTC', 'ETH', 'ZEC', 'TOP_MOVER'] as XPerpAssetKey[]).map((a) => {
+                      const ab = portfolioRisk.exposure.byAsset[a] || { botsCount: 0, marginUSD: 0, notionalUSD: 0 };
+                      const aLabel = a === 'TOP_MOVER' ? topMoverBaseLabel : a;
                       return (
                         <span key={a}>
-                          {a}: {ab.botsCount}b (${ab.marginUSD.toFixed(0)})
+                          {aLabel}: {ab.botsCount}b (${ab.marginUSD.toFixed(0)})
                         </span>
                       );
                     })}
@@ -3316,7 +3491,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                     <tr className="border-b border-zinc-800 text-zinc-400 text-[11px] sticky top-0 bg-zinc-950">
                       <th className="py-2 px-2">Ora (București)</th>
                       <th className="py-2 px-2">Direcție</th>
-                      <th className="py-2 px-2 text-right">Preț {selectedAsset}</th>
+                      <th className="py-2 px-2 text-right">Preț {selectedShortLabel}</th>
                       <th className="py-2 px-2">
                         {selectedAsset === 'BTC' ? 'Interval Grid ($1k)' : 'Interval Grid (ATR)'}
                       </th>
@@ -3452,7 +3627,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
               if (!summary || summary.totalClosedBots === 0) {
                 return (
                   <div className="bg-black/50 border border-zinc-800 rounded p-6 text-center text-xs text-zinc-400">
-                    Arhiva de atribuire post-trade este goală momentan. După închiderea boților BTC/ETH/ZEC,
+                    Arhiva de atribuire post-trade este goală momentan. După închiderea boților BTC/ETH/ZEC/TOP 24H,
                     aici vor apărea statistici corelate cu regimul, ATR, ADX, Chop, ER și RPI de la intrare.
                   </div>
                 );
@@ -3468,7 +3643,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                           attributionScope === 'ALL' ? 'bg-emerald-500 text-black' : 'text-zinc-300 hover:text-white'
                         }`}
                       >
-                        Toate (BTC/ETH/ZEC)
+                        Toate (4 active)
                       </button>
                       <button
                         type="button"
@@ -3477,7 +3652,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                           attributionScope === 'ASSET' ? 'bg-amber-400 text-black' : 'text-zinc-300 hover:text-white'
                         }`}
                       >
-                        Doar {selectedAsset}
+                        Doar {selectedShortLabel}
                       </button>
                     </div>
                     <div className="font-mono text-[11px] text-zinc-400">
@@ -3654,7 +3829,11 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                           >
                             <td className="py-1.5 px-2 text-zinc-300 whitespace-nowrap">{formatRoTime(r.uTime)}</td>
                             <td className="py-1.5 px-2">
-                              <span className="font-bold text-white">{r.asset}</span>{' '}
+                              <span className="font-bold text-white">
+                                {r.asset === 'TOP_MOVER'
+                                  ? extractBaseSymbolFromXPerp(r.instId) || 'TOP 24H'
+                                  : r.asset}
+                              </span>{' '}
                               <span className={directionTextClass(r.direction)}>{r.direction.toUpperCase()}</span>
                             </td>
                             <td className="py-1.5 px-2 text-zinc-300">
@@ -3696,7 +3875,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
             <div className="flex items-center justify-between border-b border-zinc-800 pb-2">
               <h3 className="font-bold text-sm text-white flex items-center gap-2">
                 <Bell className="w-4 h-4 text-amber-400" />
-                <span>Preferințe Notificări Telegram ({selectedAsset})</span>
+                <span>Preferințe Notificări Telegram ({selectedShortLabel})</span>
               </h3>
               <span
                 className={`text-[11px] font-bold ${
@@ -3753,7 +3932,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
 
             <div className="space-y-2">
               <div className="flex flex-wrap items-center justify-between gap-2 bg-black/60 border border-zinc-800 rounded p-2.5">
-                <span className="text-zinc-200 font-semibold">Analiză Continuă ({selectedAsset})</span>
+                <span className="text-zinc-200 font-semibold">Analiză Continuă ({selectedShortLabel})</span>
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
@@ -3872,7 +4051,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                   <div className="flex items-center gap-2">
                     <ShieldCheck className="w-4 h-4 text-emerald-400" />
                     <h3 className="font-bold text-sm text-white">
-                      Automatizări Post-Creare Boți Nativi OKX EEA (_UM_XPERP — BTC / ETH / ZEC)
+                      Automatizări Post-Creare Boți Nativi OKX EEA (_UM_XPERP — BTC / ETH / ZEC / TOP 24H ≤$0.20)
                     </h3>
                   </div>
                   <button
