@@ -77,7 +77,7 @@ export const OKXFeeCalculatorModal: React.FC<OKXFeeCalculatorModalProps> = ({
                 CALCULATOR LIVE COMISIOANE &amp; VOLUM OKX EEA (FUTURES X-PERP)
               </h3>
               <p className="text-[10px] text-zinc-400">
-                Date preluate live din <code className="text-cyan-300">GET /api/v5/account/trade-fee?instType=FUTURES</code> &amp; <code className="text-cyan-300">/api/v5/trade/fills</code>
+                Date preluate live din <code className="text-cyan-300">GET /api/v5/account/trade-fee</code> &amp; <code className="text-cyan-300">/api/v5/trade/fills(-history)</code> (FUTURES, SWAP, SPOT — paginare completă)
               </p>
             </div>
           </div>

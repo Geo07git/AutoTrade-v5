@@ -1871,6 +1871,132 @@ export class TradeBot {
     return Array.from(byId.values()).filter((b) => b.executionMode === mode);
   }
 
+  /**
+   * Collects deduplicated active & closed OKX native/manual grid bots across all 4
+   * X-Perp signal monitor slots (BTC, ETH, ZEC, TOP_MOVER) plus OKXNativeGridEngine
+   * (excluding `grid_*` AUTO-LIMIT mirrors so NeutralGridEngine bots are never double-counted).
+   */
+  private collectXPerpAccountingBots() {
+    const runningMap = new Map<
+      string,
+      {
+        algoId: string;
+        investedMarginUSD: number;
+        gridProfitUSD: number;
+        floatProfitUSD: number;
+        totalPnlUSD: number;
+        feeUSD: number;
+        fundingFeeUSD: number;
+        arbitrageNum: number;
+      }
+    >();
+    const closedMap = new Map<
+      string,
+      {
+        algoId: string;
+        investedMarginUSD: number;
+        gridProfitUSD: number;
+        floatProfitUSD: number;
+        totalPnlUSD: number;
+        feeUSD: number;
+        fundingFeeUSD: number;
+        arbitrageNum: number;
+      }
+    >();
+
+    const monitors = [
+      this.btcSignalMonitor,
+      this.ethSignalMonitor,
+      this.zecSignalMonitor,
+      this.topMoverSignalMonitor,
+    ];
+    for (const m of monitors) {
+      if (!m) continue;
+      const snap = m.getAccountingSnapshot();
+      for (const b of snap.runningBots) {
+        if (!b.algoId || b.algoId.toLowerCase().startsWith('grid')) continue;
+        runningMap.set(b.algoId, b);
+        closedMap.delete(b.algoId);
+      }
+      for (const b of snap.closedBots) {
+        if (!b.algoId || b.algoId.toLowerCase().startsWith('grid') || runningMap.has(b.algoId)) {
+          continue;
+        }
+        closedMap.set(b.algoId, b);
+      }
+    }
+
+    // Merge any additional non-AUTO-LIMIT OKX native bots not already covered by the 4 X-Perp monitors
+    for (const nb of this.nativeGridEngine.getAllBots()) {
+      const id = String(nb.algoId || '').trim();
+      if (!id || id.toLowerCase().startsWith('grid')) continue;
+      if (nb.state === 'running') {
+        if (!runningMap.has(id)) {
+          runningMap.set(id, {
+            algoId: id,
+            investedMarginUSD: Number(nb.sz) || 0,
+            gridProfitUSD: Number(nb.gridProfit) || 0,
+            floatProfitUSD: Number(nb.floatProfit) || 0,
+            totalPnlUSD: Number(nb.totalPnl) || 0,
+            feeUSD: 0,
+            fundingFeeUSD: 0,
+            arbitrageNum: Number(nb.arbitrageNum) || 0,
+          });
+          closedMap.delete(id);
+        }
+      } else if (!runningMap.has(id) && !closedMap.has(id)) {
+        closedMap.set(id, {
+          algoId: id,
+          investedMarginUSD: Number(nb.sz) || 0,
+          gridProfitUSD: Number(nb.gridProfit) || 0,
+          floatProfitUSD: Number(nb.floatProfit) || 0,
+          totalPnlUSD: Number(nb.totalPnl) || 0,
+          feeUSD: 0,
+          fundingFeeUSD: 0,
+          arbitrageNum: Number(nb.arbitrageNum) || 0,
+        });
+      }
+    }
+
+    const runningBots = Array.from(runningMap.values());
+    const closedBots = Array.from(closedMap.values());
+    const xPerpMarginInvested = runningBots.reduce(
+      (s, b) => s + Math.max(0, b.investedMarginUSD || 0),
+      0
+    );
+    const xPerpFloatPnl = runningBots.reduce(
+      (s, b) => s + (Number.isFinite(b.floatProfitUSD) ? b.floatProfitUSD : 0),
+      0
+    );
+    const xPerpRunningGridProfit = runningBots.reduce(
+      (s, b) => s + (Number.isFinite(b.gridProfitUSD) ? b.gridProfitUSD : 0),
+      0
+    );
+    const xPerpClosedRealizedGross = closedBots.reduce((s, b) => {
+      const feeAbs = Math.abs(b.feeUSD || 0);
+      const netTotal = Number.isFinite(b.totalPnlUSD) ? b.totalPnlUSD : b.gridProfitUSD || 0;
+      return s + netTotal + feeAbs;
+    }, 0);
+    const xPerpTotalFees = [...runningBots, ...closedBots].reduce(
+      (s, b) => s + Math.abs(b.feeUSD || 0),
+      0
+    );
+    const xPerpArbitrages = [...runningBots, ...closedBots].reduce(
+      (s, b) => s + Math.max(0, b.arbitrageNum || 0),
+      0
+    );
+
+    return {
+      runningBots,
+      closedBots,
+      xPerpMarginInvested,
+      xPerpFloatPnl,
+      xPerpRealizedGross: xPerpRunningGridProfit + xPerpClosedRealizedGross,
+      xPerpTotalFees,
+      xPerpArbitrages,
+    };
+  }
+
   public getStatus(): BotStatusResponse {
     const cfg = this.configStore.get();
     cfg.killSwitchEngaged = this.isKillSwitchEngagedForMode(cfg.executionMode);
@@ -1881,9 +2007,24 @@ export class TradeBot {
     // filtered out by executionMode so they never pollute LIVE numbers.
     const modeBots = this.getAccountingBots(cfg.executionMode);
     const runningBots = modeBots.filter((b) => b.status === 'RUNNING');
+    const xPerpAccounting =
+      cfg.executionMode === 'LIVE'
+        ? this.collectXPerpAccountingBots()
+        : {
+            runningBots: [],
+            closedBots: [],
+            xPerpMarginInvested: 0,
+            xPerpFloatPnl: 0,
+            xPerpRealizedGross: 0,
+            xPerpTotalFees: 0,
+            xPerpArbitrages: 0,
+          };
 
     const marginInvested = parseFloat(
-      runningBots.reduce((s, b) => s + (b.config.marginInvestedUSDT || 0), 0).toFixed(2)
+      (
+        runningBots.reduce((s, b) => s + (b.config.marginInvestedUSDT || 0), 0) +
+        xPerpAccounting.xPerpMarginInvested
+      ).toFixed(2)
     );
     const botGridProfitTotal = parseFloat(
       modeBots.reduce((s, b) => s + (b.gridProfitUSDT || 0), 0).toFixed(4)
@@ -1983,8 +2124,17 @@ export class TradeBot {
       const walletBalance = parseFloat(
         (liveBal.walletBalance > 0 ? liveBal.walletBalance : this.cachedLiveWalletBalance).toFixed(2)
       );
+      const regularAccountUpl =
+        Math.abs(liveBal.unrealizedPnl) > 1e-6 ? liveBal.unrealizedPnl : botUnrealizedPnL;
+      const uplAlreadyIncludesXPerp =
+        Math.abs(liveBal.unrealizedPnl) > 1e-6 &&
+        Math.abs(xPerpAccounting.xPerpFloatPnl) > 0.02 &&
+        Math.abs(liveBal.unrealizedPnl - xPerpAccounting.xPerpFloatPnl) <= 0.02;
       const unrealizedPnL = parseFloat(
-        (Math.abs(liveBal.unrealizedPnl) > 1e-6 ? liveBal.unrealizedPnl : botUnrealizedPnL).toFixed(2)
+        (uplAlreadyIncludesXPerp
+          ? regularAccountUpl
+          : regularAccountUpl + xPerpAccounting.xPerpFloatPnl
+        ).toFixed(2)
       );
       const equity = parseFloat(
         (liveBal.equity > 0 ? liveBal.equity : walletBalance + unrealizedPnL).toFixed(2)
@@ -2000,26 +2150,29 @@ export class TradeBot {
         Math.max(0, walletBalance - marginInvested).toFixed(2)
       );
 
-      // Live OKX fee calculation from real exchange fills & OKX fee rate tier (/api/v5/account/trade-fee)
+      // Unified LIVE account accounting across ALL executed OKX transactions (FUTURES, SWAP, SPOT,
+      // BTC/ETH/ZEC/TOP_MOVER manual & native grid bots, AUTO-LIMIT bots, and manual trades).
+      // Only fall back to local bot aggregates if OKX fills have not been synced yet.
+      const hasExchangeFills = (fillsSummary.fillsCount || 0) > 0;
       const liveExchangeFee =
         feeTierInfo.effectiveFeeUSDT > 0
           ? feeTierInfo.effectiveFeeUSDT
           : fillsSummary.totalFeesUSDT || 0;
-      const totalFees = parseFloat(Math.max(botTotalFees, liveExchangeFee).toFixed(4));
-      const gridProfitTotal = parseFloat(
-        (botGridProfitTotal !== 0 ? botGridProfitTotal : fillsSummary.realizedPnlUSDT || 0).toFixed(2)
-      );
-      const completedArbitragesTotal =
-        botCompletedArbitrages > 0 ? botCompletedArbitrages : fillsSummary.closingFillsCount || 0;
-      const totalProfit = parseFloat(
-        (
-          (botGridProfitTotal !== 0 || botTotalFees !== 0
-            ? botGridProfitTotal - totalFees
-            : (fillsSummary.realizedPnlUSDT || 0) - totalFees) + unrealizedPnL
-        ).toFixed(2)
-      );
+      const totalFees = hasExchangeFills
+        ? parseFloat(liveExchangeFee.toFixed(4))
+        : parseFloat((botTotalFees + xPerpAccounting.xPerpTotalFees).toFixed(4));
+      const realizedGrossUSD = hasExchangeFills
+        ? fillsSummary.realizedPnlUSDT || 0
+        : botGridProfitTotal + xPerpAccounting.xPerpRealizedGross;
+      const gridProfitTotal = parseFloat(realizedGrossUSD.toFixed(2));
+      const completedArbitragesTotal = hasExchangeFills
+        ? fillsSummary.closingFillsCount > 0
+          ? fillsSummary.closingFillsCount
+          : botCompletedArbitrages + xPerpAccounting.xPerpArbitrages
+        : botCompletedArbitrages + xPerpAccounting.xPerpArbitrages;
+      const totalProfit = parseFloat((realizedGrossUSD - totalFees + unrealizedPnL).toFixed(2));
       const initialEquity = parseFloat(
-        Math.max(0.01, walletBalance - ((fillsSummary.realizedPnlUSDT || 0) - totalFees)).toFixed(2)
+        Math.max(0.01, equity - totalProfit).toFixed(2)
       );
       const totalProfitPct =
         initialEquity > 0 ? parseFloat(((totalProfit / initialEquity) * 100).toFixed(2)) : 0;
@@ -2638,8 +2791,15 @@ export class TradeBot {
     const mode = cfg.executionMode;
     const modeBots = this.gridEngine.getAllBots().filter((b) => b.executionMode === mode);
     const running = modeBots.filter((b) => b.status === 'RUNNING');
+    const xPerp =
+      mode === 'LIVE'
+        ? this.collectXPerpAccountingBots()
+        : { xPerpMarginInvested: 0, xPerpFloatPnl: 0 };
     const marginInvested = parseFloat(
-      running.reduce((s, b) => s + (b.config.marginInvestedUSDT || 0), 0).toFixed(2)
+      (
+        running.reduce((s, b) => s + (b.config.marginInvestedUSDT || 0), 0) +
+        xPerp.xPerpMarginInvested
+      ).toFixed(2)
     );
     const feeTier = this.okxAdapter.getCachedFeeTierInfo();
 
@@ -2647,7 +2807,12 @@ export class TradeBot {
       const bal = this.okxAdapter.getCachedAccountBalanceDetails();
       const fills = this.okxAdapter.getCachedExchangeFillsSummary();
       const wallet = bal.walletBalance > 0 ? bal.walletBalance : this.cachedLiveWalletBalance;
-      const unreal = bal.unrealizedPnl || 0;
+      const rawBalUpl = bal.unrealizedPnl || 0;
+      const uplIncludesXPerp =
+        Math.abs(rawBalUpl) > 1e-6 &&
+        Math.abs(xPerp.xPerpFloatPnl) > 0.02 &&
+        Math.abs(rawBalUpl - xPerp.xPerpFloatPnl) <= 0.02;
+      const unreal = uplIncludesXPerp ? rawBalUpl : rawBalUpl + xPerp.xPerpFloatPnl;
       const equity = bal.equity > 0 ? bal.equity : wallet + unreal;
       const free =
         bal.availBalance > 0 ? bal.availBalance : Math.max(0, wallet - (bal.frozenMargin || 0));

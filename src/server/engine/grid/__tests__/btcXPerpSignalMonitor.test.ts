@@ -54,6 +54,7 @@ import {
   extractBaseSymbolFromXPerp,
   formatXPerpDisplayInstrument,
 } from '../../../../shared/xPerpFormat';
+import { OKXAdapter, aggregateExchangeFills } from '../../../exchange/OKXAdapter';
 import type { BtcMonitoredBot, Kline, XPerpActiveBotEntry } from '../../../../shared/types';
 
 const tests: { name: string; fn: () => void | Promise<void> }[] = [];
@@ -3509,6 +3510,252 @@ test('TOP_MOVER ALLO $0.1625 calibration: reproduces ~0.030 span, 30 grids, 0.00
     'per-grid notional clears $5.50 minimum exchange threshold'
   );
   ok(sizing.gridStepPct >= 0.55 && sizing.gridStepPct <= 0.70, `gridStepPct matches ~0.615% (got ${sizing.gridStepPct}%)`);
+});
+
+// ---------------------------------------------------------------------------
+// 22. Full paginated OKX fills accounting across FUTURES, SWAP, SPOT (>100 fills)
+// ---------------------------------------------------------------------------
+test('OKX fills accounting: paginates past 100 fills, covers FUTURES+SWAP+SPOT, converts non-USD fees, and preserves expired _UM_XPERP ctVal', async () => {
+  // 150 FUTURES fills + 1 SWAP fill + 1 SPOT fill (with base-currency fee in BTC)
+  const fills: any[] = [];
+  for (let i = 0; i < 150; i++) {
+    fills.push({
+      tradeId: `fut_${i}`,
+      billId: `b_fut_${i}`,
+      instId: 'ALLO-USD_UM_XPERP-310718',
+      instType: 'FUTURES',
+      fillPx: '0.16',
+      fillSz: '100',
+      execType: 'M',
+      fee: '-0.0032',
+      feeCcy: 'USDC',
+      fillPnl: i % 2 === 0 ? '0.08' : '0',
+      ts: String(1_700_000_000_000 + i * 1000),
+    });
+  }
+  fills.push({
+    tradeId: 'swap_1',
+    billId: 'b_swap_1',
+    instId: 'ETH-USDT-SWAP',
+    instType: 'SWAP',
+    fillPx: '3000',
+    fillSz: '1',
+    execType: 'T',
+    fee: '-0.15',
+    feeCcy: 'USDT',
+    fillPnl: '2.50',
+    ts: String(1_700_000_200_000),
+  });
+  fills.push({
+    tradeId: 'spot_1',
+    billId: 'b_spot_1',
+    instId: 'BTC-USDT',
+    instType: 'SPOT',
+    fillPx: '90000',
+    fillSz: '0.01',
+    execType: 'M',
+    fee: '-0.000002',
+    feeCcy: 'BTC',
+    fillPnl: '0',
+    ts: String(1_700_000_300_000),
+  });
+
+  const agg = aggregateExchangeFills(
+    fills,
+    (id) => (id.includes('ETH') ? 0.1 : 1),
+    0.0002,
+    0.0005
+  );
+
+  eq(agg.fillsCount, 152, 'includes all 152 fills without 100-fill truncation');
+  eq(agg.closingFillsCount, 76, 'counts all 75 FUTURES + 1 SWAP closing fills');
+  ok(
+    Math.abs(agg.realizedPnlUSDT - (75 * 0.08 + 2.5)) < 1e-4,
+    `aggregates realized PnL across ALL fills (got ${agg.realizedPnlUSDT})`
+  );
+  // Fees: 150 * 0.0032 + 0.15 + (0.000002 * 90000 = 0.18) = 0.48 + 0.15 + 0.18 = 0.81
+  ok(
+    Math.abs(agg.totalFeesUSDT - 0.81) < 1e-4,
+    `converts BTC spot fee to USD and sums all fees (got ${agg.totalFeesUSDT})`
+  );
+  // Volume: 150 * (0.16*100*1=16) + 3000*1*0.1(300) + 90000*0.01*1(900) = 2400 + 300 + 900 = 3600
+  ok(
+    Math.abs(agg.totalVolumeUSDT - 3600) < 0.01,
+    `computes exact volume across FUTURES+SWAP+SPOT with SPOT ctVal=1 (got ${agg.totalVolumeUSDT})`
+  );
+
+  // Test OKXAdapter pagination + rotated _UM_XPERP ctVal fallback
+  const adapter = new OKXAdapter('k', 's', 'p', false, 'EEA');
+  (adapter as any).instrumentFilters.set('BTC-USD_UM_XPERP-311003', {
+    symbol: 'BTC-USD_UM_XPERP-311003',
+    minOrderQty: 1,
+    maxOrderQty: 10000,
+    qtyStep: 1,
+    minNotionalValue: 5,
+    tickSize: 0.1,
+    ctVal: 0.001,
+    ctMult: 1,
+    ctValCcy: 'BTC',
+    ctType: 'linear',
+    instType: 'FUTURES',
+  });
+  // Expired contract BTC-USD_UM_XPERP-310404 must inherit 0.001 ctVal from BTC-USD_UM_XPERP- family!
+  eq(adapter.getCachedCtVal('BTC-USD_UM_XPERP-310404'), 0.001, 'expired BTC _UM_XPERP resolves live family ctVal');
+
+  const page1 = Array.from({ length: 100 }, (_, i) => ({
+    tradeId: `t1_${i}`,
+    billId: `bill_${200 - i}`,
+    instId: 'BTC-USD_UM_XPERP-310404',
+    instType: 'FUTURES',
+    fillPx: '50000',
+    fillSz: '1',
+    execType: 'M',
+    fee: '-0.01',
+    feeCcy: 'USDC',
+    fillPnl: '0.20',
+    ts: String(1_700_000_000_000 + (200 - i) * 1000),
+  }));
+  const page2 = Array.from({ length: 25 }, (_, i) => ({
+    tradeId: `t2_${i}`,
+    billId: `bill_${100 - i}`,
+    instId: 'BTC-USD_UM_XPERP-310404',
+    instType: 'FUTURES',
+    fillPx: '50000',
+    fillSz: '1',
+    execType: 'M',
+    fee: '-0.01',
+    feeCcy: 'USDC',
+    fillPnl: '0.20',
+    ts: String(1_700_000_000_000 + (100 - i) * 1000),
+  }));
+
+  (adapter as any).request = async (_m: string, reqPath: string) => {
+    if (reqPath.includes('/api/v5/account/trade-fee')) {
+      return { code: '0', data: [{ level: 'Lv1', makerU: '-0.0002', takerU: '-0.0005' }] };
+    }
+    if (reqPath.includes('/api/v5/trade/fills-history?instType=FUTURES')) {
+      if (reqPath.includes('after=bill_101')) {
+        return { code: '0', data: page2 };
+      }
+      return { code: '0', data: page1 };
+    }
+    if (reqPath.includes('/api/v5/trade/fills-history?instType=SWAP')) {
+      return {
+        code: '0',
+        data: [
+          {
+            tradeId: 'sw_1',
+            billId: 'bill_sw_1',
+            instId: 'BTC-USDT-SWAP',
+            instType: 'SWAP',
+            fillPx: '50000',
+            fillSz: '1',
+            execType: 'T',
+            fee: '-0.25',
+            feeCcy: 'USDT',
+            fillPnl: '1.50',
+            ts: '1700000500000',
+          },
+        ],
+      };
+    }
+    return { code: '0', data: [] };
+  };
+
+  const summary = await adapter.fetchExchangeFillsSummary(true);
+  eq(summary.fillsCount, 126, 'paginated fetchExchangeFillsSummary combines all 125 FUTURES pages + 1 SWAP fill');
+  ok(
+    Math.abs(summary.realizedPnlUSDT - (125 * 0.2 + 1.5)) < 1e-4,
+    `paginated realizedPnl includes page 2 + SWAP (got ${summary.realizedPnlUSDT})`
+  );
+  ok(
+    Math.abs(summary.totalFeesUSDT - (125 * 0.01 + 0.25)) < 1e-4,
+    `paginated fees includes page 2 + SWAP (got ${summary.totalFeesUSDT})`
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 23. BtcXPerpSignalMonitor accounting snapshot links active/closed bots without double counting
+// ---------------------------------------------------------------------------
+test('BtcXPerpSignalMonitor accounting snapshot: exposes running margin, floating UPL, and closed bot telemetry', async () => {
+  const dir = makeTempDir();
+  try {
+    const runningBot = {
+      algoId: '4174630863545810944',
+      instId: 'APE-USD_UM_XPERP-311003',
+      direction: 'long',
+      minPx: '0.0524',
+      maxPx: '0.0614',
+      gridNum: '30',
+      investment: '55.03',
+      actualLever: '5',
+      totalPnl: '-0.5051',
+      gridProfit: '0.2986',
+      floatProfit: '-0.8036',
+      fee: '-0.036',
+      fundingFee: '0',
+      arbitrageNum: '7',
+      last: '0.05405',
+      state: 'running',
+      cTime: String(Date.now() - 900_000),
+      uTime: String(Date.now()),
+    };
+    const closedBot = {
+      ...runningBot,
+      algoId: '4172562181374050304',
+      instId: 'ALLO-USD_UM_XPERP-310718',
+      direction: 'short',
+      investment: '48.51',
+      gridProfit: '7.3018',
+      floatProfit: '0',
+      totalPnl: '7.2671',
+      fee: '-0.4836',
+      arbitrageNum: '94',
+      state: 'stopped',
+      cTime: String(Date.now() - 20_000_000),
+      uTime: String(Date.now() - 2_000_000),
+    };
+
+    const okxPort: BtcReadOnlyOkxPort = {
+      hasCredentials: () => true,
+      isCredentialsPermanentlyFailed: () => false,
+      resolveLiveInstrumentId: async () => 'APE-USD_UM_XPERP-311003',
+      findTopGainerXPerpCandidate: async () => ({
+        instId: 'APE-USD_UM_XPERP-311003',
+        baseSymbol: 'APE',
+        currentPrice: 0.05405,
+        priceChange24hPct: 18.2,
+        turnover24hUSDT: 2_500_000,
+      }),
+      getKlines: async () => [],
+      getTickerPrice: async () => 0.05405,
+      fetchMarketIntelligenceExtras: async () => ({
+        openInterestUSD: 1_500_000,
+        fundingRatePct: 0.01,
+        nextFundingRatePct: 0.01,
+        orderBookImbalance: 0,
+        orderBookDepthUSD: 80_000,
+        spreadBps: 5,
+      }),
+      getNativeContractGridBots: async (mode) => (mode === 'pending' ? [runningBot] : [closedBot]),
+      getNativeContractGridDetails: async (id) =>
+        id === runningBot.algoId ? runningBot : id === closedBot.algoId ? closedBot : null,
+      getNativeContractGridPositions: async () => [],
+      getNativeContractGridSubOrders: async () => [],
+    };
+
+    const monitor = new BtcXPerpSignalMonitor(okxPort, { asset: 'TOP_MOVER', dataDir: dir });
+    await monitor.syncMonitoredBots();
+    const snap = monitor.getAccountingSnapshot();
+
+    eq(snap.runningBots.length, 1, 'captures active running APE bot');
+    ok(Math.abs(snap.runningBots[0].investedMarginUSD - 55.03) < 0.05, 'captures exact investedMarginUSD for BUGET');
+    ok(Math.abs(snap.runningBots[0].floatProfitUSD - -0.8036) < 0.01, 'captures exact negative floatProfitUSD for UPL');
+    eq(snap.runningBots[0].arbitrageNum, 7, 'captures running arbitrageNum');
+    ok(snap.closedBots.some((b) => b.algoId === closedBot.algoId), 'tracks closed ALLO bot in closedBots accounting');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 // ---------------------------------------------------------------------------

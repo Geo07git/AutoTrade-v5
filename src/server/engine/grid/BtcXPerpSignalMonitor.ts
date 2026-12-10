@@ -2709,6 +2709,78 @@ export class BtcXPerpSignalMonitor {
     return Array.isArray(this.state.attributionArchive) ? this.state.attributionArchive : [];
   }
 
+  public getAccountingSnapshot(): {
+    runningBots: Array<{
+      algoId: string;
+      instId: string;
+      state: 'running';
+      investedMarginUSD: number;
+      gridProfitUSD: number;
+      floatProfitUSD: number;
+      totalPnlUSD: number;
+      feeUSD: number;
+      fundingFeeUSD: number;
+      arbitrageNum: number;
+      cTime: number;
+      uTime: number;
+    }>;
+    closedBots: Array<{
+      algoId: string;
+      instId: string;
+      state: 'stopped';
+      investedMarginUSD: number;
+      gridProfitUSD: number;
+      floatProfitUSD: number;
+      totalPnlUSD: number;
+      feeUSD: number;
+      fundingFeeUSD: number;
+      arbitrageNum: number;
+      cTime: number;
+      uTime: number;
+    }>;
+  } {
+    const runningMap = new Map<string, any>();
+    for (const b of this.state.activeBots || []) {
+      if (!b?.algoId || b.state !== 'running') continue;
+      runningMap.set(String(b.algoId), {
+        algoId: String(b.algoId),
+        instId: String(b.instId || ''),
+        state: 'running' as const,
+        investedMarginUSD: Number.isFinite(b.investedMarginUSD) ? b.investedMarginUSD : 0,
+        gridProfitUSD: Number.isFinite(b.gridProfitUSD) ? b.gridProfitUSD : 0,
+        floatProfitUSD: Number.isFinite(b.floatProfitUSD) ? b.floatProfitUSD : 0,
+        totalPnlUSD: Number.isFinite(b.totalPnlUSD) ? b.totalPnlUSD : 0,
+        feeUSD: Number.isFinite(b.feeUSD) ? b.feeUSD : 0,
+        fundingFeeUSD: Number.isFinite(b.fundingFeeUSD) ? b.fundingFeeUSD : 0,
+        arbitrageNum: Number.isFinite(b.arbitrageNum) ? b.arbitrageNum : 0,
+        cTime: Number(b.cTime) || 0,
+        uTime: Number(b.uTime) || 0,
+      });
+    }
+    const closedMap = new Map<string, any>();
+    for (const b of this.state.recentClosedBots || []) {
+      if (!b?.algoId || runningMap.has(String(b.algoId))) continue;
+      closedMap.set(String(b.algoId), {
+        algoId: String(b.algoId),
+        instId: String(b.instId || ''),
+        state: 'stopped' as const,
+        investedMarginUSD: Number.isFinite(b.investedMarginUSD) ? b.investedMarginUSD : 0,
+        gridProfitUSD: Number.isFinite(b.gridProfitUSD) ? b.gridProfitUSD : 0,
+        floatProfitUSD: Number.isFinite(b.floatProfitUSD) ? b.floatProfitUSD : 0,
+        totalPnlUSD: Number.isFinite(b.totalPnlUSD) ? b.totalPnlUSD : 0,
+        feeUSD: Number.isFinite(b.feeUSD) ? b.feeUSD : 0,
+        fundingFeeUSD: Number.isFinite(b.fundingFeeUSD) ? b.fundingFeeUSD : 0,
+        arbitrageNum: Number.isFinite(b.arbitrageNum) ? b.arbitrageNum : 0,
+        cTime: Number(b.cTime) || 0,
+        uTime: Number(b.uTime) || 0,
+      });
+    }
+    return {
+      runningBots: Array.from(runningMap.values()),
+      closedBots: Array.from(closedMap.values()),
+    };
+  }
+
   public getStatusSummary(): BtcSignalsStatusSummary {
     const rec = this.state.activeRecommendation;
     const dynBase =

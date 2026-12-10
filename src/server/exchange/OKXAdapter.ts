@@ -351,6 +351,79 @@ interface RpiBookBuffer {
   lastErrorAt?: number;
 }
 
+export interface ExchangeFillsAggregate {
+  realizedPnlUSDT: number;
+  totalFeesUSDT: number;
+  netPnlUSDT: number;
+  fillsCount: number;
+  closingFillsCount: number;
+  totalVolumeUSDT: number;
+  makerVolumeUSDT: number;
+  takerVolumeUSDT: number;
+  recentFills: any[];
+}
+
+export function aggregateExchangeFills(
+  fills: any[],
+  getCtVal: (instId: string) => number,
+  makerFeeRate: number,
+  takerFeeRate: number
+): ExchangeFillsAggregate {
+  let realizedPnl = 0;
+  let totalFees = 0;
+  let closingCount = 0;
+  let makerVolumeUSDT = 0;
+  let takerVolumeUSDT = 0;
+
+  for (const f of fills) {
+    const pnl = parseFloat(f.fillPnl || f.pnl || '0') || 0;
+    const px = parseFloat(f.fillPx || '0') || 0;
+    const sz = Math.abs(parseFloat(f.fillSz || '0') || 0);
+    const instId = String(f.instId || '');
+    const instType = String(f.instType || '').toUpperCase();
+    const isSpot =
+      instType === 'SPOT' ||
+      (instId.length > 0 &&
+        !instId.includes('-SWAP') &&
+        !instId.includes('_UM_XPERP') &&
+        !/-\d{6}$/.test(instId));
+    const ctVal = isSpot ? 1 : Math.max(1e-9, getCtVal(instId) || 1);
+    const notionalUSDT = px * sz * ctVal;
+    const isMaker = String(f.execType || '').toUpperCase() === 'M';
+
+    if (isMaker) {
+      makerVolumeUSDT += notionalUSDT;
+    } else {
+      takerVolumeUSDT += notionalUSDT;
+    }
+
+    const rawFee = Math.abs(parseFloat(f.fee || '0') || 0);
+    const feeCcy = String(f.feeCcy || '').toUpperCase();
+    const feeIsUsdStable =
+      !feeCcy || ['USDT', 'USDC', 'USD', 'BUSD', 'DAI'].includes(feeCcy);
+    const rawFeeUSD = feeIsUsdStable ? rawFee : px > 0 ? rawFee * px : rawFee;
+    const calcFee = notionalUSDT * (isMaker ? makerFeeRate : takerFeeRate);
+    const effectiveFillFee = rawFeeUSD > 0 ? rawFeeUSD : calcFee;
+
+    realizedPnl += pnl;
+    totalFees += effectiveFillFee;
+    if (Math.abs(pnl) > 1e-8) closingCount++;
+  }
+
+  const totalVolumeUSDT = makerVolumeUSDT + takerVolumeUSDT;
+  return {
+    realizedPnlUSDT: parseFloat(realizedPnl.toFixed(4)),
+    totalFeesUSDT: parseFloat(totalFees.toFixed(4)),
+    netPnlUSDT: parseFloat((realizedPnl - totalFees).toFixed(4)),
+    fillsCount: fills.length,
+    closingFillsCount: closingCount,
+    totalVolumeUSDT: parseFloat(totalVolumeUSDT.toFixed(2)),
+    makerVolumeUSDT: parseFloat(makerVolumeUSDT.toFixed(2)),
+    takerVolumeUSDT: parseFloat(takerVolumeUSDT.toFixed(2)),
+    recentFills: fills.slice(0, 200),
+  };
+}
+
 export class OKXAdapter implements IExecutionAdapter {
   private apiKey: string;
   private secretKey: string;
@@ -448,6 +521,9 @@ export class OKXAdapter implements IExecutionAdapter {
   private static readonly KLINES_CACHE_TTL_MS = 20_000;
   private klinesCache = new Map<string, { at: number; klines: any[] }>();
   private lastFillsFetchTime: number = 0;
+  private fillsHistorySyncedAt: number = 0;
+  private cachedFillsMap: Map<string, any> = new Map();
+  private fillsFetchPromise: Promise<typeof this.cachedFillsSummary> | null = null;
   private cachedFillsSummary: {
     realizedPnlUSDT: number;
     totalFeesUSDT: number;
@@ -1244,11 +1320,12 @@ export class OKXAdapter implements IExecutionAdapter {
 
           // 5. Unrealized PnL on open positions (details.upl or accountData.upl)
           let totalUpl = parseFloat(accountData.upl || '0');
-          if (isNaN(totalUpl)) {
-            totalUpl = relevantDetails.reduce((sum, d) => {
-              const v = parseFloat(d.upl || d.isoUpl || '0');
-              return sum + (isNaN(v) ? 0 : v);
-            }, 0);
+          const detailsUpl = relevantDetails.reduce((sum, d) => {
+            const v = parseFloat(d.upl || d.isoUpl || '0');
+            return sum + (isNaN(v) ? 0 : v);
+          }, 0);
+          if (isNaN(totalUpl) || (Math.abs(totalUpl) <= 1e-8 && Math.abs(detailsUpl) > 1e-8)) {
+            totalUpl = detailsUpl;
           }
 
           if (!isNaN(eq) && eq > 0) {
@@ -1441,7 +1518,8 @@ export class OKXAdapter implements IExecutionAdapter {
 
   /**
    * Fetches real executed fills summary from OKX (/api/v5/trade/fills and /api/v5/trade/fills-history)
-   * and calculates exact trade volume (maker/taker) and live fees using the account's OKX fee tier.
+   * with full `after` cursor pagination across FUTURES, SWAP, and SPOT so EVERY account transaction
+   * (manual, OKX native/X-Perp grid bots, AUTO-LIMIT, spot/swap) is included without a 100-fill cutoff.
    */
   public async fetchExchangeFillsSummary(force: boolean = false) {
     if (!this.hasCredentials() || this.credentialsPermanentlyFailed || this.ipWhitelistFailed) {
@@ -1451,91 +1529,126 @@ export class OKXAdapter implements IExecutionAdapter {
     if (!force && now - this.lastFillsFetchTime < 12_000 && this.cachedFillsSummary.fillsCount > 0) {
       return this.cachedFillsSummary;
     }
-    try {
-      // Ensure bulk instruments and fee tier are loaded so ctVal and fee rates are accurate
-      if (this.instrumentFilters.size === 0) {
-        await this.loadAllInstrumentsBulk().catch(() => {});
-      }
-      await this.fetchTradeFeeTier('FUTURES', false).catch(() => {});
-
-      const [recentRes, historyRes] = await Promise.all([
-        this.request('GET', '/api/v5/trade/fills?instType=FUTURES&limit=100', undefined, true).catch(
-          () => ({ code: '-1', data: [] })
-        ),
-        this.request(
-          'GET',
-          '/api/v5/trade/fills-history?instType=FUTURES&limit=100',
-          undefined,
-          true
-        ).catch(() => ({ code: '-1', data: [] })),
-      ]);
-
-      const mergedMap = new Map<string, any>();
-      const pushList = (arr: any[]) => {
-        if (!Array.isArray(arr)) return;
-        for (const item of arr) {
-          const key = String(item.tradeId || item.billId || `${item.ordId}_${item.ts}`);
-          if (!mergedMap.has(key)) {
-            mergedMap.set(key, item);
-          }
-        }
-      };
-      if (recentRes?.code === '0') pushList(recentRes.data);
-      if (historyRes?.code === '0') pushList(historyRes.data);
-
-      const list = Array.from(mergedMap.values()).sort(
-        (a, b) => (parseInt(b.ts || b.fillTime || '0', 10) || 0) - (parseInt(a.ts || a.fillTime || '0', 10) || 0)
-      );
-
-      if (list.length > 0 || recentRes?.code === '0' || historyRes?.code === '0') {
-        let realizedPnl = 0;
-        let totalFees = 0;
-        let closingCount = 0;
-        let makerVolumeUSDT = 0;
-        let takerVolumeUSDT = 0;
-        const { makerFeeRate, takerFeeRate } = this.cachedFeeTier;
-
-        for (const f of list) {
-          const pnl = parseFloat(f.fillPnl || f.pnl || '0') || 0;
-          const px = parseFloat(f.fillPx || '0') || 0;
-          const sz = Math.abs(parseFloat(f.fillSz || '0') || 0);
-          const ctVal = this.getCachedCtVal(f.instId || '');
-          const notionalUSDT = px * sz * ctVal;
-          const isMaker = String(f.execType || '').toUpperCase() === 'M';
-
-          if (isMaker) {
-            makerVolumeUSDT += notionalUSDT;
-          } else {
-            takerVolumeUSDT += notionalUSDT;
-          }
-
-          const rawFee = Math.abs(parseFloat(f.fee || '0') || 0);
-          const calcFee = notionalUSDT * (isMaker ? makerFeeRate : takerFeeRate);
-          const effectiveFillFee = rawFee > 0 ? rawFee : calcFee;
-
-          realizedPnl += pnl;
-          totalFees += effectiveFillFee;
-          if (Math.abs(pnl) > 1e-8) closingCount++;
-        }
-
-        const totalVolumeUSDT = makerVolumeUSDT + takerVolumeUSDT;
-        this.cachedFillsSummary = {
-          realizedPnlUSDT: parseFloat(realizedPnl.toFixed(4)),
-          totalFeesUSDT: parseFloat(totalFees.toFixed(4)),
-          netPnlUSDT: parseFloat((realizedPnl - totalFees).toFixed(4)),
-          fillsCount: list.length,
-          closingFillsCount: closingCount,
-          totalVolumeUSDT: parseFloat(totalVolumeUSDT.toFixed(2)),
-          makerVolumeUSDT: parseFloat(makerVolumeUSDT.toFixed(2)),
-          takerVolumeUSDT: parseFloat(takerVolumeUSDT.toFixed(2)),
-          recentFills: list.slice(0, 50),
-        };
-        this.lastFillsFetchTime = now;
-      }
-    } catch {
-      this.lastFillsFetchTime = now;
+    if (this.fillsFetchPromise) {
+      return this.fillsFetchPromise;
     }
-    return this.cachedFillsSummary;
+
+    this.fillsFetchPromise = (async () => {
+      try {
+        // Ensure bulk instruments and fee tier are loaded so ctVal and fee rates are accurate
+        if (this.instrumentFilters.size === 0) {
+          await this.loadAllInstrumentsBulk().catch(() => {});
+        }
+        await this.fetchTradeFeeTier('FUTURES', false).catch(() => {});
+
+        const instTypes: Array<'FUTURES' | 'SWAP' | 'SPOT'> = ['FUTURES', 'SWAP', 'SPOT'];
+        let anySuccess = false;
+        const hadFullHistorySync = this.fillsHistorySyncedAt > 0;
+        const shouldSyncHistory =
+          force || !hadFullHistorySync || Date.now() - this.fillsHistorySyncedAt > 120_000;
+
+        const paginateEndpoint = async (
+          endpoint: '/api/v5/trade/fills' | '/api/v5/trade/fills-history',
+          instType: 'FUTURES' | 'SWAP' | 'SPOT',
+          maxPages: number,
+          stopOnKnownPage: boolean,
+          delayMs: number
+        ) => {
+          let cursor = '';
+          let prevCursor = '';
+          for (let page = 0; page < maxPages; page++) {
+            const path = `${endpoint}?instType=${instType}&limit=100${
+              cursor ? `&after=${encodeURIComponent(cursor)}` : ''
+            }`;
+            const res = await this.request('GET', path, undefined, true).catch(() => ({
+              code: '-1',
+              data: [],
+            }));
+            if (res?.code !== '0' || !Array.isArray(res.data)) break;
+            anySuccess = true;
+            const rows: any[] = res.data;
+            if (rows.length === 0) break;
+
+            let newInPage = 0;
+            for (const item of rows) {
+              const key = String(item.tradeId || item.billId || `${item.ordId}_${item.ts}`);
+              if (!this.cachedFillsMap.has(key)) {
+                newInPage++;
+              }
+              this.cachedFillsMap.set(key, item);
+            }
+
+            const last = rows[rows.length - 1];
+            const nextCursor = String(last?.billId || '').trim();
+            if (
+              rows.length < 100 ||
+              !nextCursor ||
+              nextCursor === prevCursor ||
+              (stopOnKnownPage && newInPage === 0)
+            ) {
+              break;
+            }
+            prevCursor = cursor;
+            cursor = nextCursor;
+            if (delayMs > 0) {
+              await new Promise((r) => setTimeout(r, delayMs));
+            }
+          }
+        };
+
+        // 1. Recent fills (last 3 days) across FUTURES, SWAP, SPOT
+        for (const instType of instTypes) {
+          await paginateEndpoint(
+            '/api/v5/trade/fills',
+            instType,
+            10,
+            !force && hadFullHistorySync,
+            80
+          );
+        }
+
+        // 2. Archive fills (last 3 months) across FUTURES, SWAP, SPOT
+        if (shouldSyncHistory) {
+          for (const instType of instTypes) {
+            await paginateEndpoint(
+              '/api/v5/trade/fills-history',
+              instType,
+              100,
+              !force && hadFullHistorySync,
+              150
+            );
+          }
+          if (anySuccess) {
+            this.fillsHistorySyncedAt = Date.now();
+          }
+        }
+
+        const list = Array.from(this.cachedFillsMap.values()).sort(
+          (a, b) =>
+            (parseInt(b.ts || b.fillTime || '0', 10) || 0) -
+            (parseInt(a.ts || a.fillTime || '0', 10) || 0)
+        );
+
+        if (list.length > 0 || anySuccess) {
+          const { makerFeeRate, takerFeeRate } = this.cachedFeeTier;
+          const summary = aggregateExchangeFills(
+            list,
+            (instId) => this.getCachedCtVal(instId),
+            makerFeeRate,
+            takerFeeRate
+          );
+          this.cachedFillsSummary = summary;
+          this.lastFillsFetchTime = Date.now();
+        }
+      } catch {
+        this.lastFillsFetchTime = Date.now();
+      } finally {
+        this.fillsFetchPromise = null;
+      }
+      return this.cachedFillsSummary;
+    })();
+
+    return this.fillsFetchPromise;
   }
 
   public getCachedExchangeFillsSummary() {
@@ -2144,8 +2257,20 @@ export class OKXAdapter implements IExecutionAdapter {
 
   public getCachedCtVal(symbol: string): number {
     const instId = this.normalizeSymbol(symbol);
-    const filter = this.instrumentFilters.get(instId) || this.instrumentFilters.get(symbol);
-    return filter?.ctVal && filter.ctVal > 0 ? filter.ctVal : 1;
+    const exact = this.instrumentFilters.get(instId) || this.instrumentFilters.get(symbol);
+    if (exact?.ctVal && exact.ctVal > 0) return exact.ctVal;
+    // Fallback for expired/rotated dated futures (e.g. BTC-USD_UM_XPERP-310404 -> live BTC-USD_UM_XPERP-*)
+    const upper = String(symbol || instId || '').trim().toUpperCase();
+    const xperpMarker = upper.indexOf('_UM_XPERP-');
+    if (xperpMarker > 0) {
+      const familyPrefix = upper.slice(0, xperpMarker + '_UM_XPERP-'.length);
+      for (const [k, v] of this.instrumentFilters.entries()) {
+        if (k.toUpperCase().startsWith(familyPrefix) && v?.ctVal && v.ctVal > 0) {
+          return v.ctVal;
+        }
+      }
+    }
+    return 1;
   }
 
   /**

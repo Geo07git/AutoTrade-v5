@@ -1477,7 +1477,7 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
           </div>
           <div
             className="bg-black border border-zinc-800 px-2 py-1 rounded"
-            title="Marja înghețată efectiv pe OKX în ordinele limită active vs. bugetul total alocat boților activi"
+            title="Marja înghețată efectiv pe OKX vs. bugetul total alocat tuturor boților activi (BTC / ETH / ZEC / TOP 24H + AUTO-LIMIT)"
           >
             <span className="text-zinc-500 text-[9px] sm:text-[10px] block truncate">
               {execMode === 'LIVE' ? 'BLOCAT OKX / BUGET' : 'ÎN GRILE'}
@@ -1496,7 +1496,7 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
           <div
             onClick={() => setShowFeeCalculatorModal(true)}
             className="bg-black border border-zinc-800 hover:border-amber-500/60 px-2 py-1 rounded cursor-pointer transition-colors"
-            title="Click pentru Calculatorul Live de Comisioane & Volum OKX (GET /api/v5/account/trade-fee)"
+            title="Profit realizat și comisioane OKX din toate execuțiile (FUTURES, SWAP, SPOT · inclusiv boții BTC/ETH/ZEC/TOP 24H și AUTO-LIMIT). Click pentru calculator."
           >
             <span className="text-zinc-500 text-[9px] sm:text-[10px] block truncate">
               PROFIT REALIZAT • {feeTierInfo?.level || 'Lv1'}
@@ -1517,7 +1517,7 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
           </div>
           <div
             className="bg-black border border-zinc-800 px-2 py-1 rounded"
-            title="PnL Net Total = Profit Realizat - Comisioane OKX + Floating PnL (UPL)"
+            title="PnL Net Cont = Profit Realizat OKX (toate execuțiile) - Comisioane OKX + UPL (inclusiv poziții deschise BTC/ETH/ZEC/TOP 24H și AUTO-LIMIT)"
           >
             <span className="text-zinc-500 text-[9px] sm:text-[10px] block truncate">PNL NET CONT</span>
             <span
