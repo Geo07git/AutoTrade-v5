@@ -29,6 +29,7 @@ import {
   computeDynamicBtcGridRange,
   computeDynamicGridRangeForAsset,
   computeOptimalXPerpSizing,
+  computeProgressiveBreakEvenFloorPct,
   evaluateRecommendedBotType,
   evaluateTrailingRecommendation,
   evaluateWithdrawProfitAdvisory,
@@ -4295,6 +4296,189 @@ test('Auto-Protecție TB5: custom Break-Even thresholds (1.5% arm / 0.3% floor) 
     floatProfit = '-0.27';
     await monitor.syncMonitoredBots();
     eq(stopLog.length, 1, 'triggers Break-Even close at custom +0.3% floor');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Auto-Protecție TB5: progressive Profit-Lock matches linear ratchet formula, stays monotonic, and hands over smoothly to Trailing TP', async () => {
+  // 1. Verify exact mathematical points for A=1.5%, F=0.3%, T=7.5%, D=0.5pp
+  const expectedPoints: Array<[number, number]> = [
+    [1.5, 0.3],
+    [2.5, 1.42],
+    [3.5, 2.53],
+    [4.5, 3.65],
+    [5.5, 4.77],
+    [6.5, 5.88],
+    [7.0, 6.44],
+    [7.5, 7.0],
+  ];
+  for (const [peak, expected] of expectedPoints) {
+    const actual = computeProgressiveBreakEvenFloorPct({
+      peakNetPct: peak,
+      activatePct: 1.5,
+      baseFloorPct: 0.3,
+      trailingEnabled: true,
+      trailingInitialTpPct: 7.5,
+      trailingPullbackPp: 0.5,
+    });
+    eq(actual, expected, `L(${peak}) === ${expected}`);
+  }
+  // Guards: Trailing OFF or T - D <= F keeps base floor
+  eq(
+    computeProgressiveBreakEvenFloorPct({
+      peakNetPct: 5.0,
+      activatePct: 1.5,
+      baseFloorPct: 0.3,
+      trailingEnabled: false,
+      trailingInitialTpPct: 7.5,
+      trailingPullbackPp: 0.5,
+    }),
+    0.3,
+    'keeps base floor when Trailing TP is disabled'
+  );
+  eq(
+    computeProgressiveBreakEvenFloorPct({
+      peakNetPct: 1.4,
+      activatePct: 1.0,
+      baseFloorPct: 0.6,
+      trailingEnabled: true,
+      trailingInitialTpPct: 1.5,
+      trailingPullbackPp: 1.0, // T - D = 0.5 <= F (0.6)
+    }),
+    0.6,
+    'keeps base floor when T - D <= F'
+  );
+
+  // 2. End-to-end monitor behavior (invested=$20, exitCostBufferPct=0.15%)
+  const dir = makeTempDir();
+  try {
+    let algoId = '4160000000000000011';
+    let botState: 'running' | 'stopped' = 'running';
+    let totalPnl = '0.93'; // 4.65% gross - 0.15% = +4.50% net
+    let gridProfit = '0.93';
+    let floatProfit = '0.0';
+    const stopLog: string[] = [];
+
+    const makeRaw = () => ({
+      algoId,
+      instId: 'ZEC-USD_UM_XPERP-310530',
+      direction: 'long',
+      state: botState,
+      last: '800',
+      minPx: '780',
+      maxPx: '840',
+      gridNum: '10',
+      lever: '5',
+      actualLever: '2.0',
+      investment: '20',
+      investmentCcy: 'USDC',
+      liqPx: '435.3',
+      tpRatio: '0.225',
+      slRatio: '0.025',
+      totalPnl,
+      gridProfit,
+      floatProfit,
+      fee: '0',
+      fundingFee: '0',
+      arbitrageNum: '3',
+      cTime: String(Date.now() - 1800_000),
+      uTime: String(Date.now()),
+    });
+
+    const monitor = new BtcXPerpSignalMonitor(
+      {
+        hasCredentials: () => true,
+        isCredentialsPermanentlyFailed: () => false,
+        resolveLiveInstrumentId: async () => 'ZEC-USD_UM_XPERP-310530',
+        getKlines: async () => [],
+        getTickerPrice: async () => 800,
+        fetchMarketIntelligenceExtras: async () => ({
+          openInterestUSD: 15_000_000,
+          fundingRatePct: 0.01,
+          nextFundingRatePct: 0.01,
+          orderBookImbalance: 0,
+          orderBookDepthUSD: 300_000,
+          spreadBps: 2,
+        }),
+        getNativeContractGridBots: async (mode) =>
+          mode === 'pending' && botState === 'running' ? [makeRaw()] : [],
+        getNativeContractGridDetails: async () => makeRaw(),
+      },
+      {
+        asset: 'ZEC',
+        dataDir: dir,
+        trailingControlPort: {
+          amendNativeContractGrid: async () => true,
+          stopNativeContractGrid: async (p) => {
+            stopLog.push(p.algoId);
+            botState = 'stopped';
+            return true;
+          },
+          closeNativeContractGridPosition: async () => true,
+          getTakerFeeRate: () => 0.0005,
+        },
+      }
+    );
+
+    monitor.updateConfig({
+      autoManagement: {
+        ...DEFAULT_AUTO_MANAGEMENT_CONFIG,
+        autoBreakEvenLock: true,
+        breakEvenActivatePct: 1.5,
+        breakEvenFloorPct: 0.3,
+      },
+    });
+
+    await monitor.syncMonitoredBots();
+    await monitor.configureBotTrailingTp({
+      algoId,
+      enabled: true,
+      initialTpPct: 7.5,
+      pullbackPp: 0.5,
+      reserveTpPct: 22.5,
+    });
+
+    // At +4.50% net -> Peak 4.50%, progressive floor = +3.65%
+    const sPeak = await monitor.syncMonitoredBots();
+    eq(sPeak.activeBots[0].autoProtection?.breakEvenArmed, true, 'arms BE + Profit-Lock');
+    eq(sPeak.activeBots[0].autoProtection?.breakEvenPeakPct, 4.5, 'records Peak +4.50%');
+    eq(sPeak.activeBots[0].autoProtection?.breakEvenFloorPct, 3.65, 'locks progressive floor at +3.65%');
+
+    // Pullback to +4.00% net (4.15% gross) -> monotonic: Peak stays 4.50%, floor stays 3.65%, no close
+    totalPnl = '0.83';
+    floatProfit = '-0.10';
+    const sPullback = await monitor.syncMonitoredBots();
+    eq(sPullback.activeBots[0].autoProtection?.breakEvenPeakPct, 4.5, 'Peak stays monotonic on pullback');
+    eq(sPullback.activeBots[0].autoProtection?.breakEvenFloorPct, 3.65, 'floor never decreases on pullback');
+    eq(stopLog.length, 0, 'stays running above +3.65% floor');
+
+    // Drop to +3.60% net (3.75% gross) -> triggers Profit-Lock close
+    totalPnl = '0.75';
+    floatProfit = '-0.18';
+    await (monitor as any).runTrailingFastCheck();
+    eq(stopLog.length, 1, 'closes immediately via 6s loop when net drops to +3.60% <= +3.65%');
+
+    // Bot #2: climbs to +7.60% net (7.75% gross) -> seamless handover to Trailing TP (no duplicate close)
+    algoId = '4160000000000000012';
+    botState = 'running';
+    totalPnl = '0.20';
+    gridProfit = '0.20';
+    floatProfit = '0.0';
+    await monitor.syncMonitoredBots();
+    await monitor.configureBotTrailingTp({
+      algoId,
+      enabled: true,
+      initialTpPct: 7.5,
+      pullbackPp: 0.5,
+      reserveTpPct: 22.5,
+    });
+    totalPnl = '1.55'; // 7.75% gross - 0.15% = +7.60% net >= 7.5%
+    gridProfit = '1.55';
+    const sHandover = await monitor.syncMonitoredBots();
+    eq(sHandover.activeBots[0].trailingTp?.status, 'ARMED', 'Trailing TP arms at >= +7.5%');
+    eq(sHandover.activeBots[0].trailingTp?.floorPnlPct, 7.1, 'Trailing TP takes over with 0.5pp pullback (+7.10%)');
+    eq(stopLog.length, 1, 'zero duplicate close during Stage 2 -> Stage 3 handover');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

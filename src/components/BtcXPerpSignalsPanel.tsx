@@ -2155,7 +2155,10 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                                     }
                                   >
                                     {bot.autoProtection.breakEvenArmed
-                                      ? `Armat (prag +${beFloorPct.toFixed(1)}%)`
+                                      ? bot.autoProtection.breakEvenPeakPct &&
+                                        beFloorPct > (autoCfg?.breakEvenFloorPct ?? 0.5) + 0.01
+                                        ? `Profit-Lock (Peak +${bot.autoProtection.breakEvenPeakPct.toFixed(2)}% → prag +${beFloorPct.toFixed(2)}%)`
+                                        : `Armat (prag +${beFloorPct.toFixed(2)}%)`
                                       : beEnabled
                                       ? `În așteptare (≥ +${beActivatePct.toFixed(1)}% net)`
                                       : 'Dezactivat (Setări)'}
@@ -4416,9 +4419,9 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                   <div className="bg-black/60 border border-zinc-800 rounded px-3 py-2 space-y-2">
                     <label className="flex items-center justify-between gap-2 cursor-pointer">
                       <div>
-                        <div className="text-zinc-200 font-semibold">Auto Break-Even Lock</div>
+                        <div className="text-zinc-200 font-semibold">Auto Break-Even &amp; Profit-Lock</div>
                         <div className="text-[10px] text-zinc-400">
-                          Armează la +{auto?.breakEvenActivatePct ?? 2.5}% net, protejează minim +{auto?.breakEvenFloorPct ?? 0.5}%
+                          Armează la +{auto?.breakEvenActivatePct ?? 2.5}% net (prag +{auto?.breakEvenFloorPct ?? 0.5}%), apoi urcă liniar spre Trailing TP
                         </div>
                       </div>
                       <input

@@ -2274,6 +2274,7 @@ export interface BtcMonitoredBot {
 export interface XPerpBotAutoProtectionState {
   algoId: string;
   breakEvenArmed: boolean;
+  breakEvenPeakPct?: number | null;
   breakEvenFloorPct: number | null;
   adaptiveSlTightened: boolean;
   adaptiveSlRatioPct?: number;
