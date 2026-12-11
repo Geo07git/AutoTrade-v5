@@ -4207,6 +4207,99 @@ test('Auto-Protecție TB5: fast-loop triggers Break-Even close and SL Adaptiv re
   }
 });
 
+test('Auto-Protecție TB5: custom Break-Even thresholds (1.5% arm / 0.3% floor) arm and trigger accurately', async () => {
+  const dir = makeTempDir();
+  try {
+    let botState: 'running' | 'stopped' = 'running';
+    let totalPnl = '0.35'; // +1.75% gross (~+1.60% net >= 1.5%) on $20
+    let gridProfit = '0.35';
+    let floatProfit = '0.0';
+    const stopLog: string[] = [];
+
+    const makeRaw = () => ({
+      algoId: '4160000000000000009',
+      instId: 'ZEC-USD_UM_XPERP-310530',
+      direction: 'long',
+      state: botState,
+      last: '800',
+      minPx: '780',
+      maxPx: '840',
+      gridNum: '10',
+      lever: '5',
+      actualLever: '2.0',
+      investment: '20',
+      investmentCcy: 'USDC',
+      liqPx: '435.3',
+      tpRatio: '0.05',
+      slRatio: '0.025',
+      totalPnl,
+      gridProfit,
+      floatProfit,
+      fee: '0',
+      fundingFee: '0',
+      arbitrageNum: '1',
+      cTime: String(Date.now() - 1800_000),
+      uTime: String(Date.now()),
+    });
+
+    const monitor = new BtcXPerpSignalMonitor(
+      {
+        hasCredentials: () => true,
+        isCredentialsPermanentlyFailed: () => false,
+        resolveLiveInstrumentId: async () => 'ZEC-USD_UM_XPERP-310530',
+        getKlines: async () => [],
+        getTickerPrice: async () => 800,
+        fetchMarketIntelligenceExtras: async () => ({
+          openInterestUSD: 15_000_000,
+          fundingRatePct: 0.01,
+          nextFundingRatePct: 0.01,
+          orderBookImbalance: 0,
+          orderBookDepthUSD: 300_000,
+          spreadBps: 2,
+        }),
+        getNativeContractGridBots: async (mode) =>
+          mode === 'pending' && botState === 'running' ? [makeRaw()] : [],
+        getNativeContractGridDetails: async () => makeRaw(),
+      },
+      {
+        asset: 'ZEC',
+        dataDir: dir,
+        trailingControlPort: {
+          amendNativeContractGrid: async () => true,
+          stopNativeContractGrid: async (p) => {
+            stopLog.push(p.algoId);
+            botState = 'stopped';
+            return true;
+          },
+          closeNativeContractGridPosition: async () => true,
+          getTakerFeeRate: () => 0.0005,
+        },
+      }
+    );
+
+    monitor.updateConfig({
+      autoManagement: {
+        ...DEFAULT_AUTO_MANAGEMENT_CONFIG,
+        autoBreakEvenLock: true,
+        breakEvenActivatePct: 1.5,
+        breakEvenFloorPct: 0.3,
+      },
+    });
+
+    const sArm = await monitor.syncMonitoredBots();
+    eq(sArm.activeBots[0].autoProtection?.breakEvenArmed, true, 'arms Break-Even at custom +1.5% threshold');
+    eq(sArm.activeBots[0].autoProtection?.breakEvenFloorPct, 0.3, 'stores custom +0.3% floor');
+
+    // Drop to +0.25% net (0.40% gross - 0.15% exit buffer <= 0.30%)
+    totalPnl = '0.08';
+    floatProfit = '-0.27';
+    await monitor.syncMonitoredBots();
+    eq(stopLog.length, 1, 'triggers Break-Even close at custom +0.3% floor');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

@@ -238,6 +238,8 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
   const [savingBotControlAlgoId, setSavingBotControlAlgoId] = useState<string | null>(null);
   const [confirmStopAlgoId, setConfirmStopAlgoId] = useState<string | null>(null);
   const [selectedClosedBot, setSelectedClosedBot] = useState<BtcMonitoredBot | null>(null);
+  const [beActivateInput, setBeActivateInput] = useState<string>('2.5');
+  const [beFloorInput, setBeFloorInput] = useState<string>('0.5');
 
   const status = statusByAsset[selectedAsset] || null;
   const effectiveSelectedSum =
@@ -352,6 +354,14 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
       setLiveLeverageInput(String(rpiConfig.liveLeverage));
     }
   }, [rpiConfig?.liveMarginUSDT, rpiConfig?.liveLeverage]);
+
+  useEffect(() => {
+    const auto = status?.config?.autoManagement;
+    if (auto) {
+      setBeActivateInput(String(auto.breakEvenActivatePct ?? 2.5));
+      setBeFloorInput(String(auto.breakEvenFloorPct ?? 0.5));
+    }
+  }, [status?.config?.autoManagement?.breakEvenActivatePct, status?.config?.autoManagement?.breakEvenFloorPct]);
 
   const handleSelectAsset = (asset: XPerpAssetKey) => {
     if (asset === selectedAsset) return;
@@ -499,7 +509,27 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
       const data = await res.json();
       applyServerOverview(data);
       if (data?.success && data.status) {
-        setStatusByAsset((prev) => ({ ...prev, [targetAsset]: data.status }));
+        const savedAuto = data.config?.autoManagement || data.status?.config?.autoManagement;
+        setStatusByAsset((prev) => {
+          const next: Partial<Record<XPerpAssetKey, BtcSignalsFullStatus>> = {
+            ...prev,
+            [targetAsset]: data.status,
+          };
+          if (patch.autoManagement && savedAuto) {
+            (['BTC', 'ETH', 'ZEC', 'TOP_MOVER'] as XPerpAssetKey[]).forEach((k) => {
+              if (k !== targetAsset && next[k]) {
+                next[k] = {
+                  ...next[k]!,
+                  config: {
+                    ...next[k]!.config,
+                    autoManagement: savedAuto,
+                  },
+                };
+              }
+            });
+          }
+          return next;
+        });
         onNotify({ type: 'success', text: `Preferințele ${targetAsset} / Automatizare au fost salvate.` });
         onRefreshParent?.();
       } else {
@@ -4383,25 +4413,111 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                     />
                   </label>
 
-                  <label className="flex items-center justify-between gap-2 bg-black/60 border border-zinc-800 rounded px-3 py-2 cursor-pointer">
-                    <div>
-                      <div className="text-zinc-200 font-semibold">Auto Break-Even Lock</div>
-                      <div className="text-[10px] text-zinc-400">
-                        După +{auto?.breakEvenActivatePct ?? 2.5}% net, protejează minim +{auto?.breakEvenFloorPct ?? 0.5}%
+                  <div className="bg-black/60 border border-zinc-800 rounded px-3 py-2 space-y-2">
+                    <label className="flex items-center justify-between gap-2 cursor-pointer">
+                      <div>
+                        <div className="text-zinc-200 font-semibold">Auto Break-Even Lock</div>
+                        <div className="text-[10px] text-zinc-400">
+                          Armează la +{auto?.breakEvenActivatePct ?? 2.5}% net, protejează minim +{auto?.breakEvenFloorPct ?? 0.5}%
+                        </div>
                       </div>
+                      <input
+                        type="checkbox"
+                        checked={Boolean(auto?.autoBreakEvenLock)}
+                        disabled={isSavingConfig}
+                        onChange={(e) =>
+                          void handleUpdateConfig({
+                            autoManagement: { autoBreakEvenLock: e.target.checked },
+                          })
+                        }
+                        className="accent-cyan-400 w-4 h-4 cursor-pointer"
+                      />
+                    </label>
+                    <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-zinc-800/80 text-[10px] font-mono">
+                      <label className="flex items-center gap-1 bg-zinc-950 border border-zinc-800 rounded px-1.5 py-0.5">
+                        <span className="text-zinc-400">Armare +%</span>
+                        <input
+                          type="number"
+                          step="0.1"
+                          min={0.5}
+                          max={50}
+                          value={beActivateInput}
+                          onChange={(e) => setBeActivateInput(e.target.value)}
+                          className="w-11 bg-transparent text-cyan-300 font-bold text-right focus:outline-none"
+                        />
+                      </label>
+                      <label className="flex items-center gap-1 bg-zinc-950 border border-zinc-800 rounded px-1.5 py-0.5">
+                        <span className="text-zinc-400">Prag +%</span>
+                        <input
+                          type="number"
+                          step="0.1"
+                          min={0.1}
+                          max={49.9}
+                          value={beFloorInput}
+                          onChange={(e) => setBeFloorInput(e.target.value)}
+                          className="w-11 bg-transparent text-emerald-300 font-bold text-right focus:outline-none"
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        disabled={isSavingConfig}
+                        onClick={() => {
+                          const act = Number(beActivateInput);
+                          const flr = Number(beFloorInput);
+                          if (!Number.isFinite(act) || act < 0.5 || act > 50) {
+                            onNotify({ type: 'error', text: 'Pragul de armare Break-Even trebuie să fie între 0.5% și 50%.' });
+                            return;
+                          }
+                          if (!Number.isFinite(flr) || flr < 0.1 || flr >= act) {
+                            onNotify({
+                              type: 'error',
+                              text: `Pragul minim protejat trebuie să fie ≥ 0.1% și strict sub armare (${act}%).`,
+                            });
+                            return;
+                          }
+                          void handleUpdateConfig({
+                            autoManagement: {
+                              breakEvenActivatePct: Number(act.toFixed(2)),
+                              breakEvenFloorPct: Number(flr.toFixed(2)),
+                            },
+                          });
+                        }}
+                        className="px-2 py-0.5 rounded bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 text-cyan-200 font-bold cursor-pointer disabled:opacity-40"
+                      >
+                        Salvează
+                      </button>
+                      <span className="text-zinc-600">|</span>
+                      {[
+                        { act: 1.5, flr: 0.3 },
+                        { act: 2.0, flr: 0.4 },
+                        { act: 2.5, flr: 0.5 },
+                      ].map((preset) => (
+                        <button
+                          key={preset.act}
+                          type="button"
+                          disabled={isSavingConfig}
+                          onClick={() => {
+                            setBeActivateInput(String(preset.act));
+                            setBeFloorInput(String(preset.flr));
+                            void handleUpdateConfig({
+                              autoManagement: {
+                                breakEvenActivatePct: preset.act,
+                                breakEvenFloorPct: preset.flr,
+                              },
+                            });
+                          }}
+                          className={`px-1.5 py-0.5 rounded border cursor-pointer disabled:opacity-40 ${
+                            Math.abs((auto?.breakEvenActivatePct ?? 2.5) - preset.act) < 0.01
+                              ? 'bg-cyan-500/20 border-cyan-500/50 text-cyan-200 font-bold'
+                              : 'bg-zinc-950 hover:bg-zinc-900 border-zinc-800 text-zinc-400'
+                          }`}
+                          title={`Armare +${preset.act}% net -> protejează +${preset.flr}%`}
+                        >
+                          {preset.act}%
+                        </button>
+                      ))}
                     </div>
-                    <input
-                      type="checkbox"
-                      checked={Boolean(auto?.autoBreakEvenLock)}
-                      disabled={isSavingConfig}
-                      onChange={(e) =>
-                        void handleUpdateConfig({
-                          autoManagement: { autoBreakEvenLock: e.target.checked },
-                        })
-                      }
-                      className="accent-cyan-400 w-4 h-4 cursor-pointer"
-                    />
-                  </label>
+                  </div>
 
                   <label className="flex items-center justify-between gap-2 bg-black/60 border border-zinc-800 rounded px-3 py-2 cursor-pointer">
                     <div>
