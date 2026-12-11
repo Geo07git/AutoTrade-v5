@@ -15,6 +15,9 @@ import {
   XPerpMarketRegime,
   XPerpMarketRegimeAssessment,
   XPerpPortfolioRiskSnapshot,
+  XPerpPostMortemCheck,
+  XPerpPostMortemExitBucket,
+  XPerpPostMortemSummary,
   XPerpPreTradeUnitEconomics,
   XPerpSessionLabel,
   XPerpSlStressTestResult,
@@ -1494,6 +1497,114 @@ export function computeAttributionSummary(
     );
   }
 
+  const trackedPm = records.filter((r) => Boolean(r.postMortem));
+  let postMortemStats: XPerpPostMortemSummary | undefined;
+  if (trackedPm.length > 0) {
+    const bucketMap = new Map<XPerpPostMortemCheck['exitType'], XPerpAttributionRecord[]>();
+    let totalEvaluated = 0;
+    let savedProfitCount = 0;
+    let exitedEarlyCount = 0;
+    let neutralCount = 0;
+
+    for (const r of trackedPm) {
+      const pm = r.postMortem!;
+      const arr = bucketMap.get(pm.exitType) || [];
+      arr.push(r);
+      bucketMap.set(pm.exitType, arr);
+
+      const finalVerdict = pm.eval1hVerdict || pm.eval15mVerdict;
+      if (finalVerdict) {
+        totalEvaluated++;
+        if (finalVerdict === 'SAVED_PROFIT') savedProfitCount++;
+        else if (finalVerdict === 'EXITED_EARLY') exitedEarlyCount++;
+        else neutralCount++;
+      }
+    }
+
+    const exitTypesOrder: XPerpPostMortemCheck['exitType'][] = [
+      'TRAILING_TP',
+      'PROFIT_LOCK',
+      'BREAK_EVEN',
+      'EMERGENCY_EXIT',
+    ];
+    const byExitType: XPerpPostMortemExitBucket[] = [];
+    for (const exitType of exitTypesOrder) {
+      const items = bucketMap.get(exitType);
+      if (!items || items.length === 0) continue;
+      let evalCnt = 0;
+      let savedCnt = 0;
+      let earlyCnt = 0;
+      let neuCnt = 0;
+      const moves15m: number[] = [];
+      const moves1h: number[] = [];
+      for (const r of items) {
+        const pm = r.postMortem!;
+        if (typeof pm.eval15mMovePct === 'number') moves15m.push(pm.eval15mMovePct);
+        if (typeof pm.eval1hMovePct === 'number') moves1h.push(pm.eval1hMovePct);
+        const fv = pm.eval1hVerdict || pm.eval15mVerdict;
+        if (fv) {
+          evalCnt++;
+          if (fv === 'SAVED_PROFIT') savedCnt++;
+          else if (fv === 'EXITED_EARLY') earlyCnt++;
+          else neuCnt++;
+        }
+      }
+      byExitType.push({
+        exitType,
+        totalCount: items.length,
+        evaluatedCount: evalCnt,
+        savedProfitCount: savedCnt,
+        exitedEarlyCount: earlyCnt,
+        neutralCount: neuCnt,
+        savedProfitPct: evalCnt > 0 ? round2((savedCnt / evalCnt) * 100) : 0,
+        exitedEarlyPct: evalCnt > 0 ? round2((earlyCnt / evalCnt) * 100) : 0,
+        avgNetPnlPct: round2(
+          items.reduce((s, r) => s + (r.totalPnlPct || 0), 0) / items.length
+        ),
+        avgMove15mPct:
+          moves15m.length > 0
+            ? round2(moves15m.reduce((s, m) => s + m, 0) / moves15m.length)
+            : null,
+        avgMove1hPct:
+          moves1h.length > 0
+            ? round2(moves1h.reduce((s, m) => s + m, 0) / moves1h.length)
+            : null,
+      });
+    }
+
+    const exitLabels: Record<XPerpPostMortemCheck['exitType'], string> = {
+      TRAILING_TP: 'Trailing TP',
+      PROFIT_LOCK: 'Profit-Lock',
+      BREAK_EVEN: 'Break-Even',
+      EMERGENCY_EXIT: 'Ieșire Urgență',
+    };
+    for (const b of byExitType) {
+      if (b.evaluatedCount >= 3 && b.exitedEarlyPct >= 55) {
+        insights.push(
+          `Calibrare Post-Mortem [${exitLabels[b.exitType]}]: ${b.exitedEarlyPct.toFixed(0)}% din ${b.evaluatedCount} ieșiri au fost prea devreme (merită lărgită retragerea/pragul).`
+        );
+      } else if (b.evaluatedCount >= 3 && b.savedProfitPct >= 60) {
+        insights.push(
+          `Calibrare Post-Mortem [${exitLabels[b.exitType]}]: ${b.savedProfitPct.toFixed(0)}% din ${b.evaluatedCount} ieșiri au salvat profit înainte de întoarcere.`
+        );
+      }
+    }
+
+    postMortemStats = {
+      totalTracked: trackedPm.length,
+      totalEvaluated,
+      pendingCount: Math.max(0, trackedPm.length - totalEvaluated),
+      savedProfitCount,
+      exitedEarlyCount,
+      neutralCount,
+      savedProfitPct:
+        totalEvaluated > 0 ? round2((savedProfitCount / totalEvaluated) * 100) : 0,
+      exitedEarlyPct:
+        totalEvaluated > 0 ? round2((exitedEarlyCount / totalEvaluated) * 100) : 0,
+      byExitType,
+    };
+  }
+
   return {
     totalClosedBots,
     attributedBotsCount,
@@ -1512,5 +1623,6 @@ export function computeAttributionSummary(
     byMarketRegime,
     byVolatilityRegime,
     insights,
+    postMortemStats,
   };
 }

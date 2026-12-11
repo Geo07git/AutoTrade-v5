@@ -30,6 +30,8 @@ import {
   XPerpDirectionalGridCalculation,
   XPerpInventoryAdvisoryState,
   XPerpLiveEligibilityStatus,
+  XPerpPostMortemCheck,
+  XPerpPostMortemVerdict,
   XPerpTrailingRecommendation,
   XPerpTrailingTpState,
   XPerpTrailingTpStatus,
@@ -318,10 +320,20 @@ export function sanitizeAutoManagementConfig(
   };
 }
 
+export function isAdverseOutOfBand(
+  bot: Pick<BtcMonitoredBot, 'direction' | 'limitStatus'>
+): boolean {
+  if (bot.direction === 'long') return bot.limitStatus === 'OUT_LOW';
+  if (bot.direction === 'short') return bot.limitStatus === 'OUT_HIGH';
+  return bot.limitStatus === 'OUT_LOW' || bot.limitStatus === 'OUT_HIGH';
+}
+
 /**
  * Linear progressive profit-lock ratchet between Break-Even activation (A, baseFloor F)
  * and Trailing TP activation (T, initial trailing floor T - D).
- * Formula: L(P) = F + ((P - A) / (T - A)) * (T - D - F) for A <= P < T.
+ * Normal formula: L(P) = F + ((P - A) / (T - A)) * (T - D - F) for A <= P < T.
+ * Accelerated mode (adverse breakout + IPI >= 55): reduces allowed pullback from Peak by 50%,
+ * i.e. L_accel(P) = P - 0.5 * (P - L_normal(P)) = 0.5 * (P + L_normal(P)).
  */
 export function computeProgressiveBreakEvenFloorPct(params: {
   peakNetPct: number;
@@ -330,6 +342,7 @@ export function computeProgressiveBreakEvenFloorPct(params: {
   trailingInitialTpPct?: number;
   trailingPullbackPp?: number;
   trailingEnabled?: boolean;
+  acceleratedMode?: boolean;
 }): number {
   const {
     peakNetPct,
@@ -338,20 +351,65 @@ export function computeProgressiveBreakEvenFloorPct(params: {
     trailingInitialTpPct,
     trailingPullbackPp,
     trailingEnabled,
+    acceleratedMode,
   } = params;
   const F = baseFloorPct;
-  if (!trailingEnabled || trailingInitialTpPct === undefined || trailingPullbackPp === undefined) {
-    return Number(F.toFixed(2));
-  }
   const A = activatePct;
-  const T = trailingInitialTpPct;
-  const D = trailingPullbackPp;
-  if (!(T > A) || !(T - D > F) || peakNetPct <= A) {
-    return Number(F.toFixed(2));
+  let normalFloor = F;
+  if (
+    trailingEnabled &&
+    trailingInitialTpPct !== undefined &&
+    trailingPullbackPp !== undefined
+  ) {
+    const T = trailingInitialTpPct;
+    const D = trailingPullbackPp;
+    if (T > A && T - D > F && peakNetPct > A) {
+      const clampedPeak = Math.min(peakNetPct, T);
+      normalFloor = Math.max(F, F + ((clampedPeak - A) / (T - A)) * (T - D - F));
+    }
   }
-  const clampedPeak = Math.min(peakNetPct, T);
-  const raw = F + ((clampedPeak - A) / (T - A)) * (T - D - F);
-  return Number(Math.max(F, raw).toFixed(2));
+  if (acceleratedMode && peakNetPct > normalFloor) {
+    const accelFloor = peakNetPct - 0.5 * (peakNetPct - normalFloor);
+    return Number(Math.max(F, accelFloor).toFixed(2));
+  }
+  return Number(Math.max(F, normalFloor).toFixed(2));
+}
+
+export function detectPostMortemExitType(
+  closeReasonLabel?: string
+): XPerpPostMortemCheck['exitType'] | null {
+  if (!closeReasonLabel) return null;
+  if (closeReasonLabel.includes('Trailing TP declanșat')) return 'TRAILING_TP';
+  if (closeReasonLabel.includes('Profit-Lock')) return 'PROFIT_LOCK';
+  if (closeReasonLabel.includes('Break-Even declanșat')) return 'BREAK_EVEN';
+  if (closeReasonLabel.includes('Ieșire de urgență')) return 'EMERGENCY_EXIT';
+  return null;
+}
+
+export function classifyPostMortemMove(params: {
+  direction: BtcMonitoredBotDirection;
+  exitPrice: number;
+  marketPrice: number;
+}): { movePct: number; verdict: XPerpPostMortemVerdict } {
+  const { direction, exitPrice, marketPrice } = params;
+  if (!(exitPrice > 0) || !(marketPrice > 0)) {
+    return { movePct: 0, verdict: 'NEUTRAL' };
+  }
+  const movePct = Number((((marketPrice - exitPrice) / exitPrice) * 100).toFixed(2));
+  if (direction === 'long') {
+    if (movePct <= -0.35) return { movePct, verdict: 'SAVED_PROFIT' };
+    if (movePct >= 0.5) return { movePct, verdict: 'EXITED_EARLY' };
+    return { movePct, verdict: 'NEUTRAL' };
+  }
+  if (direction === 'short') {
+    if (movePct >= 0.35) return { movePct, verdict: 'SAVED_PROFIT' };
+    if (movePct <= -0.5) return { movePct, verdict: 'EXITED_EARLY' };
+    return { movePct, verdict: 'NEUTRAL' };
+  }
+  const absMove = Math.abs(movePct);
+  if (absMove >= 0.75) return { movePct, verdict: 'SAVED_PROFIT' };
+  if (absMove <= 0.35) return { movePct, verdict: 'EXITED_EARLY' };
+  return { movePct, verdict: 'NEUTRAL' };
 }
 
 export const DEFAULT_BTC_SIGNALS_CONFIG: BtcSignalsConfig = {
@@ -3124,7 +3182,8 @@ export class BtcXPerpSignalMonitor {
         } else if (
           protectState?.lastAutoAction &&
           (protectState.lastAutoAction.includes('Break-Even declanșat') ||
-            protectState.lastAutoAction.includes('Profit-Lock declanșat'))
+            (protectState.lastAutoAction.includes('Profit-Lock') &&
+              protectState.lastAutoAction.includes('declanșat')))
         ) {
           closeReasonLabel = protectState.lastAutoAction;
         } else if (protectState?.lastAutoAction && protectState.lastAutoAction.includes('Ieșire de urgență')) {
@@ -3264,7 +3323,8 @@ export class BtcXPerpSignalMonitor {
       } else if (
         protect?.lastAutoAction &&
         (protect.lastAutoAction.includes('Break-Even declanșat') ||
-          protect.lastAutoAction.includes('Profit-Lock declanșat'))
+          (protect.lastAutoAction.includes('Profit-Lock') &&
+            protect.lastAutoAction.includes('declanșat')))
       ) {
         bot.closeReasonLabel = protect.lastAutoAction;
       } else if (protect?.lastAutoAction && protect.lastAutoAction.includes('Ieșire de urgență')) {
@@ -3284,6 +3344,10 @@ export class BtcXPerpSignalMonitor {
       } else if (bot.state === 'no_close_position') {
         bot.closeReasonLabel = 'Oprit fără închidere poziție pe OKX';
       }
+    }
+
+    if (!bot.postMortem && archived?.postMortem) {
+      bot.postMortem = { ...archived.postMortem };
     }
 
     if (!bot.unitEconomics) {
@@ -3549,6 +3613,7 @@ export class BtcXPerpSignalMonitor {
 
       this.state.activeBots = activeBots;
       this.state.recentClosedBots = mergedClosedBots.slice(0, 40);
+      await this.evaluateClosedBotsPostMortem(perSyncPriceCache);
       this.state.lastBotSyncAt = Date.now();
       this.syncTrailingFastTimer();
 
@@ -4078,6 +4143,31 @@ export class BtcXPerpSignalMonitor {
       bot.unitEconomics = computeBotUnitEconomics({ bot, nowMs: bot.uTime || Date.now() });
     }
 
+    const idx = this.state.attributionArchive.findIndex((r) => r.algoId === bot.algoId);
+    const prevArchived = idx >= 0 ? this.state.attributionArchive[idx] : undefined;
+    let postMortem: XPerpPostMortemCheck | undefined =
+      prevArchived?.postMortem || bot.postMortem;
+    if (!postMortem) {
+      const exitType = detectPostMortemExitType(bot.closeReasonLabel);
+      const exitPrice =
+        bot.currentPx > 0
+          ? bot.currentPx
+          : this.state.currentPrice > 0
+          ? this.state.currentPrice
+          : 0;
+      if (exitType && exitPrice > 0) {
+        postMortem = {
+          exitPrice,
+          exitTime: bot.uTime || Date.now(),
+          exitType,
+          updatedAt: Date.now(),
+        };
+      }
+    }
+    if (postMortem && !bot.postMortem) {
+      bot.postMortem = { ...postMortem };
+    }
+
     const holdHours = parseFloat(
       Math.max(0.01, ((bot.uTime || Date.now()) - (bot.cTime || bot.uTime || Date.now())) / 3_600_000).toFixed(2)
     );
@@ -4099,14 +4189,15 @@ export class BtcXPerpSignalMonitor {
       arbitrageNum: bot.arbitrageNum,
       closeReasonLabel: bot.closeReasonLabel,
       entryContext: existingCtx,
+      postMortem,
     };
 
-    const idx = this.state.attributionArchive.findIndex((r) => r.algoId === bot.algoId);
     if (idx >= 0) {
       this.state.attributionArchive[idx] = {
         ...this.state.attributionArchive[idx],
         ...record,
         entryContext: this.state.attributionArchive[idx].entryContext || record.entryContext,
+        postMortem: this.state.attributionArchive[idx].postMortem || record.postMortem,
       };
     } else {
       this.state.attributionArchive.push(record);
@@ -4115,6 +4206,69 @@ export class BtcXPerpSignalMonitor {
     this.state.attributionArchive.sort((a, b) => b.uTime - a.uTime);
     if (this.state.attributionArchive.length > 300) {
       this.state.attributionArchive = this.state.attributionArchive.slice(0, 300);
+    }
+  }
+
+  private async evaluateClosedBotsPostMortem(
+    priceCache: Map<string, number>,
+    nowMs = Date.now()
+  ): Promise<void> {
+    if (!Array.isArray(this.state.attributionArchive) || this.state.attributionArchive.length === 0) {
+      return;
+    }
+
+    const archiveById = new Map<string, XPerpAttributionRecord>();
+    for (const rec of this.state.attributionArchive) {
+      archiveById.set(rec.algoId, rec);
+      const pm = rec.postMortem;
+      if (!pm || !(pm.exitPrice > 0)) continue;
+      if (pm.eval15mVerdict && pm.eval1hVerdict) continue;
+
+      const elapsed = nowMs - pm.exitTime;
+      if (elapsed > 24 * 3_600_000) continue;
+
+      const need15m = !pm.eval15mVerdict && elapsed >= 15 * 60_000;
+      const need1h = !pm.eval1hVerdict && elapsed >= 60 * 60_000;
+      if (!need15m && !need1h) continue;
+
+      let mktPx = priceCache.get(rec.instId) ?? 0;
+      if (!(mktPx > 0) && rec.instId === this.state.instId && this.state.currentPrice > 0) {
+        mktPx = this.state.currentPrice;
+      }
+      if (!(mktPx > 0)) {
+        const fetched = await this.okxPort.getTickerPrice(rec.instId).catch(() => null);
+        if (fetched && fetched > 0) {
+          mktPx = fetched;
+          priceCache.set(rec.instId, fetched);
+        }
+      }
+      if (!(mktPx > 0)) continue;
+
+      const { movePct, verdict } = classifyPostMortemMove({
+        direction: rec.direction,
+        exitPrice: pm.exitPrice,
+        marketPrice: mktPx,
+      });
+      if (need15m) {
+        pm.eval15mPrice = mktPx;
+        pm.eval15mMovePct = movePct;
+        pm.eval15mVerdict = verdict;
+      }
+      if (need1h) {
+        pm.eval1hPrice = mktPx;
+        pm.eval1hMovePct = movePct;
+        pm.eval1hVerdict = verdict;
+      }
+      pm.updatedAt = nowMs;
+    }
+
+    if (Array.isArray(this.state.recentClosedBots)) {
+      for (const cb of this.state.recentClosedBots) {
+        const arch = archiveById.get(cb.algoId);
+        if (arch?.postMortem) {
+          cb.postMortem = { ...arch.postMortem };
+        }
+      }
     }
   }
 
@@ -4351,10 +4505,7 @@ export class BtcXPerpSignalMonitor {
     if (this.state.botTrailingTpStates?.[bot.algoId]) return;
     if (this.state.manuallyDisabledTrailingAlgoIds?.includes(bot.algoId)) return;
 
-    const initialTp =
-      bot.tpMarginPct && bot.tpMarginPct >= 0.5
-        ? bot.tpMarginPct
-        : auto.defaultTrailingInitialTpPct;
+    const initialTp = auto.defaultTrailingInitialTpPct;
     const pullbackPp = Math.min(auto.defaultTrailingPullbackPp, Number((initialTp - 0.1).toFixed(2)));
     const reserveTpPct = Math.max(auto.defaultTrailingReserveTpPct, Number((initialTp * 2).toFixed(1)));
 
@@ -4430,19 +4581,40 @@ export class BtcXPerpSignalMonitor {
         const nextPeak = Number(Math.max(prevPeak, netPct).toFixed(2));
         protect.breakEvenPeakPct = nextPeak;
 
+        const adverseOut = isAdverseOutOfBand(bot);
+        const curIpi = bot.inventoryAdvisory?.ipi ?? 0;
+        const isAcceleratedNow = adverseOut && curIpi >= 55;
+        const trailingEnabled = Boolean(bot.trailingTp?.enabled && bot.trailingTp.status !== 'ERROR');
+
         const prevFloor = protect.breakEvenFloorPct ?? auto.breakEvenFloorPct;
+        const normalFloor = computeProgressiveBreakEvenFloorPct({
+          peakNetPct: nextPeak,
+          activatePct: auto.breakEvenActivatePct,
+          baseFloorPct: auto.breakEvenFloorPct,
+          trailingEnabled,
+          trailingInitialTpPct: bot.trailingTp?.initialTpPct,
+          trailingPullbackPp: bot.trailingTp?.pullbackPp,
+          acceleratedMode: false,
+        });
         const computedFloor = computeProgressiveBreakEvenFloorPct({
           peakNetPct: nextPeak,
           activatePct: auto.breakEvenActivatePct,
           baseFloorPct: auto.breakEvenFloorPct,
-          trailingEnabled: Boolean(bot.trailingTp?.enabled && bot.trailingTp.status !== 'ERROR'),
+          trailingEnabled,
           trailingInitialTpPct: bot.trailingTp?.initialTpPct,
           trailingPullbackPp: bot.trailingTp?.pullbackPp,
+          acceleratedMode: isAcceleratedNow,
         });
         const nextFloor = Number(Math.max(prevFloor, auto.breakEvenFloorPct, computedFloor).toFixed(2));
+        const usedAcceleratedRaise = isAcceleratedNow && computedFloor > normalFloor;
+        if (usedAcceleratedRaise) {
+          protect.acceleratedLockActive = true;
+        }
         if (nextFloor > prevFloor) {
           protect.breakEvenFloorPct = nextFloor;
-          protect.lastAutoAction = `Profit-Lock progresiv: Peak +${nextPeak.toFixed(2)}% → prag +${nextFloor.toFixed(2)}%`;
+          protect.lastAutoAction = usedAcceleratedRaise
+            ? `Profit-Lock ACCELERAT (50%): Peak +${nextPeak.toFixed(2)}% → prag +${nextFloor.toFixed(2)}% (IPI ${curIpi.toFixed(0)})`
+            : `Profit-Lock progresiv: Peak +${nextPeak.toFixed(2)}% → prag +${nextFloor.toFixed(2)}%`;
           protect.lastAutoActionAt = now;
         }
 
@@ -4451,7 +4623,9 @@ export class BtcXPerpSignalMonitor {
           if (closed.ok) {
             protect.breakEvenArmed = false;
             const triggerLabel =
-              nextFloor > auto.breakEvenFloorPct
+              protect.acceleratedLockActive && nextFloor > auto.breakEvenFloorPct
+                ? `Profit-Lock ACCELERAT declanșat (Peak +${nextPeak.toFixed(2)}%)`
+                : nextFloor > auto.breakEvenFloorPct
                 ? `Profit-Lock declanșat (Peak +${nextPeak.toFixed(2)}%)`
                 : 'Break-Even declanșat';
             protect.lastAutoAction = `${triggerLabel} și închis la +${netPct.toFixed(2)}% (prag +${nextFloor.toFixed(2)}%)`;
@@ -4459,10 +4633,15 @@ export class BtcXPerpSignalMonitor {
             this.onAuditEvent?.(
               'GRID_RISK_TRIGGERED',
               `[Auto-Mgmt ${shortAsset}] ${triggerLabel} pe #${bot.algoId} la +${netPct.toFixed(2)}% net (prag +${nextFloor.toFixed(2)}%).`,
-              { algoId: bot.algoId, netPct, peakPct: nextPeak, floor: nextFloor }
+              { algoId: bot.algoId, netPct, peakPct: nextPeak, floor: nextFloor, accelerated: Boolean(protect.acceleratedLockActive) }
             );
+            const msgHeader = protect.acceleratedLockActive
+              ? '⚡ PROFIT-LOCK ACCELERAT DECLANȘAT'
+              : nextFloor > auto.breakEvenFloorPct
+              ? '🛡️ PROFIT-LOCK DECLANȘAT'
+              : '🛡️ BREAK-EVEN LOCK DECLANȘAT';
             const msg =
-              `🛡️ ${nextFloor > auto.breakEvenFloorPct ? 'PROFIT-LOCK DECLANȘAT' : 'BREAK-EVEN LOCK DECLANȘAT'} — ${dispInst} (#${bot.algoId})\n` +
+              `${msgHeader} — ${dispInst} (#${bot.algoId})\n` +
               `Peak: +${nextPeak.toFixed(2)}% | PnL Net: ${netPct >= 0 ? '+' : ''}${netPct.toFixed(2)}% <= Prag +${nextFloor.toFixed(2)}% — bot închis automat.`;
             await this.telegramPort.sendMessage(msg).catch(() => false);
             bot.autoProtection = { ...protect };
@@ -4912,7 +5091,9 @@ export class BtcXPerpSignalMonitor {
       (
         params.reserveTpPct !== undefined && Number.isFinite(params.reserveTpPct)
           ? params.reserveTpPct
-          : prev?.reserveTpPct ?? defaultReserveTp
+          : prev?.reserveTpPct !== undefined
+          ? Math.max(prev.reserveTpPct, defaultReserveTp)
+          : defaultReserveTp
       ).toFixed(1)
     );
     if (!Number.isFinite(reserveTpPct) || reserveTpPct <= initialTpPct || reserveTpPct > 200) {
@@ -4934,7 +5115,9 @@ export class BtcXPerpSignalMonitor {
       floorPnlPct: prev?.enabled && prev.status === 'ARMED' ? prev.floorPnlPct : null,
       lastNetPnlPct: activeBot.netRealizablePnlPct ?? activeBot.totalPnlPct,
       exitCostBufferPct: activeBot.exitCostBufferPct ?? 0.15,
-      reserveTpAmended: Boolean(prev?.reserveTpAmended),
+      reserveTpAmended: Boolean(
+        prev?.reserveTpAmended && (activeBot.tpMarginPct ?? 0) >= reserveTpPct - 0.05
+      ),
       reserveTpAmendFailed: false,
       armedAt: prev?.armedAt,
       lastUpdatedAt: now,
@@ -5227,7 +5410,7 @@ export class BtcXPerpSignalMonitor {
         if (
           refreshed.trailingTp?.status === 'CLOSED' ||
           autoAction.includes('Break-Even declanșat') ||
-          autoAction.includes('Profit-Lock declanșat') ||
+          (autoAction.includes('Profit-Lock') && autoAction.includes('declanșat')) ||
           autoAction.includes('Ieșire de urgență')
         ) {
           sawClosure = true;

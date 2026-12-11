@@ -18,6 +18,8 @@ import {
   XPerpLiveExecutionRecord,
   XPerpMarketRegime,
   XPerpPortfolioRiskSnapshot,
+  XPerpPostMortemCheck,
+  XPerpPostMortemVerdict,
   XPerpVolatilityRegime,
 } from '../shared/types';
 import {
@@ -240,6 +242,10 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
   const [selectedClosedBot, setSelectedClosedBot] = useState<BtcMonitoredBot | null>(null);
   const [beActivateInput, setBeActivateInput] = useState<string>('2.5');
   const [beFloorInput, setBeFloorInput] = useState<string>('0.5');
+  const [trailingInitInput, setTrailingInitInput] = useState<string>('5');
+  const [trailingPullbackInput, setTrailingPullbackInput] = useState<string>('1');
+  const [trailingReserveInput, setTrailingReserveInput] = useState<string>('15');
+  const [adaptiveSlInput, setAdaptiveSlInput] = useState<string>('1.5');
 
   const status = statusByAsset[selectedAsset] || null;
   const effectiveSelectedSum =
@@ -360,8 +366,19 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
     if (auto) {
       setBeActivateInput(String(auto.breakEvenActivatePct ?? 2.5));
       setBeFloorInput(String(auto.breakEvenFloorPct ?? 0.5));
+      setTrailingInitInput(String(auto.defaultTrailingInitialTpPct ?? 5));
+      setTrailingPullbackInput(String(auto.defaultTrailingPullbackPp ?? 1));
+      setTrailingReserveInput(String(auto.defaultTrailingReserveTpPct ?? 15));
+      setAdaptiveSlInput(String(auto.adaptiveTightSlPct ?? 1.5));
     }
-  }, [status?.config?.autoManagement?.breakEvenActivatePct, status?.config?.autoManagement?.breakEvenFloorPct]);
+  }, [
+    status?.config?.autoManagement?.breakEvenActivatePct,
+    status?.config?.autoManagement?.breakEvenFloorPct,
+    status?.config?.autoManagement?.defaultTrailingInitialTpPct,
+    status?.config?.autoManagement?.defaultTrailingPullbackPp,
+    status?.config?.autoManagement?.defaultTrailingReserveTpPct,
+    status?.config?.autoManagement?.adaptiveTightSlPct,
+  ]);
 
   const handleSelectAsset = (asset: XPerpAssetKey) => {
     if (asset === selectedAsset) return;
@@ -821,6 +838,14 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
         'ADX_1H',
         'Chop_1H',
         'RPI_Share_Pct',
+        'PostMortem_Exit_Type',
+        'PostMortem_Exit_Px',
+        'PostMortem_15m_Px',
+        'PostMortem_15m_Move_Pct',
+        'PostMortem_15m_Verdict',
+        'PostMortem_1h_Px',
+        'PostMortem_1h_Move_Pct',
+        'PostMortem_1h_Verdict',
       ];
 
       const row = [
@@ -861,6 +886,14 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
         String(bot.entryContext?.adx1h ?? ''),
         String(bot.entryContext?.choppiness1h ?? ''),
         String(bot.entryContext?.rpiSharePct ?? ''),
+        bot.postMortem?.exitType || '',
+        String(bot.postMortem?.exitPrice ?? ''),
+        String(bot.postMortem?.eval15mPrice ?? ''),
+        String(bot.postMortem?.eval15mMovePct ?? ''),
+        bot.postMortem?.eval15mVerdict || '',
+        String(bot.postMortem?.eval1hPrice ?? ''),
+        String(bot.postMortem?.eval1hMovePct ?? ''),
+        bot.postMortem?.eval1hVerdict || '',
       ];
 
       const csvContent = '\uFEFF' + [headers.map(esc).join(','), row.map(esc).join(',')].join('\r\n');
@@ -2147,7 +2180,9 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                                   Break-Even:{' '}
                                   <strong
                                     className={
-                                      bot.autoProtection.breakEvenArmed
+                                      bot.autoProtection.acceleratedLockActive && bot.autoProtection.breakEvenArmed
+                                        ? 'text-amber-300'
+                                        : bot.autoProtection.breakEvenArmed
                                         ? 'text-emerald-300'
                                         : beEnabled
                                         ? 'text-cyan-300'
@@ -2157,7 +2192,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                                     {bot.autoProtection.breakEvenArmed
                                       ? bot.autoProtection.breakEvenPeakPct &&
                                         beFloorPct > (autoCfg?.breakEvenFloorPct ?? 0.5) + 0.01
-                                        ? `Profit-Lock (Peak +${bot.autoProtection.breakEvenPeakPct.toFixed(2)}% → prag +${beFloorPct.toFixed(2)}%)`
+                                        ? `Profit-Lock${bot.autoProtection.acceleratedLockActive ? ' ⚡ACCEL 50%' : ''} (Peak +${bot.autoProtection.breakEvenPeakPct.toFixed(2)}% → prag +${beFloorPct.toFixed(2)}%)`
                                         : `Armat (prag +${beFloorPct.toFixed(2)}%)`
                                       : beEnabled
                                       ? `În așteptare (≥ +${beActivatePct.toFixed(1)}% net)`
@@ -3890,6 +3925,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                             previousMinPx: b.previousMinPx ?? matchingArchived?.previousMinPx,
                             previousMaxPx: b.previousMaxPx ?? matchingArchived?.previousMaxPx,
                             entryContext: b.entryContext || matchingArchived?.entryContext,
+                            postMortem: b.postMortem || matchingArchived?.postMortem,
                           });
                         }}
                         className="hover:bg-zinc-900/80 cursor-pointer"
@@ -3921,7 +3957,37 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                           {b.totalPnlPct.toFixed(2)}%)
                         </td>
                         <td className="py-2 px-2 text-[11px] text-zinc-300">
-                          {b.closeReasonLabel || b.state}
+                          <div>{b.closeReasonLabel || b.state}</div>
+                          {(() => {
+                            const pm =
+                              b.postMortem ||
+                              (status?.attributionRecords || []).find((r: any) => r.algoId === b.algoId)?.postMortem;
+                            if (!pm) return null;
+                            const v = pm.eval1hVerdict || pm.eval15mVerdict;
+                            const m = pm.eval1hMovePct ?? pm.eval15mMovePct;
+                            const lbl = pm.eval1hVerdict ? '+1h' : pm.eval15mVerdict ? '+15m' : 'În așteptare (+15m/+1h)';
+                            const cls =
+                              v === 'SAVED_PROFIT'
+                                ? 'text-emerald-400'
+                                : v === 'EXITED_EARLY'
+                                ? 'text-amber-300'
+                                : 'text-zinc-400';
+                            const vText =
+                              v === 'SAVED_PROFIT'
+                                ? 'Salvat profit'
+                                : v === 'EXITED_EARLY'
+                                ? 'Ieșit devreme'
+                                : v === 'NEUTRAL'
+                                ? 'Neutru'
+                                : '';
+                            return (
+                              <div className={`text-[10px] font-mono mt-0.5 ${cls}`}>
+                                Post-exit {lbl}
+                                {m !== undefined ? `: ${m >= 0 ? '+' : ''}${m.toFixed(2)}%` : ''}
+                                {vText ? ` · ${vText}` : ''}
+                              </div>
+                            );
+                          })()}
                         </td>
                       </tr>
                     ))}
@@ -4080,6 +4146,83 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                     </div>
                   </div>
 
+                  {summary.postMortemStats && summary.postMortemStats.totalTracked > 0 && (
+                    <div className="bg-black/50 border border-zinc-800 rounded p-2.5 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
+                        <span className="font-bold text-cyan-300">
+                          Calibrare Exit Post-Mortem (+15m / +1h)
+                        </span>
+                        <div className="flex flex-wrap items-center gap-3">
+                          <span className="text-zinc-400">
+                            Evaluați: <strong className="text-white">{summary.postMortemStats.totalEvaluated}/{summary.postMortemStats.totalTracked}</strong>
+                          </span>
+                          <span className="text-emerald-400 font-bold">
+                            Salvat profit: {summary.postMortemStats.savedProfitCount} ({summary.postMortemStats.savedProfitPct.toFixed(0)}%)
+                          </span>
+                          <span className="text-amber-300 font-bold">
+                            Ieșit devreme: {summary.postMortemStats.exitedEarlyCount} ({summary.postMortemStats.exitedEarlyPct.toFixed(0)}%)
+                          </span>
+                          <span className="text-zinc-400">
+                            Neutru: {summary.postMortemStats.neutralCount}
+                            {summary.postMortemStats.pendingCount > 0 ? ` · În așteptare: ${summary.postMortemStats.pendingCount}` : ''}
+                          </span>
+                        </div>
+                      </div>
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-left text-[11px] font-mono">
+                          <thead>
+                            <tr className="border-b border-zinc-800 text-zinc-500">
+                              <th className="py-1">Mecanism Exit</th>
+                              <th className="py-1 text-right">Nr (Eval)</th>
+                              <th className="py-1 text-right">Salvat%</th>
+                              <th className="py-1 text-right">Devreme%</th>
+                              <th className="py-1 text-right">PnL Med%</th>
+                              <th className="py-1 text-right">Δ Piață +15m</th>
+                              <th className="py-1 text-right">Δ Piață +1h</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-zinc-900">
+                            {summary.postMortemStats.byExitType.map((pmB) => {
+                              const labelMap: Record<string, string> = {
+                                TRAILING_TP: 'Trailing TP',
+                                PROFIT_LOCK: 'Profit-Lock',
+                                BREAK_EVEN: 'Break-Even',
+                                EMERGENCY_EXIT: 'Ieșire Urgență',
+                              };
+                              return (
+                                <tr key={pmB.exitType}>
+                                  <td className="py-1 font-bold text-zinc-200">{labelMap[pmB.exitType] || pmB.exitType}</td>
+                                  <td className="py-1 text-right text-zinc-300">
+                                    {pmB.totalCount} ({pmB.evaluatedCount})
+                                  </td>
+                                  <td className="py-1 text-right font-bold text-emerald-400">
+                                    {pmB.evaluatedCount > 0 ? `${pmB.savedProfitPct.toFixed(0)}%` : '—'}
+                                  </td>
+                                  <td className="py-1 text-right font-bold text-amber-300">
+                                    {pmB.evaluatedCount > 0 ? `${pmB.exitedEarlyPct.toFixed(0)}%` : '—'}
+                                  </td>
+                                  <td className={`py-1 text-right ${pmB.avgNetPnlPct >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                                    {pmB.avgNetPnlPct >= 0 ? '+' : ''}{pmB.avgNetPnlPct.toFixed(2)}%
+                                  </td>
+                                  <td className="py-1 text-right text-zinc-300">
+                                    {pmB.avgMove15mPct !== null
+                                      ? `${pmB.avgMove15mPct >= 0 ? '+' : ''}${pmB.avgMove15mPct.toFixed(2)}%`
+                                      : '—'}
+                                  </td>
+                                  <td className="py-1 text-right text-zinc-300">
+                                    {pmB.avgMove1hPct !== null
+                                      ? `${pmB.avgMove1hPct >= 0 ? '+' : ''}${pmB.avgMove1hPct.toFixed(2)}%`
+                                      : '—'}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
+
                   <div className="overflow-x-auto max-h-56 overflow-y-auto">
                     <table className="w-full text-left border-collapse text-[11px] tabular-nums font-mono">
                       <thead>
@@ -4090,6 +4233,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                           <th className="py-1.5 px-2 text-right">Hold</th>
                           <th className="py-1.5 px-2 text-right">Grid / Fee+Fund</th>
                           <th className="py-1.5 px-2 text-right">Net PnL</th>
+                          <th className="py-1.5 px-2">Post-Exit</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-zinc-900">
@@ -4110,6 +4254,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                                   previousMinPx: found.previousMinPx ?? r.previousMinPx,
                                   previousMaxPx: found.previousMaxPx ?? r.previousMaxPx,
                                   entryContext: found.entryContext || r.entryContext,
+                                  postMortem: found.postMortem || r.postMortem,
                                 });
                               } else {
                                 setSelectedClosedBot({
@@ -4138,6 +4283,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                                   previousMinPx: r.previousMinPx,
                                   previousMaxPx: r.previousMaxPx,
                                   entryContext: r.entryContext,
+                                  postMortem: r.postMortem,
                                 } as any);
                               }
                             }}
@@ -4170,6 +4316,34 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                               {r.totalPnlUSD >= 0 ? '+' : ''}${r.totalPnlUSD.toFixed(2)} (
                               {r.totalPnlPct >= 0 ? '+' : ''}
                               {r.totalPnlPct.toFixed(1)}%)
+                            </td>
+                            <td className="py-1.5 px-2 whitespace-nowrap text-[10px]">
+                              {!r.postMortem ? (
+                                <span className="text-zinc-600">—</span>
+                              ) : (() => {
+                                const pm = r.postMortem;
+                                const v: XPerpPostMortemVerdict | undefined = pm.eval1hVerdict || pm.eval15mVerdict;
+                                const m = pm.eval1hMovePct ?? pm.eval15mMovePct;
+                                const tag = pm.eval1hVerdict ? '1h' : pm.eval15mVerdict ? '15m' : '…';
+                                if (!v) return <span className="text-zinc-400">În așteptare</span>;
+                                const cls =
+                                  v === 'SAVED_PROFIT'
+                                    ? 'text-emerald-400 font-bold'
+                                    : v === 'EXITED_EARLY'
+                                    ? 'text-amber-300 font-bold'
+                                    : 'text-zinc-400';
+                                const label =
+                                  v === 'SAVED_PROFIT'
+                                    ? 'Salvat profit'
+                                    : v === 'EXITED_EARLY'
+                                    ? 'Ieșit devreme'
+                                    : 'Neutru';
+                                return (
+                                  <span className={cls}>
+                                    {label} ({tag}: {m !== undefined ? `${m >= 0 ? '+' : ''}${m.toFixed(1)}%` : '—'})
+                                  </span>
+                                );
+                              })()}
                             </td>
                           </tr>
                         ))}
@@ -4396,25 +4570,96 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                 </div>
 
                 <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
-                  <label className="flex items-center justify-between gap-2 bg-black/60 border border-zinc-800 rounded px-3 py-2 cursor-pointer">
-                    <div>
-                      <div className="text-zinc-200 font-semibold">Auto-Trailing TP pe bot nou</div>
-                      <div className="text-[10px] text-zinc-400">
-                        Armează la +{auto?.defaultTrailingInitialTpPct ?? 5}%, retragere -{auto?.defaultTrailingPullbackPp ?? 1} pp, ridică TP OKX la +{auto?.defaultTrailingReserveTpPct ?? 15}%
+                  <div className="bg-black/60 border border-zinc-800 rounded px-3 py-2 space-y-2">
+                    <label className="flex items-center justify-between gap-2 cursor-pointer">
+                      <div>
+                        <div className="text-zinc-200 font-semibold">Auto-Trailing TP pe bot nou</div>
+                        <div className="text-[10px] text-zinc-400">
+                          Armează la +{auto?.defaultTrailingInitialTpPct ?? 5}%, retragere -{auto?.defaultTrailingPullbackPp ?? 1} pp, ridică TP OKX la +{auto?.defaultTrailingReserveTpPct ?? 15}%
+                        </div>
                       </div>
+                      <input
+                        type="checkbox"
+                        checked={Boolean(auto?.autoAttachTrailingTp)}
+                        disabled={isSavingConfig}
+                        onChange={(e) =>
+                          void handleUpdateConfig({
+                            autoManagement: { autoAttachTrailingTp: e.target.checked },
+                          })
+                        }
+                        className="accent-emerald-400 w-4 h-4 cursor-pointer"
+                      />
+                    </label>
+                    <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-zinc-800/80 text-[10px] font-mono">
+                      <label className="flex items-center gap-1 bg-zinc-950 border border-zinc-800 rounded px-1.5 py-0.5">
+                        <span className="text-zinc-400">Start +%</span>
+                        <input
+                          type="number"
+                          step="0.5"
+                          min={0.5}
+                          max={100}
+                          value={trailingInitInput}
+                          onChange={(e) => setTrailingInitInput(e.target.value)}
+                          className="w-11 bg-transparent text-emerald-300 font-bold text-right focus:outline-none"
+                        />
+                      </label>
+                      <label className="flex items-center gap-1 bg-zinc-950 border border-zinc-800 rounded px-1.5 py-0.5">
+                        <span className="text-zinc-400">-pp</span>
+                        <input
+                          type="number"
+                          step="0.1"
+                          min={0.1}
+                          max={50}
+                          value={trailingPullbackInput}
+                          onChange={(e) => setTrailingPullbackInput(e.target.value)}
+                          className="w-10 bg-transparent text-amber-300 font-bold text-right focus:outline-none"
+                        />
+                      </label>
+                      <label className="flex items-center gap-1 bg-zinc-950 border border-zinc-800 rounded px-1.5 py-0.5">
+                        <span className="text-zinc-400">Rez +%</span>
+                        <input
+                          type="number"
+                          step="1"
+                          min={1}
+                          max={200}
+                          value={trailingReserveInput}
+                          onChange={(e) => setTrailingReserveInput(e.target.value)}
+                          className="w-11 bg-transparent text-cyan-300 font-bold text-right focus:outline-none"
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        disabled={isSavingConfig}
+                        onClick={() => {
+                          const initTp = Number(trailingInitInput);
+                          const pp = Number(trailingPullbackInput);
+                          const resTp = Number(trailingReserveInput);
+                          if (!Number.isFinite(initTp) || initTp < 0.5 || initTp > 100) {
+                            onNotify({ type: 'error', text: 'Start Trailing TP trebuie să fie între 0.5% și 100%.' });
+                            return;
+                          }
+                          if (!Number.isFinite(pp) || pp < 0.1 || pp >= initTp) {
+                            onNotify({ type: 'error', text: `Retragerea (-pp) trebuie să fie ≥ 0.1 și strict sub Start (${initTp}%).` });
+                            return;
+                          }
+                          if (!Number.isFinite(resTp) || resTp < initTp + 0.5 || resTp > 200) {
+                            onNotify({ type: 'error', text: `Rezerva OKX trebuie să fie cel puțin ${initTp + 0.5}% și max 200%.` });
+                            return;
+                          }
+                          void handleUpdateConfig({
+                            autoManagement: {
+                              defaultTrailingInitialTpPct: Number(initTp.toFixed(2)),
+                              defaultTrailingPullbackPp: Number(pp.toFixed(2)),
+                              defaultTrailingReserveTpPct: Number(resTp.toFixed(1)),
+                            },
+                          });
+                        }}
+                        className="px-2 py-0.5 rounded bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-200 font-bold cursor-pointer disabled:opacity-40"
+                      >
+                        Salvează
+                      </button>
                     </div>
-                    <input
-                      type="checkbox"
-                      checked={Boolean(auto?.autoAttachTrailingTp)}
-                      disabled={isSavingConfig}
-                      onChange={(e) =>
-                        void handleUpdateConfig({
-                          autoManagement: { autoAttachTrailingTp: e.target.checked },
-                        })
-                      }
-                      className="accent-emerald-400 w-4 h-4 cursor-pointer"
-                    />
-                  </label>
+                  </div>
 
                   <div className="bg-black/60 border border-zinc-800 rounded px-3 py-2 space-y-2">
                     <label className="flex items-center justify-between gap-2 cursor-pointer">
@@ -4522,25 +4767,60 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                     </div>
                   </div>
 
-                  <label className="flex items-center justify-between gap-2 bg-black/60 border border-zinc-800 rounded px-3 py-2 cursor-pointer">
-                    <div>
-                      <div className="text-zinc-200 font-semibold">Strângere SL Adaptiv pe OKX</div>
-                      <div className="text-[10px] text-zinc-400">
-                        Reduce automat SL OKX la -{auto?.adaptiveTightSlPct ?? 1.5}% când IA-ASG cere Recentraj/Critic
+                  <div className="bg-black/60 border border-zinc-800 rounded px-3 py-2 space-y-2">
+                    <label className="flex items-center justify-between gap-2 cursor-pointer">
+                      <div>
+                        <div className="text-zinc-200 font-semibold">Strângere SL Adaptiv pe OKX</div>
+                        <div className="text-[10px] text-zinc-400">
+                          Reduce automat SL OKX la -{auto?.adaptiveTightSlPct ?? 1.5}% când IA-ASG cere Recentraj/Critic
+                        </div>
                       </div>
+                      <input
+                        type="checkbox"
+                        checked={Boolean(auto?.autoTightenSlOnRisk)}
+                        disabled={isSavingConfig}
+                        onChange={(e) =>
+                          void handleUpdateConfig({
+                            autoManagement: { autoTightenSlOnRisk: e.target.checked },
+                          })
+                        }
+                        className="accent-amber-400 w-4 h-4 cursor-pointer"
+                      />
+                    </label>
+                    <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-zinc-800/80 text-[10px] font-mono">
+                      <label className="flex items-center gap-1 bg-zinc-950 border border-zinc-800 rounded px-1.5 py-0.5">
+                        <span className="text-zinc-400">SL -%</span>
+                        <input
+                          type="number"
+                          step="0.1"
+                          min={0.5}
+                          max={25}
+                          value={adaptiveSlInput}
+                          onChange={(e) => setAdaptiveSlInput(e.target.value)}
+                          className="w-11 bg-transparent text-amber-300 font-bold text-right focus:outline-none"
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        disabled={isSavingConfig}
+                        onClick={() => {
+                          const slVal = Number(adaptiveSlInput);
+                          if (!Number.isFinite(slVal) || slVal < 0.5 || slVal > 25) {
+                            onNotify({ type: 'error', text: 'SL Adaptiv trebuie să fie între 0.5% și 25%.' });
+                            return;
+                          }
+                          void handleUpdateConfig({
+                            autoManagement: {
+                              adaptiveTightSlPct: Number(slVal.toFixed(2)),
+                            },
+                          });
+                        }}
+                        className="px-2 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-200 font-bold cursor-pointer disabled:opacity-40"
+                      >
+                        Salvează
+                      </button>
                     </div>
-                    <input
-                      type="checkbox"
-                      checked={Boolean(auto?.autoTightenSlOnRisk)}
-                      disabled={isSavingConfig}
-                      onChange={(e) =>
-                        void handleUpdateConfig({
-                          autoManagement: { autoTightenSlOnRisk: e.target.checked },
-                        })
-                      }
-                      className="accent-amber-400 w-4 h-4 cursor-pointer"
-                    />
-                  </label>
+                  </div>
 
                   <label className="flex items-center justify-between gap-2 bg-black/60 border border-zinc-800 rounded px-3 py-2 cursor-pointer">
                     <div>
@@ -4749,6 +5029,69 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                   <span className="font-bold text-white">
                     Garantat min +{selectedClosedBot.autoProtection.breakEvenFloorPct ?? 0.5}% net
                   </span>
+                </div>
+              )}
+
+              {selectedClosedBot.postMortem && (
+                <div className="bg-zinc-900/70 border border-zinc-700/60 rounded p-2.5 space-y-1.5 text-[11px]">
+                  <div className="flex items-center justify-between text-cyan-300 font-bold">
+                    <span>Verificare Post-Mortem Preț (+15m / +1h)</span>
+                    <span className="text-[10px] text-zinc-400 font-normal">
+                      Preț ieșire: ${selectedClosedBot.postMortem.exitPrice}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[10px]">
+                    <div className="bg-black/50 border border-zinc-800 rounded p-2">
+                      <div className="text-zinc-500">După +15 min</div>
+                      {selectedClosedBot.postMortem.eval15mVerdict ? (
+                        <div
+                          className={`font-bold ${
+                            selectedClosedBot.postMortem.eval15mVerdict === 'SAVED_PROFIT'
+                              ? 'text-emerald-400'
+                              : selectedClosedBot.postMortem.eval15mVerdict === 'EXITED_EARLY'
+                              ? 'text-amber-300'
+                              : 'text-zinc-300'
+                          }`}
+                        >
+                          ${selectedClosedBot.postMortem.eval15mPrice} (
+                          {(selectedClosedBot.postMortem.eval15mMovePct ?? 0) >= 0 ? '+' : ''}
+                          {selectedClosedBot.postMortem.eval15mMovePct?.toFixed(2)}%) ·{' '}
+                          {selectedClosedBot.postMortem.eval15mVerdict === 'SAVED_PROFIT'
+                            ? 'Salvat profit'
+                            : selectedClosedBot.postMortem.eval15mVerdict === 'EXITED_EARLY'
+                            ? 'Ieșit devreme'
+                            : 'Neutru'}
+                        </div>
+                      ) : (
+                        <div className="text-zinc-500">În așteptare...</div>
+                      )}
+                    </div>
+                    <div className="bg-black/50 border border-zinc-800 rounded p-2">
+                      <div className="text-zinc-500">După +1 oră</div>
+                      {selectedClosedBot.postMortem.eval1hVerdict ? (
+                        <div
+                          className={`font-bold ${
+                            selectedClosedBot.postMortem.eval1hVerdict === 'SAVED_PROFIT'
+                              ? 'text-emerald-400'
+                              : selectedClosedBot.postMortem.eval1hVerdict === 'EXITED_EARLY'
+                              ? 'text-amber-300'
+                              : 'text-zinc-300'
+                          }`}
+                        >
+                          ${selectedClosedBot.postMortem.eval1hPrice} (
+                          {(selectedClosedBot.postMortem.eval1hMovePct ?? 0) >= 0 ? '+' : ''}
+                          {selectedClosedBot.postMortem.eval1hMovePct?.toFixed(2)}%) ·{' '}
+                          {selectedClosedBot.postMortem.eval1hVerdict === 'SAVED_PROFIT'
+                            ? 'Salvat profit'
+                            : selectedClosedBot.postMortem.eval1hVerdict === 'EXITED_EARLY'
+                            ? 'Ieșit devreme'
+                            : 'Neutru'}
+                        </div>
+                      ) : (
+                        <div className="text-zinc-500">În așteptare...</div>
+                      )}
+                    </div>
+                  </div>
                 </div>
               )}
             </div>

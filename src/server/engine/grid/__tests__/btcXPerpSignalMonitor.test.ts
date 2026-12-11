@@ -26,13 +26,16 @@ import {
   DEFAULT_AUTO_MANAGEMENT_CONFIG,
   XPerpTrailingControlPort,
   calibrateBtcHistoricalProbabilities,
+  classifyPostMortemMove,
   computeDynamicBtcGridRange,
   computeDynamicGridRangeForAsset,
   computeOptimalXPerpSizing,
   computeProgressiveBreakEvenFloorPct,
+  detectPostMortemExitType,
   evaluateRecommendedBotType,
   evaluateTrailingRecommendation,
   evaluateWithdrawProfitAdvisory,
+  isAdverseOutOfBand,
   isBtcXPerpInstrument,
   isXPerpInstrumentForAsset,
   rankXPerpCandidates,
@@ -4479,6 +4482,337 @@ test('Auto-Protecție TB5: progressive Profit-Lock matches linear ratchet formul
     eq(sHandover.activeBots[0].trailingTp?.status, 'ARMED', 'Trailing TP arms at >= +7.5%');
     eq(sHandover.activeBots[0].trailingTp?.floorPnlPct, 7.1, 'Trailing TP takes over with 0.5pp pullback (+7.10%)');
     eq(stopLog.length, 1, 'zero duplicate close during Stage 2 -> Stage 3 handover');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('39. configureBotTrailingTp re-amends OKX reserve TP when TP% is raised & autoAttach honors Settings initialTp', async () => {
+  const dir = makeTempDir();
+  try {
+    const amendCalls: number[] = [];
+    let currentTpRatio = '0.05';
+
+    const makeRaw = () => ({
+      algoId: '4170000000000000001',
+      instId: 'ZEC-USD_UM_XPERP-310530',
+      direction: 'short',
+      state: 'running',
+      last: '800',
+      minPx: '760',
+      maxPx: '840',
+      gridNum: '20',
+      lever: '10',
+      actualLever: '2.0',
+      investment: '50',
+      investmentCcy: 'USDC',
+      liqPx: '1050',
+      tpRatio: currentTpRatio,
+      slRatio: '0.025',
+      totalPnl: '0.5',
+      gridProfit: '0.6',
+      floatProfit: '-0.1',
+      arbitrageNum: '5',
+      cTime: String(Date.now() - 600_000),
+      uTime: String(Date.now()),
+    });
+
+    const monitor = new BtcXPerpSignalMonitor(
+      {
+        hasCredentials: () => true,
+        isCredentialsPermanentlyFailed: () => false,
+        resolveLiveInstrumentId: async () => 'ZEC-USD_UM_XPERP-310530',
+        getKlines: async () => [],
+        getTickerPrice: async () => 800,
+        fetchMarketIntelligenceExtras: async () => null,
+        getNativeContractGridBots: async (mode) => (mode === 'pending' ? [makeRaw()] : []),
+        getNativeContractGridDetails: async () => makeRaw(),
+      },
+      {
+        asset: 'ZEC',
+        dataDir: dir,
+        trailingControlPort: {
+          amendNativeContractGrid: async (p) => {
+            if (p.tpRatio !== undefined) {
+              amendCalls.push(p.tpRatio);
+              currentTpRatio = String(p.tpRatio);
+            }
+            return true;
+          },
+          stopNativeContractGrid: async () => true,
+          closeNativeContractGridPosition: async () => true,
+          getTakerFeeRate: () => 0.0005,
+        },
+      }
+    );
+
+    monitor.updateConfig({
+      autoManagement: {
+        ...DEFAULT_AUTO_MANAGEMENT_CONFIG,
+        autoAttachTrailingTp: true,
+        defaultTrailingInitialTpPct: 7.5,
+        defaultTrailingPullbackPp: 0.6,
+        defaultTrailingReserveTpPct: 22.5,
+      },
+    });
+
+    const s1 = await monitor.syncMonitoredBots();
+    eq(s1.activeBots[0].trailingTp?.initialTpPct, 7.5, 'autoAttach uses Settings defaultTrailingInitialTpPct=7.5 despite OKX initial tpRatio=5%');
+    eq(s1.activeBots[0].trailingTp?.reserveTpPct, 22.5, 'autoAttach uses Settings reserveTp=22.5%');
+    eq(amendCalls[0], 0.225, 'amends OKX reserve TP to 22.5%');
+
+    // Now user manually raises Trailing TP to 16% -> default reserve becomes 48% -> must re-amend OKX reserve TP!
+    const raised = await monitor.configureBotTrailingTp({
+      algoId: '4170000000000000001',
+      enabled: true,
+      initialTpPct: 16,
+      pullbackPp: 1,
+    });
+    eq(raised.success, true, 'raising Trailing TP succeeds');
+    eq(raised.trailingTp?.reserveTpPct, 48, 'new reserve TP is 3x = 48%');
+    eq(amendCalls.length, 2, 're-amend sent to OKX when reserve TP increased from 22.5% to 48%');
+    eq(amendCalls[1], 0.48, 'second amend updates OKX tpRatio to 0.48');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('40. Accelerated Profit-Lock activates on adverse breakout + IPI>=55, reduces pullback by 50%, stays monotonic, yields to Trailing TP', async () => {
+  eq(isAdverseOutOfBand({ direction: 'long', limitStatus: 'OUT_LOW' }), true, 'OUT_LOW is adverse for long');
+  eq(isAdverseOutOfBand({ direction: 'long', limitStatus: 'OUT_HIGH' }), false, 'OUT_HIGH is favorable for long');
+  eq(isAdverseOutOfBand({ direction: 'short', limitStatus: 'OUT_HIGH' }), true, 'OUT_HIGH is adverse for short');
+  eq(isAdverseOutOfBand({ direction: 'short', limitStatus: 'OUT_LOW' }), false, 'OUT_LOW is favorable for short');
+  eq(isAdverseOutOfBand({ direction: 'neutral', limitStatus: 'OUT_LOW' }), true, 'OUT_LOW is adverse for neutral');
+
+  const normal35 = computeProgressiveBreakEvenFloorPct({
+    peakNetPct: 3.5,
+    activatePct: 1.5,
+    baseFloorPct: 0.3,
+    trailingEnabled: true,
+    trailingInitialTpPct: 7.5,
+    trailingPullbackPp: 0.5,
+    acceleratedMode: false,
+  });
+  eq(normal35, 2.53, 'normal progressive floor at +3.5% is +2.53%');
+
+  const accel35 = computeProgressiveBreakEvenFloorPct({
+    peakNetPct: 3.5,
+    activatePct: 1.5,
+    baseFloorPct: 0.3,
+    trailingEnabled: true,
+    trailingInitialTpPct: 7.5,
+    trailingPullbackPp: 0.5,
+    acceleratedMode: true,
+  });
+  eq(accel35, 3.02, 'accelerated floor cuts allowed pullback (0.97pp -> 0.485pp) to +3.02%');
+
+  const dir = makeTempDir();
+  try {
+    let lastPx = '800';
+    let liqPx = '1050';
+    let actualLever = '2.0';
+    let exactNotional = '40';
+    let totalPnl = '0.73'; // 3.65% gross - 0.15% = 3.50% net
+    let gridProfit = '0.90';
+    let floatProfit = '-0.17';
+    let botState = 'running';
+
+    const makeRaw = () => ({
+      algoId: '4170000000000000002',
+      instId: 'ZEC-USD_UM_XPERP-310530',
+      direction: 'short',
+      state: botState,
+      last: lastPx,
+      minPx: '760',
+      maxPx: '840',
+      gridNum: '20',
+      lever: '10',
+      actualLever,
+      investment: '20',
+      investmentCcy: 'USDC',
+      liqPx,
+      tpRatio: '0.225',
+      slRatio: '0.025',
+      totalPnl,
+      gridProfit,
+      floatProfit,
+      arbitrageNum: '6',
+      cTime: String(Date.now() - 1800_000),
+      uTime: String(Date.now()),
+    });
+
+    const monitor = new BtcXPerpSignalMonitor(
+      {
+        hasCredentials: () => true,
+        isCredentialsPermanentlyFailed: () => false,
+        resolveLiveInstrumentId: async () => 'ZEC-USD_UM_XPERP-310530',
+        getKlines: async () => [],
+        getTickerPrice: async () => Number(lastPx),
+        fetchMarketIntelligenceExtras: async () => ({
+          openInterestUSD: 15_000_000,
+          fundingRatePct: 0.01,
+          nextFundingRatePct: 0.01,
+          orderBookImbalance: 0.8,
+          orderBookDepthUSD: 300_000,
+          spreadBps: 2,
+        }),
+        getNativeContractGridBots: async (mode) =>
+          mode === 'pending' && botState === 'running' ? [makeRaw()] : [],
+        getNativeContractGridDetails: async () => makeRaw(),
+        getNativeContractGridPositions: async () => [
+          { pos: '-1', avgPx: '800', notionalUsd: exactNotional, mgnRatio: '2.5', imr: '8', mmr: '2' },
+        ],
+      },
+      {
+        asset: 'ZEC',
+        dataDir: dir,
+        trailingControlPort: {
+          amendNativeContractGrid: async () => true,
+          stopNativeContractGrid: async () => {
+            botState = 'stopped';
+            return true;
+          },
+          closeNativeContractGridPosition: async () => true,
+          getTakerFeeRate: () => 0.0005,
+        },
+      }
+    );
+
+    monitor.updateConfig({
+      autoManagement: {
+        ...DEFAULT_AUTO_MANAGEMENT_CONFIG,
+        autoBreakEvenLock: true,
+        breakEvenActivatePct: 1.5,
+        breakEvenFloorPct: 0.3,
+        autoTightenSlOnRisk: false,
+        autoExitOnCriticalIpi: false,
+        autoAddMarginOnLiqRisk: false,
+      },
+    });
+
+    await monitor.syncMonitoredBots();
+    await monitor.configureBotTrailingTp({
+      algoId: '4170000000000000002',
+      enabled: true,
+      initialTpPct: 7.5,
+      pullbackPp: 0.5,
+      reserveTpPct: 22.5,
+    });
+
+    // Normal inside-band sync at +3.50% net -> normal floor 2.53%, acceleratedLockActive false
+    const sNormal = await monitor.syncMonitoredBots();
+    eq(sNormal.activeBots[0].autoProtection?.breakEvenFloorPct, 2.53, 'normal floor +2.53% inside band');
+    ok(!sNormal.activeBots[0].autoProtection?.acceleratedLockActive, 'accelerated mode inactive inside band');
+
+    // Adverse breakout above maxPx ($850 > $840 -> OUT_HIGH on short) + high IPI (>= 55 via high saturation + tight liq)
+    lastPx = '850';
+    liqPx = '910'; // (910-850)/850 = 7.05% liq dist -> pushes IPI well above 55
+    actualLever = '7.5';
+    exactNotional = '150';
+    const sAccel = await monitor.syncMonitoredBots();
+    ok((sAccel.activeBots[0].inventoryAdvisory?.ipi ?? 0) >= 55, 'IPI reached >= 55 on adverse breakout');
+    eq(sAccel.activeBots[0].limitStatus, 'OUT_HIGH', 'short bot is OUT_HIGH');
+    eq(sAccel.activeBots[0].autoProtection?.acceleratedLockActive, true, 'activates accelerated Profit-Lock');
+    ok((sAccel.activeBots[0].autoProtection?.breakEvenFloorPct ?? 0) >= 3.0, 'raises floor with 50% pullback reduction');
+    const peakLockedFloor = sAccel.activeBots[0].autoProtection?.breakEvenFloorPct!;
+
+    // Price recovers inside band and IPI drops below 55 -> floor NEVER decreases (Rule 4)
+    lastPx = '800';
+    liqPx = '1050';
+    actualLever = '2.0';
+    exactNotional = '40';
+    const sBackInside = await monitor.syncMonitoredBots();
+    ok((sBackInside.activeBots[0].inventoryAdvisory?.ipi ?? 99) < 55, 'IPI cooled below 55 back inside band');
+    eq(
+      sBackInside.activeBots[0].autoProtection?.breakEvenFloorPct,
+      peakLockedFloor,
+      'Rule 4: protected profit floor never decreases after cooling back inside band'
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('41. Post-mortem exit check tracks +15m and +1h price outcome by direction', async () => {
+  eq(detectPostMortemExitType('Trailing TP declanșat (Peak +8.2%)'), 'TRAILING_TP', 'detects TRAILING_TP');
+  eq(detectPostMortemExitType('Profit-Lock ACCELERAT declanșat (Peak +4.5%)'), 'PROFIT_LOCK', 'detects PROFIT_LOCK');
+  eq(detectPostMortemExitType('Închidere manuală'), null, 'ignores manual close');
+
+  eq(
+    classifyPostMortemMove({ direction: 'short', exitPrice: 100, marketPrice: 101 }).verdict,
+    'SAVED_PROFIT',
+    'short exited before +1% bounce => SAVED_PROFIT'
+  );
+  eq(
+    classifyPostMortemMove({ direction: 'long', exitPrice: 100, marketPrice: 101 }).verdict,
+    'EXITED_EARLY',
+    'long exited before +1% rally => EXITED_EARLY'
+  );
+
+  const dir = makeTempDir();
+  try {
+    const uTime = Date.now() - 65 * 60_000; // closed 65m ago so both +15m and +1h windows qualify
+    const closedRaw = {
+      algoId: '4170000000000000099',
+      instId: 'ZEC-USD_UM_XPERP-310530',
+      direction: 'short',
+      state: 'stopped',
+      last: '100',
+      minPx: '95',
+      maxPx: '105',
+      gridNum: '20',
+      lever: '10',
+      investment: '50',
+      totalPnl: '1.8',
+      gridProfit: '2.0',
+      floatProfit: '-0.2',
+      arbitrageNum: '12',
+      cTime: String(uTime - 3600_000),
+      uTime: String(uTime),
+      closeReasonLabel: 'Profit-Lock ACCELERAT declanșat (Peak +4.10%)',
+    };
+
+    const monitor = new BtcXPerpSignalMonitor(
+      {
+        hasCredentials: () => true,
+        isCredentialsPermanentlyFailed: () => false,
+        resolveLiveInstrumentId: async () => 'ZEC-USD_UM_XPERP-310530',
+        getKlines: async () => [],
+        getTickerPrice: async () => 101.25,
+        fetchMarketIntelligenceExtras: async () => null,
+        getNativeContractGridBots: async (mode) => (mode === 'history' ? [closedRaw] : []),
+        getNativeContractGridDetails: async () => closedRaw,
+      },
+      { asset: 'ZEC', dataDir: dir }
+    );
+
+    await monitor.syncMonitoredBots();
+    const st = monitor.getFullStatus();
+    const rec = st.attributionRecords?.find((r) => r.algoId === '4170000000000000099');
+    ok(rec?.postMortem, 'initializes postMortem record in attributionArchive');
+    eq(rec?.postMortem?.exitType, 'PROFIT_LOCK', 'records PROFIT_LOCK exitType');
+    eq(rec?.postMortem?.exitPrice, 100, 'captures exit price $100');
+    eq(rec?.postMortem?.eval15mVerdict, 'SAVED_PROFIT', 'evaluates +15m verdict as SAVED_PROFIT');
+    eq(rec?.postMortem?.eval1hVerdict, 'SAVED_PROFIT', 'evaluates +1h verdict as SAVED_PROFIT');
+    eq(rec?.postMortem?.eval1hMovePct, 1.25, 'computes +1.25% move after exit');
+    const cb = st.recentClosedBots.find((b) => b.algoId === '4170000000000000099');
+    eq(cb?.postMortem?.eval1hVerdict, 'SAVED_PROFIT', 'attaches postMortem onto recentClosedBots');
+
+    eq(st.attributionSummary?.postMortemStats?.totalTracked, 1, 'attributionSummary counts postMortem tracked bots');
+    eq(st.attributionSummary?.postMortemStats?.savedProfitCount, 1, 'attributionSummary counts savedProfit');
+    eq(st.attributionSummary?.postMortemStats?.byExitType[0]?.exitType, 'PROFIT_LOCK', 'groups postMortem by exitType');
+    eq(st.attributionSummary?.postMortemStats?.byExitType[0]?.avgMove1hPct, 1.25, 'computes avgMove1hPct by exitType');
+
+    const synthSummary = computeAttributionSummary([
+      rec!,
+      { ...rec!, algoId: 'p2', postMortem: { ...rec!.postMortem!, eval1hVerdict: 'SAVED_PROFIT' } },
+      { ...rec!, algoId: 'p3', postMortem: { ...rec!.postMortem!, eval1hVerdict: 'SAVED_PROFIT' } },
+    ]);
+    eq(synthSummary.postMortemStats?.savedProfitPct, 100, 'computes 100% savedProfit across 3 Profit-Lock exits');
+    ok(
+      synthSummary.insights.some((line) => line.includes('Calibrare Post-Mortem [Profit-Lock]')),
+      'emits Post-Mortem calibration insight once >= 3 exits are evaluated'
+    );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

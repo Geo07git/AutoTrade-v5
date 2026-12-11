@@ -1244,6 +1244,14 @@ async function startServer() {
           'Trailing_TP_Floor_Pct',
           'Trailing_Shift_Count',
           'Trailing_Shift_Direction',
+          'PostMortem_Exit_Type',
+          'PostMortem_Exit_Px',
+          'PostMortem_15m_Px',
+          'PostMortem_15m_Move_Pct',
+          'PostMortem_15m_Verdict',
+          'PostMortem_1h_Px',
+          'PostMortem_1h_Move_Pct',
+          'PostMortem_1h_Verdict',
         ];
         rows = closed.map((b) => [
           b.algoId,
@@ -1270,6 +1278,14 @@ async function startServer() {
           String(b.trailingTp?.floorPnlPct ?? ''),
           String(b.rangeShiftCount ?? 0),
           b.rangeShiftDirection || '',
+          b.postMortem?.exitType || '',
+          String(b.postMortem?.exitPrice ?? ''),
+          String(b.postMortem?.eval15mPrice ?? ''),
+          String(b.postMortem?.eval15mMovePct ?? ''),
+          b.postMortem?.eval15mVerdict || '',
+          String(b.postMortem?.eval1hPrice ?? ''),
+          String(b.postMortem?.eval1hMovePct ?? ''),
+          b.postMortem?.eval1hVerdict || '',
         ]);
         filename = `native_grid_bots_${new Date().toISOString().slice(0, 10)}.csv`;
       } else if (dataset === 'attribution' || dataset === 'attribution_archive') {
@@ -1298,6 +1314,14 @@ async function startServer() {
           'Trailing_Shift_Count',
           'Trailing_Shift_Direction',
           'Motiv_Inchidere',
+          'PostMortem_Exit_Type',
+          'PostMortem_Exit_Px',
+          'PostMortem_15m_Px',
+          'PostMortem_15m_Move_Pct',
+          'PostMortem_15m_Verdict',
+          'PostMortem_1h_Px',
+          'PostMortem_1h_Move_Pct',
+          'PostMortem_1h_Verdict',
         ];
         rows = archive.map((r) => [
           r.algoId,
@@ -1323,6 +1347,14 @@ async function startServer() {
           String(r.rangeShiftCount ?? 0),
           r.rangeShiftDirection || '',
           r.closeReasonLabel || '',
+          r.postMortem?.exitType || '',
+          String(r.postMortem?.exitPrice ?? ''),
+          String(r.postMortem?.eval15mPrice ?? ''),
+          String(r.postMortem?.eval15mMovePct ?? ''),
+          r.postMortem?.eval15mVerdict || '',
+          String(r.postMortem?.eval1hPrice ?? ''),
+          String(r.postMortem?.eval1hMovePct ?? ''),
+          r.postMortem?.eval1hVerdict || '',
         ]);
         filename = `attribution_archive_${new Date().toISOString().slice(0, 10)}.csv`;
       } else if (dataset === 'audit' || dataset === 'logs') {

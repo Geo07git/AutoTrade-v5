@@ -2003,6 +2003,22 @@ export interface XPerpAttributionRecord {
   previousMinPx?: number;
   previousMaxPx?: number;
   entryContext?: XPerpBotEntryContext;
+  postMortem?: XPerpPostMortemCheck;
+}
+
+export type XPerpPostMortemVerdict = 'SAVED_PROFIT' | 'EXITED_EARLY' | 'NEUTRAL';
+
+export interface XPerpPostMortemCheck {
+  exitPrice: number;
+  exitTime: number;
+  exitType: 'TRAILING_TP' | 'PROFIT_LOCK' | 'BREAK_EVEN' | 'EMERGENCY_EXIT';
+  eval15mPrice?: number;
+  eval15mMovePct?: number;
+  eval15mVerdict?: XPerpPostMortemVerdict;
+  eval1hPrice?: number;
+  eval1hMovePct?: number;
+  eval1hVerdict?: XPerpPostMortemVerdict;
+  updatedAt: number;
 }
 
 export interface XPerpAttributionBucketStats {
@@ -2014,6 +2030,32 @@ export interface XPerpAttributionBucketStats {
   profitFactor: number | null;
   expectancyUSD: number;
   avgHoldHours: number;
+}
+
+export interface XPerpPostMortemExitBucket {
+  exitType: XPerpPostMortemCheck['exitType'];
+  totalCount: number;
+  evaluatedCount: number;
+  savedProfitCount: number;
+  exitedEarlyCount: number;
+  neutralCount: number;
+  savedProfitPct: number;
+  exitedEarlyPct: number;
+  avgNetPnlPct: number;
+  avgMove15mPct: number | null;
+  avgMove1hPct: number | null;
+}
+
+export interface XPerpPostMortemSummary {
+  totalTracked: number;
+  totalEvaluated: number;
+  pendingCount: number;
+  savedProfitCount: number;
+  exitedEarlyCount: number;
+  neutralCount: number;
+  savedProfitPct: number;
+  exitedEarlyPct: number;
+  byExitType: XPerpPostMortemExitBucket[];
 }
 
 export interface XPerpAttributionSummary {
@@ -2034,6 +2076,7 @@ export interface XPerpAttributionSummary {
   byMarketRegime: XPerpAttributionBucketStats[];
   byVolatilityRegime: XPerpAttributionBucketStats[];
   insights: string[];
+  postMortemStats?: XPerpPostMortemSummary;
 }
 
 export interface RpiAssetRankingEntry {
@@ -2266,6 +2309,7 @@ export interface BtcMonitoredBot {
   autoProtection?: XPerpBotAutoProtectionState;
   unitEconomics?: XPerpBotUnitEconomics;
   entryContext?: XPerpBotEntryContext;
+  postMortem?: XPerpPostMortemCheck;
   cTime: number;
   uTime: number;
   confirmedClosedAt?: number;
@@ -2276,6 +2320,7 @@ export interface XPerpBotAutoProtectionState {
   breakEvenArmed: boolean;
   breakEvenPeakPct?: number | null;
   breakEvenFloorPct: number | null;
+  acceleratedLockActive?: boolean;
   adaptiveSlTightened: boolean;
   adaptiveSlRatioPct?: number;
   criticalIpiConfirmations: number;
