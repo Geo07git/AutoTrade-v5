@@ -3864,6 +3864,199 @@ test('TOP_MOVER volume & continuity filter: rejects <$100k or zero-volume-hour c
 });
 
 // ---------------------------------------------------------------------------
+// 34. Directional Fade Calculations (Pre-trade Long/Short + Active Bot Telemetry)
+// ---------------------------------------------------------------------------
+test('directional fade: computes fade zone, SL ATR capacity, recovery cycles & live directional profit fade (Neutral untouched)', () => {
+  const shortModel = computeDirectionalGridModel({
+    asset: 'BTC',
+    botType: 'Short Grid',
+    openPrice: 9800,
+    rangeSpanUSD: 1000,
+    gridNum: 10,
+    marginUSD: 100,
+    leverage: 5,
+    openPositionOnCreation: true,
+    atr1hPct: 0.5,
+    atr15mPct: 0.25,
+    trailingPullbackPp: 1.0,
+  })!;
+  ok(Boolean(shortModel?.fade), 'Short Grid populates fade calculations');
+  eq(shortModel.fade.fadeSide, 'RALLY_SELL', 'Short Grid fades rallies');
+  eq(shortModel.fade.fadeExtremePx, 9898, 'Short Grid fade extreme = maxPx (9898)');
+  eq(shortModel.fade.fadeEntryPx, 9898, 'Short Grid fade entry clamped at maxPx when 1 step exceeds +1%');
+  eq(shortModel.fade.fadeMidPx, 9849, 'Short Grid fade midpoint = (9800 + 9898) / 2 = 9849');
+  eq(shortModel.fade.fadeZonePct, 1, 'Short Grid fadeZonePct matches 1.0%');
+  eq(shortModel.fade.fadeTriggerPx, 9996, 'Short Grid fadeTriggerPx matches +2% adverse trailing trigger');
+  ok(shortModel.fade.fadeMaxAdversePct > 0.4, 'Short Grid fadeMaxAdversePct reflects SL move budget');
+  ok((shortModel.fade.fadeAtr1hMultiple ?? 0) > 0.8, 'computes fadeAtr1hMultiple from atr1hPct');
+  eq(shortModel.fade.fadeAtr15mMultiple, 4, '1.0% fade zone / 0.25% ATR15m = 4.0x');
+  ok((shortModel.fade.fadeRecoveryCyclesPerStep ?? 0) >= 5, 'computes cycles to recover a 1-step fade');
+  eq(shortModel.fade.fadeProfitGivebackPp, 1, 'profit giveback tolerance = 1.0 pp');
+  eq(shortModel.fade.fadeProfitGivebackUSD, 1, '1.0 pp on $100 margin = $1.00 giveback');
+
+  const longModel = computeDirectionalGridModel({
+    asset: 'ALLO' as any,
+    botType: 'Long Grid',
+    openPrice: 0.16,
+    rangeSpanUSD: 0.025,
+    gridNum: 25,
+    marginUSD: 40,
+    leverage: 5,
+    openPositionOnCreation: false,
+    atr1hPct: 1.2,
+    atr15mPct: 0.4,
+    trailingPullbackPp: 1.2,
+  })!;
+  ok(Boolean(longModel?.fade), 'Long Grid populates fade calculations');
+  eq(longModel.fade.fadeSide, 'PULLBACK_BUY', 'Long Grid fades dips');
+  eq(longModel.fade.fadeExtremePx, longModel.minPx, 'Long Grid fade extreme = minPx');
+  ok(longModel.fade.fadeEntryPx < 0.16 && longModel.fade.fadeEntryPx >= longModel.minPx, 'Long Grid fadeEntryPx sits inside lower fade zone');
+  ok(longModel.fade.fadeMidPx < 0.16 && longModel.fade.fadeMidPx > longModel.minPx, 'Long Grid fadeMidPx sits inside lower fade zone');
+  eq(longModel.fade.fadeProfitGivebackPp, 1.2, 'respects configured trailing pullback pp');
+  eq(longModel.fade.fadeProfitGivebackUSD, 0.48, '1.2% of $40 = $0.48 giveback');
+
+  // Neutral Grid isolation check
+  eq(
+    computeDirectionalGridModel({
+      asset: 'BTC',
+      botType: 'Neutral Grid',
+      openPrice: 90000,
+      rangeSpanUSD: 1000,
+    }),
+    undefined,
+    'Neutral Grid does not emit directional or fade model'
+  );
+
+  // Live active directional vs neutral bot telemetry in computeBotUnitEconomics
+  const baseBot: BtcMonitoredBot = {
+    algoId: '1',
+    instId: 'BTC-USD_UM_XPERP-310530',
+    direction: 'short',
+    state: 'running',
+    currentPx: 9850,
+    minPx: 9000,
+    maxPx: 10000,
+    gridNum: 10,
+    lever: 5,
+    investedMarginUSD: 100,
+    gridProfitUSD: 4,
+    floatProfitUSD: 1.2,
+    totalPnlUSD: 5.2,
+    totalPnlPct: 5.2,
+    arbitrageNum: 12,
+    bandPositionPct: 85,
+    tpProgressPct: 100,
+    slProgressPct: 0,
+    trailingTp: {
+      algoId: '1',
+      enabled: true,
+      initialTpPct: 5,
+      pullbackPp: 1,
+      reserveTpPct: 15,
+      status: 'ARMED',
+      peakPnlPct: 5.8,
+      floorPnlPct: 4.8,
+      lastNetPnlPct: 5.2,
+      exitCostBufferPct: 0.1,
+      reserveTpAmended: true,
+      lastUpdatedAt: Date.now(),
+    },
+    cTime: Date.now() - 3_600_000,
+    uTime: Date.now(),
+  };
+
+  const shortEcon = computeBotUnitEconomics({ bot: baseBot });
+  ok(Boolean(shortEcon.directionalFade), 'active short bot computes directionalFade');
+  eq(shortEcon.directionalFade!.fadeSide, 'RALLY_SELL', 'active short bot fadeSide is RALLY_SELL');
+  eq(shortEcon.directionalFade!.profitFadeFromPeakPp, 0.6, '5.8% peak - 5.2% current = 0.60pp profit fade');
+  eq(shortEcon.directionalFade!.fadeMarginToFloorPp, 0.4, '5.2% current - 4.8% floor = 0.40pp buffer');
+  ok(Math.abs((shortEcon.directionalFade!.adverseFadeEdgePct ?? 0) - 1.52) < 0.05, 'adverse fade edge distance to 10000 (~1.52%)');
+  eq(shortEcon.directionalFade!.adverseFadeUsedPctOfBand, 85, 'short bot adverse fade progress = bandPositionPct');
+
+  const neutralEcon = computeBotUnitEconomics({
+    bot: { ...baseBot, direction: 'neutral' },
+  });
+  eq(neutralEcon.directionalFade, null, 'neutral bot keeps directionalFade null');
+});
+
+// ---------------------------------------------------------------------------
+// 35. Inverse Directional Bot ("Fade" opposite direction asymmetric min/max)
+// ---------------------------------------------------------------------------
+test('inverse directional bot (Fade): directional Long Grid emits asymmetric Short Grid minPx/maxPx & trailing', async () => {
+  const dir = makeTempDir();
+  try {
+    // Sustained bullish trend -> ADX >= 22, positive EMA alignment -> Long Grid
+    const mkTrendBars = (count: number, startPx: number, step: number): Kline[] => {
+      const bars: Kline[] = [];
+      const t0 = Date.UTC(2026, 10, 1, 0, 0, 0);
+      let px = startPx;
+      for (let i = 0; i < count; i++) {
+        const open = px;
+        px = px + step + Math.sin(i * 0.4) * (step * 0.25);
+        bars.push({
+          timestamp: t0 + i * 3600_000,
+          open: parseFloat(open.toFixed(5)),
+          high: parseFloat((Math.max(open, px) + step * 0.8).toFixed(5)),
+          low: parseFloat((Math.min(open, px) - step * 0.4).toFixed(5)),
+          close: parseFloat(px.toFixed(5)),
+          volume: 500_000,
+        });
+      }
+      return bars;
+    };
+
+    const klines1h = mkTrendBars(180, 0.095, 0.00018);
+    const klines15m = mkTrendBars(120, 0.118, 0.00004);
+    const klines4h = mkTrendBars(80, 0.085, 0.00045);
+    const currentPx = klines15m[klines15m.length - 1].close;
+
+    const okxPort: BtcReadOnlyOkxPort = {
+      hasCredentials: () => false,
+      isCredentialsPermanentlyFailed: () => false,
+      resolveLiveInstrumentId: async () => 'CAP-USD_UM_XPERP-311201',
+      findTopGainerXPerpCandidate: async () => ({
+        instId: 'CAP-USD_UM_XPERP-311201',
+        baseSymbol: 'CAP',
+        currentPrice: currentPx,
+        priceChange24hPct: 12.4,
+        turnover24hUSDT: 400_000,
+      }),
+      getKlines: async (_sym, interval) =>
+        interval === '15m' ? klines15m : interval === '4H' ? klines4h : klines1h,
+      getTickerPrice: async () => currentPx,
+      fetchMarketIntelligenceExtras: async () => ({
+        openInterestUSD: 3_000_000,
+        fundingRatePct: 0.015,
+        nextFundingRatePct: 0.015,
+        orderBookImbalance: 0.35,
+        orderBookDepthUSD: 250_000,
+        spreadBps: 4.0,
+      }),
+      getNativeContractGridBots: async () => [],
+      getNativeContractGridDetails: async () => null,
+    };
+
+    const monitor = new BtcXPerpSignalMonitor(okxPort, { asset: 'TOP_MOVER', dataDir: dir });
+    const rec = await monitor.runMarketAnalysis('MANUAL');
+
+    eq(rec.recommendedBotType, 'Long Grid', 'bullish trend resolves Long Grid');
+    eq(rec.direction, 'LONG', 'primary direction is LONG');
+    ok(Boolean(rec.directionalCalculation), 'primary directionalCalculation populated');
+    ok(Boolean(rec.inverseDirectionalCalculation), 'inverseDirectionalCalculation (Fade) populated');
+
+    const inv = rec.inverseDirectionalCalculation!;
+    eq(inv.strategyType, 'Short Grid', 'inverse bot is Short Grid');
+    eq(inv.direction, 'SHORT', 'inverse direction is SHORT');
+    ok(inv.minPx < currentPx && currentPx < inv.maxPx, 'inverse asymmetric band encloses current price');
+    ok(inv.minPx < rec.minPx && inv.maxPx < rec.maxPx, 'Short Grid asymmetric band sits lower than Long Grid band');
+    ok(inv.favorableRoomUSD > inv.adverseRoomUSD, 'Short Grid keeps more room below price than above');
+    ok(rec.inverseOpenPositionOnCreation !== undefined, 'evaluates inverseOpenPositionOnCreation');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
 const run = async (): Promise<void> => {

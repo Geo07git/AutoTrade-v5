@@ -27,6 +27,7 @@ import {
   XPerpBotEntryContext,
   XPerpBotLimitStatus,
   XPerpBotTypeRecommendation,
+  XPerpDirectionalGridCalculation,
   XPerpInventoryAdvisoryState,
   XPerpLiveEligibilityStatus,
   XPerpTrailingRecommendation,
@@ -6038,9 +6039,86 @@ export class BtcXPerpSignalMonitor {
         takerFeeRate: feeRates.takerFeeRate,
         spreadBps: extras.spreadBps,
         fundingRate8hPct: extras.fundingRatePct,
+        atr1hPct: atr1h.atrPct,
+        atr15mPct: atr15m.atrPct,
+        trailingPullbackPp: this.state.config.autoManagement?.defaultTrailingPullbackPp ?? 1.0,
         priceDecimals: pxDec,
         gridDecimals: gridDec,
       });
+
+      let inverseDirectionalCalculation: XPerpDirectionalGridCalculation | undefined;
+      let inverseOpenPositionOnCreation: boolean | undefined;
+      let inverseOpenPositionOnCreationReason: string | undefined;
+
+      if (botTypeEval.botType === 'Long Grid' || botTypeEval.botType === 'Short Grid') {
+        const invDirection: BtcGridDirection = direction === 'LONG' ? 'SHORT' : 'LONG';
+        const invBotType: 'Long Grid' | 'Short Grid' =
+          invDirection === 'LONG' ? 'Long Grid' : 'Short Grid';
+        const prevInv = prevRec?.inverseDirectionalCalculation;
+        const canReusePrevInv =
+          reuseExistingProposal &&
+          prevInv !== undefined &&
+          prevInv.strategyType === invBotType &&
+          currentPrice > prevInv.minPx &&
+          currentPrice < prevInv.maxPx;
+
+        const invRange = canReusePrevInv
+          ? {
+              minPx: prevInv.minPx,
+              maxPx: prevInv.maxPx,
+              rangeSpanUSD: prevInv.rangeSpanUSD,
+              gridStepUSD: prevInv.gridStepUSD,
+              gridNum: prevInv.gridNum,
+            }
+          : computeDynamicGridRangeForAsset({
+              asset: this.assetSpec.asset,
+              currentPrice,
+              direction: invDirection,
+              botType: invBotType,
+              atr1hUSD: atr1h.atrUsd,
+              nearestSupport,
+              nearestResistance,
+            });
+
+        const invOpenPosEval = evaluateOpenPositionOnCreation({
+          botType: invBotType,
+          direction: invDirection,
+          currentPrice,
+          minPx: invRange.minPx,
+          maxPx: invRange.maxPx,
+          liveDirectionalBias: -liveDirectionalBias,
+          adx1h: di1h.adx,
+          rpiSnapshot,
+          riskStatus,
+          finalScore,
+        });
+        inverseOpenPositionOnCreation = invOpenPosEval.openPositionOnCreation;
+        inverseOpenPositionOnCreationReason = invOpenPosEval.reason;
+
+        inverseDirectionalCalculation = computeDirectionalGridModel({
+          asset: this.assetSpec.asset,
+          botType: invBotType,
+          openPrice: currentPrice,
+          rangeSpanUSD: invRange.rangeSpanUSD,
+          gridNum: invRange.gridNum,
+          minPx: invRange.minPx,
+          maxPx: invRange.maxPx,
+          marginUSD: simMarginUSD,
+          leverage: simLeverage,
+          slMarginPct: BTC_SL_MARGIN_PCT,
+          tpMarginPct: BTC_TP_MARGIN_PCT,
+          openPositionOnCreation: invOpenPosEval.openPositionOnCreation,
+          makerFeeRate: feeRates.makerFeeRate,
+          takerFeeRate: feeRates.takerFeeRate,
+          spreadBps: extras.spreadBps,
+          fundingRate8hPct: extras.fundingRatePct,
+          atr1hPct: atr1h.atrPct,
+          atr15mPct: atr15m.atrPct,
+          trailingPullbackPp: this.state.config.autoManagement?.defaultTrailingPullbackPp ?? 1.0,
+          priceDecimals: pxDec,
+          gridDecimals: gridDec,
+        });
+      }
 
       const resolvedBaseSymbol =
         this.assetSpec.asset === 'TOP_MOVER'
@@ -6104,6 +6182,9 @@ export class BtcXPerpSignalMonitor {
         slStressTest,
         preTradeUnitEconomics,
         directionalCalculation,
+        inverseDirectionalCalculation,
+        inverseOpenPositionOnCreation,
+        inverseOpenPositionOnCreationReason,
         issuedAt: proposalIssuedAt,
         validUntil: proposalValidUntil,
       };
@@ -6381,13 +6462,18 @@ export class BtcXPerpSignalMonitor {
         ? `Sizing optim: $${rec.recommendedMarginUSD} @ ${rec.recommendedLeverage}x (min $${rec.minMarginForFullGridsUSD ?? rec.recommendedMarginUSD})\n`
         : '';
 
+    const inv = rec.inverseDirectionalCalculation;
+    const fadeSuffix = inv
+      ? ` | Fade ${inv.direction}: $${inv.minPx.toFixed(gridDec)}–$${inv.maxPx.toFixed(gridDec)}`
+      : '';
+
     return (
       `${header}\n` +
       `Tip: ${rec.recommendedBotType || 'Neutral Grid'} · Open a position on creation: ${rec.openPositionOnCreation ? 'DA (ON)' : 'NU (OFF)'}\n` +
       `Interval: $${rec.minPx.toFixed(gridDec)}–$${rec.maxPx.toFixed(gridDec)} | ${rec.gridNum} grile (pas $${rec.gridStepUSD.toFixed(stepDec)}${rec.gridStepPct ? ` / ${rec.gridStepPct.toFixed(2)}%` : ''})\n` +
       sizingLine +
       `Preț: $${rec.currentPrice.toFixed(pxDec)} | TP ${rec.tpMarginPct}% / SL ${rec.slMarginPct}% marjă\n` +
-      `Trailing: ${trailingLine}\n` +
+      `Trailing: ${trailingLine}${fadeSuffix}\n` +
       `Scor: ${scoreStr} (RPI ${rpiAdjStr}) | Prob: ${probStr}` +
       riskLine
     );

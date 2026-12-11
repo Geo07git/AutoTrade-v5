@@ -10,6 +10,7 @@ import {
   XPerpBotTypeRecommendation,
   XPerpBotUnitEconomics,
   XPerpCorrelationPair,
+  XPerpDirectionalFadeCalculation,
   XPerpDirectionalGridCalculation,
   XPerpMarketRegime,
   XPerpMarketRegimeAssessment,
@@ -672,6 +673,9 @@ export function computeDirectionalGridModel(params: {
   favorableExtensionGrids?: number;
   adverseBandOffsetPct?: number;
   adverseTrailingTriggerPct?: number;
+  atr1hPct?: number | null;
+  atr15mPct?: number | null;
+  trailingPullbackPp?: number;
   priceDecimals?: number;
   gridDecimals?: number;
 }): XPerpDirectionalGridCalculation | undefined {
@@ -693,6 +697,9 @@ export function computeDirectionalGridModel(params: {
     favorableExtensionGrids = DIRECTIONAL_FAVORABLE_EXTENSION_GRIDS,
     adverseBandOffsetPct = DIRECTIONAL_ADVERSE_BAND_OFFSET_PCT,
     adverseTrailingTriggerPct = DIRECTIONAL_ADVERSE_TRAILING_TRIGGER_PCT,
+    atr1hPct = null,
+    atr15mPct = null,
+    trailingPullbackPp = 1.0,
   } = params;
 
   if (botType === 'Neutral Grid') {
@@ -887,6 +894,45 @@ export function computeDirectionalGridModel(params: {
   );
   const netRiskRewardRatio = round2(Math.max(0, netEstimatedProfitUSD) / effectiveRiskAtSlUSD);
 
+  const fadeSide: XPerpDirectionalFadeCalculation['fadeSide'] =
+    direction === 'LONG' ? 'PULLBACK_BUY' : 'RALLY_SELL';
+  const fadeExtremePx = adverseLimitPx;
+  const fadeEntryPx =
+    direction === 'LONG'
+      ? roundGrid(Math.max(fadeExtremePx, safeOpen - gridStepUSD))
+      : roundGrid(Math.min(fadeExtremePx, safeOpen + gridStepUSD));
+  const fadeMidPx = roundGrid((safeOpen + fadeExtremePx) / 2);
+  const fadeOneStepExposureCostUSD = round4(effectiveExposureUSD * (gridStepPct / 100));
+  const fadeRecoveryCyclesPerStep =
+    netCycleUSD > 0 ? Math.max(1, Math.ceil(fadeOneStepExposureCostUSD / netCycleUSD)) : null;
+  const fadeProfitGivebackPp = round2(Math.max(0.1, trailingPullbackPp || 1.0));
+  const fadeProfitGivebackUSD = round2(safeMargin * (fadeProfitGivebackPp / 100));
+
+  const fade: XPerpDirectionalFadeCalculation = {
+    fadeSide,
+    fadeEntryPx,
+    fadeMidPx,
+    fadeExtremePx,
+    fadeZonePct: effectiveAdverseOffsetPct,
+    fadeGrids: adverseGridsApprox,
+    fadeTriggerPx: adverseTrailingThresholdPx,
+    fadeTriggerMovePct: safeTrailingPct,
+    fadeMaxAdversePct: slMovePctEffectiveExposure,
+    fadeBufferBeyondBandPct: round3(Math.max(0, slMovePctEffectiveExposure - effectiveAdverseOffsetPct)),
+    fadeAtr1hMultiple:
+      typeof atr1hPct === 'number' && Number.isFinite(atr1hPct) && atr1hPct > 0
+        ? round2(slMovePctEffectiveExposure / atr1hPct)
+        : null,
+    fadeAtr15mMultiple:
+      typeof atr15mPct === 'number' && Number.isFinite(atr15mPct) && atr15mPct > 0
+        ? round2(effectiveAdverseOffsetPct / atr15mPct)
+        : null,
+    fadeOneStepExposureCostUSD,
+    fadeRecoveryCyclesPerStep,
+    fadeProfitGivebackPp,
+    fadeProfitGivebackUSD,
+  };
+
   return {
     strategyType: botType,
     direction,
@@ -945,6 +991,7 @@ export function computeDirectionalGridModel(params: {
     cyclesForTp5,
     trailingTpSeparateNote:
       'Trailing TP este gestionat separat de TB5 (protecție dinamică la +5% net și retragere configurabilă).',
+    fade,
   };
 }
 
@@ -1005,6 +1052,46 @@ export function computeBotUnitEconomics(params: {
         : round4(-sign * estPosNotional * (fundingRate8hPct / 100) * 3);
   }
 
+  let directionalFade: XPerpBotUnitEconomics['directionalFade'] = null;
+  if (bot.direction === 'long' || bot.direction === 'short') {
+    const peakPct = bot.trailingTp?.peakPnlPct;
+    const floorPct = bot.trailingTp?.floorPnlPct;
+    const profitFadeFromPeakPp =
+      typeof peakPct === 'number' && Number.isFinite(peakPct)
+        ? round2(Math.max(0, peakPct - netPnlPct))
+        : null;
+    const fadeMarginToFloorPp =
+      typeof floorPct === 'number' && Number.isFinite(floorPct)
+        ? round2(netPnlPct - floorPct)
+        : null;
+    const adverseFadeEdgePct =
+      bot.currentPx > 0
+        ? bot.direction === 'long'
+          ? bot.minPx > 0
+            ? round2(((bot.currentPx - bot.minPx) / bot.currentPx) * 100)
+            : null
+          : bot.maxPx > 0
+          ? round2(((bot.maxPx - bot.currentPx) / bot.currentPx) * 100)
+          : null
+        : null;
+    const adverseFadeUsedPctOfBand =
+      typeof bot.bandPositionPct === 'number' && Number.isFinite(bot.bandPositionPct)
+        ? round2(
+            bot.direction === 'long'
+              ? Math.max(0, Math.min(100, 100 - bot.bandPositionPct))
+              : Math.max(0, Math.min(100, bot.bandPositionPct))
+          )
+        : null;
+
+    directionalFade = {
+      fadeSide: bot.direction === 'long' ? 'PULLBACK_BUY' : 'RALLY_SELL',
+      profitFadeFromPeakPp,
+      fadeMarginToFloorPp,
+      adverseFadeEdgePct,
+      adverseFadeUsedPctOfBand,
+    };
+  }
+
   return {
     realizedGridProfitUSD,
     floatingUnpairedUSD,
@@ -1019,6 +1106,7 @@ export function computeBotUnitEconomics(params: {
     fundingDragPctOfGridProfit,
     projectedDailyFundingUSD,
     feeDragPctOfGridProfit,
+    directionalFade,
   };
 }
 

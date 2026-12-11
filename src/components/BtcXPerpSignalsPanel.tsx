@@ -695,11 +695,21 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
       : tr.adverseTrailingThresholdPx
       ? `Prag advers: ~$${tr.adverseTrailingThresholdPx}`
       : '—';
+    const inv = rec.inverseDirectionalCalculation;
     const directionalExtra = dc
       ? [
           `Model asimetric ${dc.strategyType}: Favorabil ${dc.favorableRoomPctOfBand}% ($${dc.favorableRoomUSD}) / Advers ${dc.adverseRoomPctOfBand}% ($${dc.adverseRoomUSD}, prag ${dc.effectiveAdverseOffsetPct}%)`,
           `Prag advers Trailing ${dc.direction === 'SHORT' ? 'Up' : 'Down'}: ${dc.adverseTrailingThresholdPx} (±${dc.adverseTrailingThresholdPct}%) · Extensie favorabilă: ${dc.favorableExtensionGrids} grile ($${dc.favorableTrailingTargetPx})`,
           `SL -${dc.slMarginPct}% (-$${dc.slLossUSD}) @ expunere efectivă $${dc.effectiveExposureUSD} (est. $${dc.slPriceEffectiveExposure}) | TP +${dc.tpMarginPct}% (+$${dc.tpGrossUSD} brut / +$${dc.netEstimatedProfitUSD.toFixed(2)} net) · R:R net ${dc.netRiskRewardRatio}:1`,
+          ...(inv
+            ? [
+                `--- FADE (Direcție inversă: ${inv.strategyType} · ${inv.direction}) ---`,
+                `Fade Preț minim: ${inv.minPx} · Preț maxim: ${inv.maxPx} · ${inv.gridNum} grile (pas ${formatUsd(inv.gridStepUSD, stepDecimals)}, lățime ${formatUsd(inv.rangeSpanUSD, gridBoundDecimals)})`,
+                `Fade Open position on creation: ${rec.inverseOpenPositionOnCreation ? 'DA (ON)' : 'NU (OFF)'}`,
+                `Fade Trailing ${inv.direction === 'SHORT' ? 'Down' : 'Up'} (+${inv.favorableExtensionGrids}g): $${inv.favorableTrailingTargetPx} (Bandă ${inv.shiftedBandAfterExtension.minPx}–${inv.shiftedBandAfterExtension.maxPx}) · Prag advers: $${inv.adverseTrailingThresholdPx}`,
+                `Fade SL -${inv.slMarginPct}% (-$${inv.slLossUSD} @ ~$${inv.slPriceEffectiveExposure}) | TP +${inv.tpMarginPct}% (+$${inv.netEstimatedProfitUSD.toFixed(2)} net) · R:R net ${inv.netRiskRewardRatio}:1`,
+              ]
+            : []),
         ]
       : [];
     const text = [
@@ -1202,6 +1212,72 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                 </div>
               </div>
             </div>
+
+            {rec.inverseDirectionalCalculation && (
+              <div className="pt-2 border-t border-zinc-800/80 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-bold text-amber-300">
+                    Fade — Direcție Inversă ({rec.inverseDirectionalCalculation.strategyType} ·{' '}
+                    {rec.inverseDirectionalCalculation.direction})
+                  </span>
+                  <span className="text-[11px] font-mono text-zinc-400">
+                    Asimetrie: Fav {rec.inverseDirectionalCalculation.favorableRoomPctOfBand}% / Adv{' '}
+                    {rec.inverseDirectionalCalculation.adverseRoomPctOfBand}% · Open pos:{' '}
+                    <strong className={rec.inverseOpenPositionOnCreation ? 'text-emerald-300' : 'text-amber-300'}>
+                      {rec.inverseOpenPositionOnCreation ? 'DA (ON)' : 'NU (OFF)'}
+                    </strong>
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-[11px]">
+                  <div className="bg-zinc-950 border border-zinc-800 rounded p-2">
+                    <div className="text-[10px] text-zinc-400">Interval Fade (Min – Max)</div>
+                    <div className="text-cyan-300 font-bold">
+                      {formatUsd(rec.inverseDirectionalCalculation.minPx, gridBoundDecimals)} –{' '}
+                      {formatUsd(rec.inverseDirectionalCalculation.maxPx, gridBoundDecimals)}
+                    </div>
+                    <div className="text-[10px] text-zinc-500">
+                      {rec.inverseDirectionalCalculation.gridNum}g ·{' '}
+                      {formatUsd(rec.inverseDirectionalCalculation.gridStepUSD, stepDecimals)} (
+                      {rec.inverseDirectionalCalculation.gridStepPct.toFixed(2)}%)
+                    </div>
+                  </div>
+                  <div className="bg-zinc-950 border border-zinc-800 rounded p-2">
+                    <div className="text-[10px] text-zinc-400">Bandă Fade după Trailing +5g</div>
+                    <div className="text-white font-bold">
+                      {formatUsd(rec.inverseDirectionalCalculation.shiftedBandAfterExtension.minPx, gridBoundDecimals)} –{' '}
+                      {formatUsd(rec.inverseDirectionalCalculation.shiftedBandAfterExtension.maxPx, gridBoundDecimals)}
+                    </div>
+                    <div className="text-[10px] text-zinc-500">
+                      Target {formatUsd(rec.inverseDirectionalCalculation.favorableTrailingTargetPx, gridBoundDecimals)} ·
+                      Advers {formatUsd(rec.inverseDirectionalCalculation.adverseTrailingThresholdPx, gridBoundDecimals)}
+                    </div>
+                  </div>
+                  <div className="bg-zinc-950 border border-zinc-800 rounded p-2">
+                    <div className="text-[10px] text-zinc-400">Fade SL -2.5% Marjă</div>
+                    <div className="text-rose-400 font-bold">
+                      -${rec.inverseDirectionalCalculation.slLossUSD.toFixed(2)} @{' '}
+                      {formatUsd(rec.inverseDirectionalCalculation.slPriceEffectiveExposure, priceDecimals)}
+                    </div>
+                    <div className="text-[10px] text-zinc-500">
+                      Full lev: {formatUsd(rec.inverseDirectionalCalculation.slPriceFullNotional, priceDecimals)} (
+                      {rec.inverseDirectionalCalculation.slMovePctFullNotional.toFixed(2)}%)
+                    </div>
+                  </div>
+                  <div className="bg-zinc-950 border border-zinc-800 rounded p-2">
+                    <div className="text-[10px] text-zinc-400">Fade TP +5% Net &amp; R:R</div>
+                    <div className="text-emerald-400 font-bold">
+                      +${rec.inverseDirectionalCalculation.netEstimatedProfitUSD.toFixed(2)} · Net{' '}
+                      {rec.inverseDirectionalCalculation.netRiskRewardRatio.toFixed(2)} : 1
+                    </div>
+                    <div className="text-[10px] text-zinc-500">
+                      Fund ${rec.inverseDirectionalCalculation.estimatedFundingUSD.toFixed(2)} ·{' '}
+                      {rec.inverseDirectionalCalculation.cyclesForTp5 ?? '—'} cicluri
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+
             <div className="text-[11px] text-zinc-400 leading-snug">
               {rec.directionalCalculation.outOfRangeBehaviorNote}{' '}
               {rec.directionalCalculation.trailingTpSeparateNote}
@@ -1903,6 +1979,16 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                                       ? `${t.floorPnlPct >= 0 ? '+' : ''}${t.floorPnlPct.toFixed(2)}%`
                                       : '—'}
                                   </strong>
+                                  {bot.unitEconomics?.directionalFade?.profitFadeFromPeakPp !== null &&
+                                    bot.unitEconomics?.directionalFade?.profitFadeFromPeakPp !== undefined && (
+                                      <>
+                                        {' '}
+                                        · Fade:{' '}
+                                        <strong className="text-cyan-300">
+                                          -{bot.unitEconomics.directionalFade.profitFadeFromPeakPp.toFixed(2)}pp
+                                        </strong>
+                                      </>
+                                    )}
                                   {t.lastError && <div className="text-rose-300">⚠ {t.lastError}</div>}
                                 </div>
                               )}
@@ -1974,6 +2060,18 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                                 {bot.unitEconomics.fundingDragPctOfGridProfit !== null
                                   ? ` · Funding drag ${bot.unitEconomics.fundingDragPctOfGridProfit.toFixed(1)}%`
                                   : ''}
+                                {bot.unitEconomics.directionalFade && (
+                                  <>
+                                    {' · '}
+                                    Fade {bot.unitEconomics.directionalFade.fadeSide === 'PULLBACK_BUY' ? 'Dip' : 'Rally'}:{' '}
+                                    {bot.unitEconomics.directionalFade.adverseFadeEdgePct !== null
+                                      ? `${bot.unitEconomics.directionalFade.adverseFadeEdgePct.toFixed(2)}% la limită`
+                                      : '—'}
+                                    {bot.unitEconomics.directionalFade.profitFadeFromPeakPp !== null
+                                      ? ` (-${bot.unitEconomics.directionalFade.profitFadeFromPeakPp.toFixed(2)}pp peak)`
+                                      : ''}
+                                  </>
+                                )}
                               </span>
                             )}
                             {bot.previousMinPx !== undefined && bot.previousMaxPx !== undefined && (
@@ -2587,95 +2685,163 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                 )}
 
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs tabular-nums">
-                  <div className="bg-black/60 border border-zinc-800 rounded p-2.5">
-                    <div className="text-[11px] text-zinc-400">Tip Bot &amp; Direcție</div>
-                    <div className={`font-black text-sm mt-0.5 flex items-center gap-1 ${directionTextClass(rec.direction)}`}>
-                      {rec.direction === 'LONG' ? (
-                        <ArrowUpRight className="w-4 h-4 shrink-0" />
-                      ) : (
-                        <ArrowDownRight className="w-4 h-4 shrink-0" />
-                      )}
-                      <span>
-                        {rec.recommendedBotType || 'Neutral Grid'} · {rec.direction}
-                      </span>
+                  <div className="bg-black/60 border border-zinc-800 rounded p-2.5 flex flex-col justify-between">
+                    <div>
+                      <div className="text-[11px] text-zinc-400">Tip Bot &amp; Direcție</div>
+                      <div className={`font-black text-sm mt-0.5 flex items-center gap-1 ${directionTextClass(rec.direction)}`}>
+                        {rec.direction === 'LONG' ? (
+                          <ArrowUpRight className="w-4 h-4 shrink-0" />
+                        ) : (
+                          <ArrowDownRight className="w-4 h-4 shrink-0" />
+                        )}
+                        <span>
+                          {rec.recommendedBotType || 'Neutral Grid'} · {rec.direction}
+                        </span>
+                      </div>
+                      <div className="text-[10px] text-zinc-500 mt-0.5 font-mono">
+                        Preț {formatUsd(currentPrice, priceDecimals)}
+                      </div>
                     </div>
-                    <div className="text-[10px] text-zinc-500 mt-0.5 font-mono">
-                      Preț {formatUsd(currentPrice, priceDecimals)}
-                    </div>
-                  </div>
-
-                  <div className="bg-black/60 border border-zinc-800 rounded p-2.5">
-                    <div className="text-[11px] text-zinc-400">Preț Minim</div>
-                    <div className="font-mono font-black text-sm text-emerald-300 mt-0.5">
-                      {formatUsd(rec.minPx, gridBoundDecimals)}
-                    </div>
-                    <div className="text-[10px] text-zinc-500 mt-0.5 font-mono">
-                      {currentPrice > 0
-                        ? `${(((rec.minPx - currentPrice) / currentPrice) * 100).toFixed(2)}% față de preț`
-                        : '—'}
-                    </div>
-                  </div>
-
-                  <div className="bg-black/60 border border-zinc-800 rounded p-2.5">
-                    <div className="text-[11px] text-zinc-400">Preț Maxim</div>
-                    <div className="font-mono font-black text-sm text-rose-300 mt-0.5">
-                      {formatUsd(rec.maxPx, gridBoundDecimals)}
-                    </div>
-                    <div className="text-[10px] text-zinc-500 mt-0.5 font-mono">
-                      {currentPrice > 0
-                        ? `+${(((rec.maxPx - currentPrice) / currentPrice) * 100).toFixed(2)}% față de preț`
-                        : '—'}
-                    </div>
-                  </div>
-
-                  <div className="bg-black/60 border border-zinc-800 rounded p-2.5">
-                    <div className="text-[11px] text-zinc-400">Grile &amp; Pas</div>
-                    <div className="font-mono font-black text-sm text-white mt-0.5">
-                      {rec.gridNum} grile · {formatUsd(rec.gridStepUSD, stepDecimals)}
-                    </div>
-                    <div className="text-[10px] text-zinc-500 mt-0.5 font-mono">
-                      Lățime {formatUsd(rec.rangeSpanUSD, gridBoundDecimals)} ·{' '}
-                      {(
-                        rec.gridStepPct ??
-                        (currentPrice > 0 ? (rec.gridStepUSD / currentPrice) * 100 : 0)
-                      ).toFixed(2)}
-                      %/g
-                    </div>
-                    {rec.sizingNote && (
-                      <div className="text-[10px] text-cyan-300/90 mt-0.5 leading-tight">
-                        {rec.sizingNote}
+                    {rec.inverseDirectionalCalculation && (
+                      <div className="mt-1.5 pt-1.5 border-t border-zinc-800/80 text-[10px] font-mono">
+                        <span className="text-zinc-400">Fade: </span>
+                        <strong className={directionTextClass(rec.inverseDirectionalCalculation.direction)}>
+                          {rec.inverseDirectionalCalculation.strategyType} · {rec.inverseDirectionalCalculation.direction}
+                        </strong>
                       </div>
                     )}
                   </div>
 
-                  <div className="bg-black/60 border border-zinc-800 rounded p-2.5">
-                    <div className="text-[11px] text-zinc-400">TP / SL (Invested Margin)</div>
-                    <div className="font-mono font-bold text-sm mt-0.5">
-                      <span className="text-emerald-400">TP {rec.tpMarginPct}%</span>
-                      <span className="text-zinc-600"> / </span>
-                      <span className="text-rose-400">SL {rec.slMarginPct}%</span>
+                  <div className="bg-black/60 border border-zinc-800 rounded p-2.5 flex flex-col justify-between">
+                    <div>
+                      <div className="text-[11px] text-zinc-400">Preț Minim</div>
+                      <div className="font-mono font-black text-sm text-emerald-300 mt-0.5">
+                        {formatUsd(rec.minPx, gridBoundDecimals)}
+                      </div>
+                      <div className="text-[10px] text-zinc-500 mt-0.5 font-mono">
+                        {currentPrice > 0
+                          ? `${(((rec.minPx - currentPrice) / currentPrice) * 100).toFixed(2)}% față de preț`
+                          : '—'}
+                      </div>
                     </div>
-                    <div className="text-[10px] text-zinc-500 mt-0.5 font-mono">
-                      {rec.directionalCalculation
-                        ? `R:R Net ${rec.directionalCalculation.netRiskRewardRatio.toFixed(2)}:1`
-                        : 'tpRatio / slRatio'}
-                    </div>
+                    {rec.inverseDirectionalCalculation && (
+                      <div className="mt-1.5 pt-1.5 border-t border-zinc-800/80 text-[10px] font-mono text-cyan-300 font-bold">
+                        Fade {rec.inverseDirectionalCalculation.direction}:{' '}
+                        {formatUsd(rec.inverseDirectionalCalculation.minPx, gridBoundDecimals)} (
+                        {currentPrice > 0
+                          ? `${(((rec.inverseDirectionalCalculation.minPx - currentPrice) / currentPrice) * 100).toFixed(2)}%`
+                          : '—'}
+                        )
+                      </div>
+                    )}
                   </div>
 
-                  <div className="bg-black/60 border border-zinc-800 rounded p-2.5">
-                    <div className="text-[11px] text-zinc-400">Open Position on Creation</div>
-                    <div
-                      className={`font-mono font-black text-sm mt-0.5 ${
-                        rec.openPositionOnCreation ? 'text-emerald-300' : 'text-amber-300'
-                      }`}
-                    >
-                      {rec.openPositionOnCreation ? 'DA (ON)' : 'NU (OFF)'}
+                  <div className="bg-black/60 border border-zinc-800 rounded p-2.5 flex flex-col justify-between">
+                    <div>
+                      <div className="text-[11px] text-zinc-400">Preț Maxim</div>
+                      <div className="font-mono font-black text-sm text-rose-300 mt-0.5">
+                        {formatUsd(rec.maxPx, gridBoundDecimals)}
+                      </div>
+                      <div className="text-[10px] text-zinc-500 mt-0.5 font-mono">
+                        {currentPrice > 0
+                          ? `+${(((rec.maxPx - currentPrice) / currentPrice) * 100).toFixed(2)}% față de preț`
+                          : '—'}
+                      </div>
                     </div>
-                    <div className="text-[10px] text-zinc-500 mt-0.5">Opțiune la pornire OKX</div>
+                    {rec.inverseDirectionalCalculation && (
+                      <div className="mt-1.5 pt-1.5 border-t border-zinc-800/80 text-[10px] font-mono text-cyan-300 font-bold">
+                        Fade {rec.inverseDirectionalCalculation.direction}:{' '}
+                        {formatUsd(rec.inverseDirectionalCalculation.maxPx, gridBoundDecimals)} (
+                        {currentPrice > 0
+                          ? `${rec.inverseDirectionalCalculation.maxPx >= currentPrice ? '+' : ''}${(
+                              ((rec.inverseDirectionalCalculation.maxPx - currentPrice) / currentPrice) *
+                              100
+                            ).toFixed(2)}%`
+                          : '—'}
+                        )
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="bg-black/60 border border-zinc-800 rounded p-2.5 flex flex-col justify-between">
+                    <div>
+                      <div className="text-[11px] text-zinc-400">Grile &amp; Pas</div>
+                      <div className="font-mono font-black text-sm text-white mt-0.5">
+                        {rec.gridNum} grile · {formatUsd(rec.gridStepUSD, stepDecimals)}
+                      </div>
+                      <div className="text-[10px] text-zinc-500 mt-0.5 font-mono">
+                        Lățime {formatUsd(rec.rangeSpanUSD, gridBoundDecimals)} ·{' '}
+                        {(
+                          rec.gridStepPct ??
+                          (currentPrice > 0 ? (rec.gridStepUSD / currentPrice) * 100 : 0)
+                        ).toFixed(2)}
+                        %/g
+                      </div>
+                      {rec.sizingNote && (
+                        <div className="text-[10px] text-cyan-300/90 mt-0.5 leading-tight">
+                          {rec.sizingNote}
+                        </div>
+                      )}
+                    </div>
+                    {rec.inverseDirectionalCalculation && (
+                      <div className="mt-1.5 pt-1.5 border-t border-zinc-800/80 text-[10px] font-mono text-cyan-300">
+                        Fade {rec.inverseDirectionalCalculation.direction}:{' '}
+                        {rec.inverseDirectionalCalculation.gridNum}g ·{' '}
+                        {formatUsd(rec.inverseDirectionalCalculation.gridStepUSD, stepDecimals)} (Lățime{' '}
+                        {formatUsd(rec.inverseDirectionalCalculation.rangeSpanUSD, gridBoundDecimals)})
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="bg-black/60 border border-zinc-800 rounded p-2.5 flex flex-col justify-between">
+                    <div>
+                      <div className="text-[11px] text-zinc-400">TP / SL (Invested Margin)</div>
+                      <div className="font-mono font-bold text-sm mt-0.5">
+                        <span className="text-emerald-400">TP {rec.tpMarginPct}%</span>
+                        <span className="text-zinc-600"> / </span>
+                        <span className="text-rose-400">SL {rec.slMarginPct}%</span>
+                      </div>
+                      <div className="text-[10px] text-zinc-500 mt-0.5 font-mono">
+                        {rec.directionalCalculation
+                          ? `R:R Net ${rec.directionalCalculation.netRiskRewardRatio.toFixed(2)}:1`
+                          : 'tpRatio / slRatio'}
+                      </div>
+                    </div>
+                    {rec.inverseDirectionalCalculation && (
+                      <div className="mt-1.5 pt-1.5 border-t border-zinc-800/80 text-[10px] font-mono text-cyan-300">
+                        Fade {rec.inverseDirectionalCalculation.direction}: R:R Net{' '}
+                        {rec.inverseDirectionalCalculation.netRiskRewardRatio.toFixed(2)}:1 (+$
+                        {rec.inverseDirectionalCalculation.netEstimatedProfitUSD.toFixed(2)})
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="bg-black/60 border border-zinc-800 rounded p-2.5 flex flex-col justify-between">
+                    <div>
+                      <div className="text-[11px] text-zinc-400">Open Position on Creation</div>
+                      <div
+                        className={`font-mono font-black text-sm mt-0.5 ${
+                          rec.openPositionOnCreation ? 'text-emerald-300' : 'text-amber-300'
+                        }`}
+                      >
+                        {rec.openPositionOnCreation ? 'DA (ON)' : 'NU (OFF)'}
+                      </div>
+                      <div className="text-[10px] text-zinc-500 mt-0.5">Opțiune la pornire OKX</div>
+                    </div>
+                    {rec.inverseDirectionalCalculation && (
+                      <div className="mt-1.5 pt-1.5 border-t border-zinc-800/80 text-[10px] font-mono">
+                        <span className="text-cyan-300">Fade {rec.inverseDirectionalCalculation.direction}: </span>
+                        <strong className={rec.inverseOpenPositionOnCreation ? 'text-emerald-300' : 'text-amber-300'}>
+                          {rec.inverseOpenPositionOnCreation ? 'DA (ON)' : 'NU (OFF)'}
+                        </strong>
+                      </div>
+                    )}
                   </div>
 
                   <div className="col-span-2 bg-black/60 border border-zinc-800 rounded p-2.5">
-                    <div className="text-[11px] text-zinc-400">Trailing Up / Trailing Down</div>
+                    <div className="text-[11px] text-zinc-400">
+                      {rec.directionalCalculation ? 'Trailing Up / Down & Fade (Direcție inversă)' : 'Trailing Up / Trailing Down'}
+                    </div>
                     {!rec.trailingRecommendation && !rec.directionalCalculation ? (
                       <div className="font-mono font-bold text-sm text-zinc-500 mt-0.5">—</div>
                     ) : rec.trailingRecommendation && !rec.trailingRecommendation.supportedByBotType ? (
@@ -2683,38 +2849,104 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                         Indisponibil (Neutral Grid)
                       </div>
                     ) : rec.directionalCalculation ? (
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 mt-1 tabular-nums">
-                        <div>
-                          <div className="text-[11px] text-zinc-400">
-                            {rec.directionalCalculation.direction === 'SHORT'
-                              ? `Trailing Down (+${rec.directionalCalculation.favorableExtensionGrids}g)`
-                              : `Trailing Up (+${rec.directionalCalculation.favorableExtensionGrids}g)`}
+                      <div className="space-y-2 mt-1">
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 tabular-nums">
+                          <div>
+                            <div className="text-[11px] text-zinc-400">
+                              {rec.directionalCalculation.direction === 'SHORT'
+                                ? `Trailing Down (+${rec.directionalCalculation.favorableExtensionGrids}g)`
+                                : `Trailing Up (+${rec.directionalCalculation.favorableExtensionGrids}g)`}
+                            </div>
+                            <div className="font-mono font-black text-base text-emerald-300 mt-0.5">
+                              {formatUsd(rec.directionalCalculation.favorableTrailingTargetPx, gridBoundDecimals)}
+                            </div>
                           </div>
-                          <div className="font-mono font-black text-base text-emerald-300 mt-0.5">
-                            {formatUsd(rec.directionalCalculation.favorableTrailingTargetPx, gridBoundDecimals)}
+
+                          <div>
+                            <div className="text-[11px] text-zinc-400">
+                              Bandă după +{rec.directionalCalculation.favorableExtensionGrids}g
+                            </div>
+                            <div className="font-mono font-black text-base text-white mt-0.5">
+                              {formatUsd(rec.directionalCalculation.shiftedBandAfterExtension.minPx, gridBoundDecimals)} –{' '}
+                              {formatUsd(rec.directionalCalculation.shiftedBandAfterExtension.maxPx, gridBoundDecimals)}
+                            </div>
+                          </div>
+
+                          <div>
+                            <div className="text-[11px] text-zinc-400">
+                              {rec.directionalCalculation.direction === 'SHORT'
+                                ? `Trailing Up (Prag advers +${rec.directionalCalculation.adverseTrailingThresholdPct}%)`
+                                : `Trailing Down (Prag advers -${rec.directionalCalculation.adverseTrailingThresholdPct}%)`}
+                            </div>
+                            <div className="font-mono font-black text-base text-amber-300 mt-0.5">
+                              {formatUsd(rec.directionalCalculation.adverseTrailingThresholdPx, gridBoundDecimals)}
+                            </div>
                           </div>
                         </div>
 
-                        <div>
-                          <div className="text-[11px] text-zinc-400">
-                            Bandă după +{rec.directionalCalculation.favorableExtensionGrids}g
-                          </div>
-                          <div className="font-mono font-black text-base text-white mt-0.5">
-                            {formatUsd(rec.directionalCalculation.shiftedBandAfterExtension.minPx, gridBoundDecimals)} –{' '}
-                            {formatUsd(rec.directionalCalculation.shiftedBandAfterExtension.maxPx, gridBoundDecimals)}
-                          </div>
-                        </div>
+                        {rec.inverseDirectionalCalculation && (
+                          <div className="pt-2 border-t border-zinc-800/80 space-y-1">
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono">
+                              <span className="text-cyan-300 font-bold">
+                                Fade — {rec.inverseDirectionalCalculation.strategyType} ·{' '}
+                                {rec.inverseDirectionalCalculation.direction}
+                              </span>
+                              <span className="text-zinc-400">
+                                Min–Max:{' '}
+                                <strong className="text-cyan-200">
+                                  {formatUsd(rec.inverseDirectionalCalculation.minPx, gridBoundDecimals)} –{' '}
+                                  {formatUsd(rec.inverseDirectionalCalculation.maxPx, gridBoundDecimals)}
+                                </strong>
+                              </span>
+                            </div>
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 tabular-nums">
+                              <div>
+                                <div className="text-[10px] text-zinc-400">
+                                  {rec.inverseDirectionalCalculation.direction === 'SHORT'
+                                    ? `Fade Trailing Down (+${rec.inverseDirectionalCalculation.favorableExtensionGrids}g)`
+                                    : `Fade Trailing Up (+${rec.inverseDirectionalCalculation.favorableExtensionGrids}g)`}
+                                </div>
+                                <div className="font-mono font-bold text-sm text-cyan-300 mt-0.5">
+                                  {formatUsd(
+                                    rec.inverseDirectionalCalculation.favorableTrailingTargetPx,
+                                    gridBoundDecimals
+                                  )}
+                                </div>
+                              </div>
 
-                        <div>
-                          <div className="text-[11px] text-zinc-400">
-                            {rec.directionalCalculation.direction === 'SHORT'
-                              ? `Trailing Up (Prag advers +${rec.directionalCalculation.adverseTrailingThresholdPct}%)`
-                              : `Trailing Down (Prag advers -${rec.directionalCalculation.adverseTrailingThresholdPct}%)`}
+                              <div>
+                                <div className="text-[10px] text-zinc-400">
+                                  Bandă Fade după +{rec.inverseDirectionalCalculation.favorableExtensionGrids}g
+                                </div>
+                                <div className="font-mono font-bold text-sm text-zinc-200 mt-0.5">
+                                  {formatUsd(
+                                    rec.inverseDirectionalCalculation.shiftedBandAfterExtension.minPx,
+                                    gridBoundDecimals
+                                  )}{' '}
+                                  –{' '}
+                                  {formatUsd(
+                                    rec.inverseDirectionalCalculation.shiftedBandAfterExtension.maxPx,
+                                    gridBoundDecimals
+                                  )}
+                                </div>
+                              </div>
+
+                              <div>
+                                <div className="text-[10px] text-zinc-400">
+                                  {rec.inverseDirectionalCalculation.direction === 'SHORT'
+                                    ? `Fade Prag advers (+${rec.inverseDirectionalCalculation.adverseTrailingThresholdPct}%)`
+                                    : `Fade Prag advers (-${rec.inverseDirectionalCalculation.adverseTrailingThresholdPct}%)`}
+                                </div>
+                                <div className="font-mono font-bold text-sm text-amber-300 mt-0.5">
+                                  {formatUsd(
+                                    rec.inverseDirectionalCalculation.adverseTrailingThresholdPx,
+                                    gridBoundDecimals
+                                  )}
+                                </div>
+                              </div>
+                            </div>
                           </div>
-                          <div className="font-mono font-black text-base text-amber-300 mt-0.5">
-                            {formatUsd(rec.directionalCalculation.adverseTrailingThresholdPx, gridBoundDecimals)}
-                          </div>
-                        </div>
+                        )}
                       </div>
                     ) : (
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-1 tabular-nums">

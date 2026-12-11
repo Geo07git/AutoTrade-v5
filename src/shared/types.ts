@@ -1768,6 +1768,42 @@ export interface XPerpDirectionalGridCalculation {
   netRiskRewardRatio: number;
   cyclesForTp5: number | null;
   trailingTpSeparateNote: string;
+  fade: XPerpDirectionalFadeCalculation;
+}
+
+export interface XPerpDirectionalFadeCalculation {
+  /** 'PULLBACK_BUY' for Long Grid (fade dip) or 'RALLY_SELL' for Short Grid (fade rally) */
+  fadeSide: 'PULLBACK_BUY' | 'RALLY_SELL';
+  /** First grid level on the adverse side where counter-move fade fills begin */
+  fadeEntryPx: number;
+  /** Midpoint of the adverse fade accumulation zone (openPrice <-> adverseLimitPx) */
+  fadeMidPx: number;
+  /** Outer edge of the adverse fade zone inside the active grid band (minPx for LONG, maxPx for SHORT) */
+  fadeExtremePx: number;
+  /** Width of the adverse fade accumulation zone as % of openPrice */
+  fadeZonePct: number;
+  /** Approximate number of grid levels absorbing counter-move fades */
+  fadeGrids: number;
+  /** Adverse trailing fade trigger price (e.g. -2% for LONG, +2% for SHORT) */
+  fadeTriggerPx: number;
+  /** % move from openPrice to adverse trailing fade threshold */
+  fadeTriggerMovePct: number;
+  /** Max % adverse fade move from openPrice before -2.5% margin SL fires (at effective exposure) */
+  fadeMaxAdversePct: number;
+  /** Extra adverse % fade buffer remaining beyond fadeExtremePx before SL triggers (0 if SL is inside band) */
+  fadeBufferBeyondBandPct: number;
+  /** How many 1H ATR moves fit inside the fade SL budget (null if ATR unavailable) */
+  fadeAtr1hMultiple: number | null;
+  /** How many 15m ATR moves fit inside the adverse fade grid zone (null if ATR unavailable) */
+  fadeAtr15mMultiple: number | null;
+  /** Estimated USD drawdown on effective exposure for a 1-grid-step adverse fade */
+  fadeOneStepExposureCostUSD: number;
+  /** Number of net grid arbitrage cycles required to recover a 1-grid-step adverse fade */
+  fadeRecoveryCyclesPerStep: number | null;
+  /** Standard trailing TP profit-fade giveback tolerance in percentage points (e.g. 1.0 pp) */
+  fadeProfitGivebackPp: number;
+  /** USD profit fade allowance before trailing TP triggers closure */
+  fadeProfitGivebackUSD: number;
 }
 
 export type XPerpWithdrawStatus =
@@ -1877,6 +1913,14 @@ export interface XPerpBotUnitEconomics {
   fundingDragPctOfGridProfit: number | null;
   projectedDailyFundingUSD: number | null;
   feeDragPctOfGridProfit: number | null;
+  /** Live directional fade telemetry (only for long/short directional bots; null/undefined for neutral) */
+  directionalFade?: {
+    fadeSide: 'PULLBACK_BUY' | 'RALLY_SELL';
+    profitFadeFromPeakPp: number | null;
+    fadeMarginToFloorPp: number | null;
+    adverseFadeEdgePct: number | null;
+    adverseFadeUsedPctOfBand: number | null;
+  } | null;
 }
 
 export interface XPerpCorrelationPair {
@@ -2109,6 +2153,9 @@ export interface BtcSignalRecommendation {
   slStressTest?: XPerpSlStressTestResult;
   preTradeUnitEconomics?: XPerpPreTradeUnitEconomics;
   directionalCalculation?: XPerpDirectionalGridCalculation;
+  inverseDirectionalCalculation?: XPerpDirectionalGridCalculation;
+  inverseOpenPositionOnCreation?: boolean;
+  inverseOpenPositionOnCreationReason?: string;
   issuedAt: number;
   validUntil: number;
   invalidatedAt?: number;
