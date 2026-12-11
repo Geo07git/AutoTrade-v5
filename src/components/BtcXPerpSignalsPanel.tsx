@@ -2096,35 +2096,82 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                               </span>
                             )}
                           </div>
-                          {bot.autoProtection && (
-                            <div className="mt-2 pt-2 border-t border-zinc-800/80 flex flex-wrap items-center gap-x-4 gap-y-1 text-[10px]">
-                              <span className="text-emerald-300 font-bold">Auto-Protecție TB5:</span>
-                              <span>
-                                Break-Even:{' '}
-                                <strong className={bot.autoProtection.breakEvenArmed ? 'text-emerald-300' : 'text-zinc-400'}>
-                                  {bot.autoProtection.breakEvenArmed
-                                    ? `Armat (prag +${(bot.autoProtection.breakEvenFloorPct ?? 0.5).toFixed(1)}%)`
-                                    : 'În așteptare'}
-                                </strong>
-                              </span>
-                              <span>
-                                SL Adaptiv:{' '}
-                                <strong className={bot.autoProtection.adaptiveSlTightened ? 'text-amber-300' : 'text-zinc-400'}>
-                                  {bot.autoProtection.adaptiveSlTightened
-                                    ? `Strâns la -${bot.autoProtection.adaptiveSlRatioPct}%`
-                                    : 'Normal'}
-                                </strong>
-                              </span>
-                              {bot.autoProtection.totalAddedMarginUSD > 0 && (
-                                <span className="text-cyan-300">
-                                  Marjă suplimentată: +${bot.autoProtection.totalAddedMarginUSD.toFixed(2)}
+                          {bot.autoProtection && (() => {
+                            const autoCfg = statusByAsset[bot.asset]?.config?.autoManagement ?? cfg?.autoManagement;
+                            const beEnabled = Boolean(autoCfg?.autoBreakEvenLock);
+                            const slEnabled = Boolean(autoCfg?.autoTightenSlOnRisk);
+                            const beActivatePct = autoCfg?.breakEvenActivatePct ?? 2.5;
+                            const beFloorPct = bot.autoProtection.breakEvenFloorPct ?? autoCfg?.breakEvenFloorPct ?? 0.5;
+                            const slTargetPct = autoCfg?.adaptiveTightSlPct ?? 1.5;
+                            const anyProtectionActive =
+                              beEnabled ||
+                              slEnabled ||
+                              Boolean(autoCfg?.autoExitOnCriticalIpi) ||
+                              Boolean(autoCfg?.autoAddMarginOnLiqRisk);
+                            return (
+                              <div className="mt-2 pt-2 border-t border-zinc-800/80 flex flex-wrap items-center gap-x-4 gap-y-1 text-[10px]">
+                                <span className={anyProtectionActive ? 'text-emerald-300 font-bold' : 'text-zinc-400 font-bold'}>
+                                  Auto-Protecție TB5:
                                 </span>
-                              )}
-                              {bot.autoProtection.lastAutoAction && (
-                                <span className="text-zinc-300">· {bot.autoProtection.lastAutoAction}</span>
-                              )}
-                            </div>
-                          )}
+                                <span>
+                                  Break-Even:{' '}
+                                  <strong
+                                    className={
+                                      bot.autoProtection.breakEvenArmed
+                                        ? 'text-emerald-300'
+                                        : beEnabled
+                                        ? 'text-cyan-300'
+                                        : 'text-zinc-500'
+                                    }
+                                  >
+                                    {bot.autoProtection.breakEvenArmed
+                                      ? `Armat (prag +${beFloorPct.toFixed(1)}%)`
+                                      : beEnabled
+                                      ? `În așteptare (≥ +${beActivatePct.toFixed(1)}% net)`
+                                      : 'Dezactivat (Setări)'}
+                                  </strong>
+                                </span>
+                                <span>
+                                  SL Adaptiv:{' '}
+                                  <strong
+                                    className={
+                                      bot.autoProtection.adaptiveSlTightened
+                                        ? 'text-amber-300'
+                                        : slEnabled
+                                        ? 'text-cyan-300'
+                                        : 'text-zinc-500'
+                                    }
+                                  >
+                                    {bot.autoProtection.adaptiveSlTightened
+                                      ? `Strâns la -${bot.autoProtection.adaptiveSlRatioPct}%`
+                                      : slEnabled
+                                      ? `Activ · Normal (-${slTargetPct}% la IPI)`
+                                      : 'Dezactivat (Setări)'}
+                                  </strong>
+                                </span>
+                                {bot.autoProtection.totalAddedMarginUSD > 0 && (
+                                  <span className="text-cyan-300">
+                                    Marjă suplimentată: +${bot.autoProtection.totalAddedMarginUSD.toFixed(2)}
+                                  </span>
+                                )}
+                                {bot.autoProtection.lastAutoAction && (
+                                  <span className="text-zinc-300">· {bot.autoProtection.lastAutoAction}</span>
+                                )}
+                                {bot.autoProtection.lastError && (
+                                  <span className="text-rose-400">· Eroare: {bot.autoProtection.lastError}</span>
+                                )}
+                                {!anyProtectionActive && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setSubTab('SETTINGS')}
+                                    className="px-1.5 py-0.5 rounded bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-300 font-bold cursor-pointer"
+                                  >
+                                    Activează în Setări →
+                                  </button>
+                                )}
+                              </div>
+                            );
+                          })()}
                           {bot.state === 'running' && (() => {
                             const cDraft = botControlDrafts[bot.algoId];
                             const tpVal = cDraft?.tpPct ?? String(bot.tpMarginPct ?? 5);

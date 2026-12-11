@@ -23,6 +23,7 @@ import {
   BtcXPerpSignalMonitor,
   BtcReadOnlyOkxPort,
   BtcTelegramPort,
+  DEFAULT_AUTO_MANAGEMENT_CONFIG,
   XPerpTrailingControlPort,
   calibrateBtcHistoricalProbabilities,
   computeDynamicBtcGridRange,
@@ -4051,6 +4052,156 @@ test('inverse directional bot (Fade): directional Long Grid emits asymmetric Sho
     ok(inv.minPx < rec.minPx && inv.maxPx < rec.maxPx, 'Short Grid asymmetric band sits lower than Long Grid band');
     ok(inv.favorableRoomUSD > inv.adverseRoomUSD, 'Short Grid keeps more room below price than above');
     ok(rec.inverseOpenPositionOnCreation !== undefined, 'evaluates inverseOpenPositionOnCreation');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Auto-Protecție TB5: fast-loop triggers Break-Even close and SL Adaptiv records & clears amend errors', async () => {
+  const dir = makeTempDir();
+  try {
+    let algoId = '4160000000000000001';
+    let botState: 'running' | 'stopped' = 'running';
+    let lastPx = '800';
+    let slRatio = '0.05';
+    let totalPnl = '0.58'; // +2.9% gross (~+2.75% net >= 2.5%) on $20
+    let floatProfit = '0.0';
+    let gridProfit = '0.58';
+    let liqPx = '435.3';
+    let shouldRejectSlAmend = true;
+
+    const stopLog: string[] = [];
+    const auditEvents: string[] = [];
+
+    const makeBotRaw = () => ({
+      algoId,
+      instId: 'ZEC-USD_UM_XPERP-310530',
+      direction: 'long',
+      state: botState,
+      last: lastPx,
+      minPx: '780',
+      maxPx: '840',
+      gridNum: '10',
+      lever: '5',
+      actualLever: '2.0',
+      investment: '20',
+      investmentCcy: 'USDC',
+      liqPx,
+      tpRatio: '0.05',
+      slRatio,
+      totalPnl,
+      gridProfit,
+      floatProfit,
+      fee: '0',
+      fundingFee: '0',
+      arbitrageNum: '2',
+      cTime: String(Date.now() - 3600_000),
+      uTime: String(Date.now()),
+    });
+
+    const okxPort: BtcReadOnlyOkxPort = {
+      hasCredentials: () => true,
+      isCredentialsPermanentlyFailed: () => false,
+      resolveLiveInstrumentId: async () => 'ZEC-USD_UM_XPERP-310530',
+      getKlines: async () => [],
+      getTickerPrice: async () => Number(lastPx),
+      fetchMarketIntelligenceExtras: async () => ({
+        openInterestUSD: 15_000_000,
+        fundingRatePct: 0.01,
+        nextFundingRatePct: 0.01,
+        orderBookImbalance: 0,
+        orderBookDepthUSD: 300_000,
+        spreadBps: 2,
+      }),
+      getNativeContractGridBots: async (mode) =>
+        mode === 'pending'
+          ? botState === 'running'
+            ? [makeBotRaw()]
+            : []
+          : botState === 'stopped'
+          ? [makeBotRaw()]
+          : [],
+      getNativeContractGridDetails: async () => makeBotRaw(),
+      getNativeContractGridPositions: async () => [
+        { pos: '0.5', avgPx: '800', notionalUsd: '40', mgnRatio: '12.5', imr: '8', mmr: '0.8' },
+      ],
+      getNativeContractGridSubOrders: async (_id, type) =>
+        type === 'live' ? new Array(8).fill({ ordId: '1' }) : new Array(2).fill({ ordId: '2' }),
+    };
+
+    const controlPort: XPerpTrailingControlPort = {
+      amendNativeContractGrid: async (p) => {
+        if (shouldRejectSlAmend) {
+          throw new Error('51000 Invalid slRatio');
+        }
+        if (p.slRatio !== undefined) slRatio = String(p.slRatio);
+        return true;
+      },
+      stopNativeContractGrid: async (p) => {
+        stopLog.push(p.algoId);
+        botState = 'stopped';
+        return true;
+      },
+      closeNativeContractGridPosition: async () => true,
+      getTakerFeeRate: () => 0.0005,
+    };
+
+    const monitor = new BtcXPerpSignalMonitor(okxPort, {
+      asset: 'ZEC',
+      dataDir: dir,
+      trailingControlPort: controlPort,
+      onAuditEvent: (_type, msg) => auditEvents.push(msg),
+    });
+
+    monitor.updateConfig({
+      autoManagement: {
+        ...DEFAULT_AUTO_MANAGEMENT_CONFIG,
+        autoAttachTrailingTp: false,
+        autoBreakEvenLock: true,
+        breakEvenActivatePct: 2.5,
+        breakEvenFloorPct: 0.5,
+        autoTightenSlOnRisk: true,
+        adaptiveTightSlPct: 2.0,
+        autoExitOnCriticalIpi: false,
+        autoAddMarginOnLiqRisk: false,
+      },
+    });
+
+    // Sync 1 arms Break-Even at +2.75% net
+    const s1 = await monitor.syncMonitoredBots();
+    eq(s1.activeBots[0].autoProtection?.breakEvenArmed, true, 'Break-Even arms in syncMonitoredBots');
+
+    // Drop PnL to +0.25% net and trigger 6s fast loop ONLY (no Trailing TP active)
+    totalPnl = '0.06';
+    gridProfit = '0.58';
+    floatProfit = '-0.52';
+    await (monitor as any).runTrailingFastCheck();
+    eq(stopLog.length, 1, '6s fast loop closes Break-Even armed bot immediately when PnL drops to floor');
+
+    // Bot 2: verify SL Adaptiv records error instead of failing silently, then clears on success
+    algoId = '4160000000000000002';
+    botState = 'running';
+    slRatio = '0.05';
+    totalPnl = '-0.24'; // -1.2% > -2.0%
+    gridProfit = '0.10';
+    floatProfit = '-0.34';
+    liqPx = '745'; // triggers CRITICAL IPI (<8% liq dist)
+
+    const sErr = await monitor.syncMonitoredBots();
+    eq(sErr.activeBots[0].autoProtection?.adaptiveSlTightened, false, 'adaptiveSlTightened stays false on reject');
+    ok(
+      String(sErr.activeBots[0].autoProtection?.lastError || '').includes('51000'),
+      'records OKX amend rejection error into autoProtection.lastError'
+    );
+    ok(
+      auditEvents.some((m) => m.includes('51000')),
+      'emits audit event on SL Adaptiv amend failure'
+    );
+
+    shouldRejectSlAmend = false;
+    const sOk = await monitor.syncMonitoredBots();
+    eq(sOk.activeBots[0].autoProtection?.adaptiveSlTightened, true, 'SL Adaptiv succeeds once amend works');
+    eq(sOk.activeBots[0].autoProtection?.lastError, undefined, 'clears lastError after successful SL tighten');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

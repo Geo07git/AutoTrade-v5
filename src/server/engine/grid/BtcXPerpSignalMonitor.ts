@@ -4415,31 +4415,58 @@ export class BtcXPerpSignalMonitor {
       !protect.adaptiveSlTightened &&
       (bot.slMarginPct ?? 99) > auto.adaptiveTightSlPct
     ) {
-      const targetSlRatio = Number((auto.adaptiveTightSlPct / 100).toFixed(4));
-      const amended = await this.trailingControlPort
-        .amendNativeContractGrid({
-          algoId: bot.algoId,
-          instId: bot.instId,
-          slRatio: targetSlRatio,
-          isDemo: false,
-        })
-        .catch(() => false);
-      if (amended) {
-        protect.adaptiveSlTightened = true;
-        protect.adaptiveSlRatioPct = auto.adaptiveTightSlPct;
-        protect.lastAutoAction = `SL strâns automat pe OKX la -${auto.adaptiveTightSlPct}% (${adv.action})`;
-        protect.lastAutoActionAt = now;
-        bot.slRatio = targetSlRatio;
-        bot.slMarginPct = auto.adaptiveTightSlPct;
-        this.onAuditEvent?.(
-          'CONFIG_UPDATED',
-          `[Auto-Mgmt ${shortAsset}] SL strâns automat pe OKX (#${bot.algoId}) la -${auto.adaptiveTightSlPct}% (IPI ${adv.ipi}, ${adv.action}).`,
-          { algoId: bot.algoId, slRatio: targetSlRatio, ipi: adv.ipi }
-        );
-        const msg =
-          `🛡️ SL ADAPTIV STRÂNS PE OKX — ${dispInst} (#${bot.algoId})\n` +
-          `IPI ${adv.ipi} (${adv.action}) · SL redus automat la -${auto.adaptiveTightSlPct}%`;
-        await this.telegramPort.sendMessage(msg).catch(() => false);
+      if (bot.totalPnlPct <= -auto.adaptiveTightSlPct) {
+        const msgErr = `SL adaptiv (-${auto.adaptiveTightSlPct}%) neaplicat: pierderea curentă (${bot.totalPnlPct.toFixed(2)}%) depășește deja pragul.`;
+        if (protect.lastError !== msgErr) {
+          protect.lastError = msgErr;
+          this.onAuditEvent?.(
+            'GRID_RISK_TRIGGERED',
+            `[Auto-Mgmt ${shortAsset}] ${msgErr} (#${bot.algoId}).`,
+            { algoId: bot.algoId, totalPnlPct: bot.totalPnlPct, adaptiveTightSlPct: auto.adaptiveTightSlPct }
+          );
+        }
+      } else {
+        const targetSlRatio = Number((auto.adaptiveTightSlPct / 100).toFixed(4));
+        let amendErrMsg = '';
+        const amended = await this.trailingControlPort
+          .amendNativeContractGrid({
+            algoId: bot.algoId,
+            instId: bot.instId,
+            slRatio: targetSlRatio,
+            isDemo: false,
+          })
+          .catch((err: any) => {
+            amendErrMsg = err?.message || 'amend-order-algo failed';
+            return false;
+          });
+        if (amended) {
+          protect.adaptiveSlTightened = true;
+          protect.adaptiveSlRatioPct = auto.adaptiveTightSlPct;
+          protect.lastError = undefined;
+          protect.lastAutoAction = `SL strâns automat pe OKX la -${auto.adaptiveTightSlPct}% (${adv.action})`;
+          protect.lastAutoActionAt = now;
+          bot.slRatio = targetSlRatio;
+          bot.slMarginPct = auto.adaptiveTightSlPct;
+          this.onAuditEvent?.(
+            'CONFIG_UPDATED',
+            `[Auto-Mgmt ${shortAsset}] SL strâns automat pe OKX (#${bot.algoId}) la -${auto.adaptiveTightSlPct}% (IPI ${adv.ipi}, ${adv.action}).`,
+            { algoId: bot.algoId, slRatio: targetSlRatio, ipi: adv.ipi }
+          );
+          const msg =
+            `🛡️ SL ADAPTIV STRÂNS PE OKX — ${dispInst} (#${bot.algoId})\n` +
+            `IPI ${adv.ipi} (${adv.action}) · SL redus automat la -${auto.adaptiveTightSlPct}%`;
+          await this.telegramPort.sendMessage(msg).catch(() => false);
+        } else {
+          const msgErr = `OKX a respins strângerea SL adaptiv la -${auto.adaptiveTightSlPct}%${amendErrMsg ? ` (${amendErrMsg})` : ' (amend-order-algo)'}.`;
+          if (protect.lastError !== msgErr) {
+            protect.lastError = msgErr;
+            this.onAuditEvent?.(
+              'GRID_RISK_TRIGGERED',
+              `[Auto-Mgmt ${shortAsset}] ${msgErr} (#${bot.algoId}).`,
+              { algoId: bot.algoId, targetSlRatio, error: amendErrMsg || 'rejected' }
+            );
+          }
+        }
       }
     }
 
@@ -5072,12 +5099,16 @@ export class BtcXPerpSignalMonitor {
   private async runTrailingFastCheck(): Promise<void> {
     if (this.isSyncingBots || this.isFastCheckingTrailing) return;
     const map = this.state.botTrailingTpStates;
-    if (!map) return;
+    const protectMap = this.state.botAutoProtectStates;
+    const auto = sanitizeAutoManagementConfig(this.state.config.autoManagement);
 
     const watchedBots = this.state.activeBots.filter((b) => {
       if (b.state !== 'running') return false;
-      const t = map[b.algoId];
-      return Boolean(t && t.enabled && (t.status === 'ARMED' || t.status === 'WAITING'));
+      const t = map?.[b.algoId];
+      const hasTrailingWatch = Boolean(t && t.enabled && (t.status === 'ARMED' || t.status === 'WAITING'));
+      const p = protectMap?.[b.algoId];
+      const hasBreakEvenWatch = Boolean(auto.autoBreakEvenLock && p?.breakEvenArmed);
+      return hasTrailingWatch || hasBreakEvenWatch;
     });
     if (watchedBots.length === 0) {
       this.syncTrailingFastTimer();
@@ -5093,6 +5124,7 @@ export class BtcXPerpSignalMonitor {
           .catch(() => null);
         if (!details) {
           await this.evaluateTrailingTpForBot(cachedBot, false);
+          await this.evaluateAutoProtectionForBot(cachedBot, false);
           continue;
         }
         const refreshed = this.mapRawBot(details, this.state.currentPrice);
@@ -5100,14 +5132,33 @@ export class BtcXPerpSignalMonitor {
           sawClosure = true;
           continue;
         }
+        // Preserve exact OKX position & sub-order telemetry fetched during full sync
+        refreshed.exactPosContracts = cachedBot.exactPosContracts;
+        refreshed.exactPosAvgPx = cachedBot.exactPosAvgPx;
+        refreshed.exactNotionalUSD = cachedBot.exactNotionalUSD;
+        refreshed.exactMgnRatio = cachedBot.exactMgnRatio;
+        refreshed.exactImrUSD = cachedBot.exactImrUSD;
+        refreshed.exactMmrUSD = cachedBot.exactMmrUSD;
+        refreshed.liveGridOrderCount = cachedBot.liveGridOrderCount;
+        refreshed.filledGridOrderCount = cachedBot.filledGridOrderCount;
+
         this.applyBotLimitAdvisory(refreshed);
         this.trackBotRangeShiftAndWithdraw(refreshed);
+        this.enrichBotEconomicsAndContext(refreshed);
+        this.evaluateInventoryAdvisoryForBot(refreshed);
         await this.evaluateTrailingTpForBot(refreshed, true);
+        await this.evaluateAutoProtectionForBot(refreshed, true);
+
         const idx = this.state.activeBots.findIndex((b) => b.algoId === refreshed.algoId);
         if (idx >= 0) {
           this.state.activeBots[idx] = refreshed;
         }
-        if (refreshed.trailingTp?.status === 'CLOSED') {
+        const autoAction = refreshed.autoProtection?.lastAutoAction || '';
+        if (
+          refreshed.trailingTp?.status === 'CLOSED' ||
+          autoAction.includes('Break-Even declanșat') ||
+          autoAction.includes('Ieșire de urgență')
+        ) {
           sawClosure = true;
         }
       }
