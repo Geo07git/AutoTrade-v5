@@ -412,12 +412,20 @@ export function classifyPostMortemMove(params: {
   return { movePct, verdict: 'NEUTRAL' };
 }
 
+export function sanitizePreferredGridNum(raw: unknown): number | null {
+  if (raw === null || raw === undefined || raw === '') return null;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return Math.max(2, Math.min(120, Math.round(n)));
+}
+
 export const DEFAULT_BTC_SIGNALS_CONFIG: BtcSignalsConfig = {
   enabled: true,
   analysisIntervalSec: 120,
   botMonitorIntervalSec: 30,
   minProbabilityEdgePct: 54,
   signalValidityMinutes: 30,
+  preferredGridNum: null,
   trackedAlgoIds: [],
   telegramPreferences: {
     onLongOpportunity: true,
@@ -1306,6 +1314,8 @@ export function computeOptimalXPerpSizing(params: {
   atr1hPct: number;
   configMarginUSD: number;
   configLeverage: number;
+  ctVal?: number;
+  ctMult?: number;
 }): {
   recommendedMarginUSD: number;
   recommendedLeverage: number;
@@ -1321,37 +1331,55 @@ export function computeOptimalXPerpSizing(params: {
     atr1hPct,
     configMarginUSD,
     configLeverage,
+    ctVal,
+    ctMult,
   } = params;
   const safePrice = Math.max(1e-6, currentPrice);
   const safeGrids = Math.max(2, gridNum || BTC_GRID_COUNT);
   const gridStepPct = parseFloat(((gridStepUSD / safePrice) * 100).toFixed(3));
-  const minPerGridNotionalUSD = 5.5;
+  const safeCtMult = ctMult && Number.isFinite(ctMult) && ctMult > 0 ? ctMult : 1;
+  const contractNotional =
+    ctVal && Number.isFinite(ctVal) && ctVal > 0 ? safePrice * ctVal * safeCtMult : 0;
+  // Account for actual OKX contract multiplier (e.g. CAP ctVal=100 -> ~$13.11/ctr -> ~$13.8/grid floor)
+  // while leaving low-ctVal / omitted-ctVal contracts at the $5.50 minimum exchange order notional.
+  const minPerGridNotionalUSD =
+    contractNotional > 0 && contractNotional < 200
+      ? Math.max(5.5, Number((contractNotional * 1.05).toFixed(2)))
+      : 5.5;
+  const cfgLev = Math.max(1, Math.min(20, Math.round(configLeverage || 3)));
+  const cfgMargin = Math.max(5, Number(configMarginUSD) || 25);
+  const maxGridsAtConfig = Math.max(2, Math.floor((cfgMargin * cfgLev) / minPerGridNotionalUSD));
+  const capHint =
+    safeGrids > maxGridsAtConfig
+      ? ` · la $${Math.round(cfgMargin)}@${cfgLev}x max ~${maxGridsAtConfig}g`
+      : '';
 
   if (asset !== 'TOP_MOVER') {
-    const lev = Math.max(1, Math.min(20, Math.round(configLeverage || 3)));
+    const lev = cfgLev;
     const minMargin = Math.max(5, Math.ceil((safeGrids * minPerGridNotionalUSD) / lev));
-    const recMargin = Math.max(minMargin, Math.round((configMarginUSD || 25) * 100) / 100);
+    const recMargin = Math.max(minMargin, Math.round(cfgMargin * 100) / 100);
     return {
       recommendedMarginUSD: recMargin,
       recommendedLeverage: lev,
       minMarginForFullGridsUSD: minMargin,
       gridStepPct,
-      sizingNote: `${safeGrids} grile (pas ~${gridStepPct.toFixed(2)}%) · min $${minMargin} @ ${lev}x ($${minPerGridNotionalUSD.toFixed(1)}/grilă).`,
+      sizingNote: `${safeGrids} grile (pas ~${gridStepPct.toFixed(2)}%) · min $${minMargin} @ ${lev}x ($${minPerGridNotionalUSD.toFixed(1)}/grilă)${capHint}.`,
     };
   }
 
-  // High-beta TOP_MOVER <= $0.20: size leverage from 1H ATR (5x..10x) & margin so all 20..36 grids
-  // clear exchange minSz (~$5.5/grid floor, ~$10/grid target, comparable to ~$48 @ 10x / $33-$50 @ 6x).
+  // High-beta TOP_MOVER <= $0.20: size leverage from 1H ATR (5x..10x) & margin so all grids
+  // clear exchange minSz (including ctVal * price * 1.05 contract floor when ctVal > 0).
   const recommendedLeverage =
     atr1hPct >= 4.5 ? 5 : atr1hPct >= 3.2 ? 6 : atr1hPct >= 2.2 ? 8 : 10;
   const minMarginForFullGridsUSD = Math.max(
     10,
     Math.ceil((safeGrids * minPerGridNotionalUSD) / recommendedLeverage)
   );
-  const targetMarginUSD = Math.ceil((safeGrids * 10) / recommendedLeverage);
+  const targetPerGrid = Math.max(10, minPerGridNotionalUSD);
+  const targetMarginUSD = Math.ceil((safeGrids * targetPerGrid) / recommendedLeverage);
   const recommendedMarginUSD = Math.max(
     minMarginForFullGridsUSD,
-    Math.min(65, Math.max(25, targetMarginUSD))
+    Math.min(Math.max(65, minMarginForFullGridsUSD), Math.max(25, targetMarginUSD))
   );
   const perGridAtRec = (recommendedMarginUSD * recommendedLeverage) / safeGrids;
 
@@ -1360,7 +1388,7 @@ export function computeOptimalXPerpSizing(params: {
     recommendedLeverage,
     minMarginForFullGridsUSD,
     gridStepPct,
-    sizingNote: `Optim ${safeGrids} grile (pas ${gridStepPct.toFixed(2)}%): $${recommendedMarginUSD} @ ${recommendedLeverage}x (~$${perGridAtRec.toFixed(1)}/grilă · min $${minMarginForFullGridsUSD} pt. toate grilele).`,
+    sizingNote: `Optim ${safeGrids} grile (pas ${gridStepPct.toFixed(2)}%): $${recommendedMarginUSD} @ ${recommendedLeverage}x (~$${perGridAtRec.toFixed(1)}/grilă · min $${minMarginForFullGridsUSD} pt. toate grilele${capHint}).`,
   };
 }
 
@@ -1372,8 +1400,11 @@ export function computeDynamicGridRangeForAsset(params: {
   atr1hUSD: number;
   nearestSupport: BtcSupportResistanceLevel | null;
   nearestResistance: BtcSupportResistanceLevel | null;
+  preferredGridNum?: number | null;
 }): { minPx: number; maxPx: number; rangeSpanUSD: number; gridStepUSD: number; gridNum: number } {
   const { asset, currentPrice, direction, botType, atr1hUSD, nearestSupport, nearestResistance } = params;
+  const preferred = sanitizePreferredGridNum(params.preferredGridNum);
+
   if (asset === 'BTC') {
     const { minPx, maxPx } = computeDynamicBtcGridRange({
       currentPrice,
@@ -1383,6 +1414,19 @@ export function computeDynamicGridRangeForAsset(params: {
       nearestSupport,
       nearestResistance,
     });
+    if (preferred !== null) {
+      const btcStepDec = computeAdaptiveStepDecimals(currentPrice, 'BTC');
+      return {
+        minPx,
+        maxPx,
+        rangeSpanUSD: BTC_RANGE_SPAN_USD,
+        gridStepUSD: Math.max(
+          Math.pow(10, -btcStepDec),
+          parseFloat((BTC_RANGE_SPAN_USD / preferred).toFixed(btcStepDec))
+        ),
+        gridNum: preferred,
+      };
+    }
     return {
       minPx,
       maxPx,
@@ -1405,8 +1449,15 @@ export function computeDynamicGridRangeForAsset(params: {
     rangeSpanUSD = opt.rangeSpanUSD;
     gridNum = opt.gridNum;
     gridStepUSD = opt.gridStepUSD;
+    if (preferred !== null) {
+      gridNum = preferred;
+      gridStepUSD = Math.max(
+        Math.pow(10, -stepDec),
+        parseFloat((rangeSpanUSD / gridNum).toFixed(stepDec))
+      );
+    }
   } else {
-    // ETH / ZEC alt-perp dynamic ATR-calibrated band with clean 10-grid step precision.
+    // ETH / ZEC alt-perp dynamic ATR-calibrated band with clean 10-grid step precision (or custom preferred).
     const isSubDollar = safePrice < 1;
     const minSpanUSD = isSubDollar ? safePrice * 0.055 : safePrice * 0.04;
     const maxSpanUSD = isSubDollar
@@ -1432,7 +1483,13 @@ export function computeDynamicGridRangeForAsset(params: {
     } else {
       rangeSpanUSD = Math.max(0.00001, parseFloat(rawSpan.toFixed(6)));
     }
-    gridStepUSD = parseFloat((rangeSpanUSD / gridNum).toFixed(stepDec));
+    if (preferred !== null) {
+      gridNum = preferred;
+    }
+    gridStepUSD = Math.max(
+      Math.pow(10, -stepDec),
+      parseFloat((rangeSpanUSD / gridNum).toFixed(stepDec))
+    );
   }
 
   const floorMinPx = parseFloat((safePrice * 0.5).toFixed(gridDec));
@@ -2571,6 +2628,7 @@ export class BtcXPerpSignalMonitor {
         config: {
           ...defaults.config,
           ...(parsed.config || {}),
+          preferredGridNum: sanitizePreferredGridNum(parsed.config?.preferredGridNum),
           trackedAlgoIds: sanitizeTrackedAlgoIds(parsed.config?.trackedAlgoIds),
           telegramPreferences: {
             ...defaults.config.telegramPreferences,
@@ -2739,6 +2797,7 @@ export class BtcXPerpSignalMonitor {
   public getConfig(): BtcSignalsConfig {
     return {
       ...this.state.config,
+      preferredGridNum: sanitizePreferredGridNum(this.state.config.preferredGridNum),
       trackedAlgoIds: [...(this.state.config.trackedAlgoIds || [])],
       telegramPreferences: { ...this.state.config.telegramPreferences },
       rpi: sanitizeRpiConfig(this.state.config.rpi),
@@ -2746,10 +2805,197 @@ export class BtcXPerpSignalMonitor {
     };
   }
 
+  private reapplyPreferredGridNumToActiveRecommendation(preferredGridNum: number | null): void {
+    const rec = this.state.activeRecommendation;
+    if (!rec) return;
+
+    const safePrice = Math.max(1e-6, rec.currentPrice);
+    const pxDec = this.getPriceDecimals(safePrice);
+    const gridDec = this.getGridDecimals(safePrice);
+    const stepDec = this.getStepDecimals(safePrice);
+    const rpiCfg = sanitizeRpiConfig(this.state.config.rpi);
+
+    let nextGridNum: number;
+    if (preferredGridNum !== null) {
+      nextGridNum = preferredGridNum;
+    } else {
+      const autoGeom = computeDynamicGridRangeForAsset({
+        asset: this.assetSpec.asset,
+        currentPrice: safePrice,
+        direction: rec.direction,
+        botType: rec.recommendedBotType,
+        atr1hUSD: rec.indicators?.atr1hUSD || 0,
+        nearestSupport: null,
+        nearestResistance: null,
+        preferredGridNum: null,
+      });
+      nextGridNum = autoGeom.gridNum;
+    }
+
+    const nextGridStepUSD = Math.max(
+      Math.pow(10, -stepDec),
+      parseFloat((rec.rangeSpanUSD / nextGridNum).toFixed(stepDec))
+    );
+
+    const sizing = computeOptimalXPerpSizing({
+      asset: this.assetSpec.asset,
+      currentPrice: safePrice,
+      rangeSpanUSD: rec.rangeSpanUSD,
+      gridNum: nextGridNum,
+      gridStepUSD: nextGridStepUSD,
+      atr1hPct: rec.indicators?.atr1hPct || 0,
+      configMarginUSD: rpiCfg.liveMarginUSDT,
+      configLeverage: rpiCfg.liveLeverage,
+      ctVal: rec.rpiSnapshot?.ctVal,
+      ctMult: rec.rpiSnapshot?.ctMult,
+    });
+
+    const simMarginUSD =
+      this.assetSpec.asset === 'TOP_MOVER'
+        ? Math.max(rpiCfg.liveMarginUSDT, sizing.recommendedMarginUSD)
+        : rpiCfg.liveMarginUSDT;
+    const simLeverage =
+      this.assetSpec.asset === 'TOP_MOVER'
+        ? Math.max(rpiCfg.liveLeverage, sizing.recommendedLeverage)
+        : rpiCfg.liveLeverage;
+
+    const botType: XPerpBotTypeRecommendation = rec.recommendedBotType || 'Neutral Grid';
+    const adx1h = rec.indicators?.adx1h ?? null;
+    const spreadBps = rec.indicators?.spreadBps ?? 1.5;
+    const fundingRatePct = rec.indicators?.fundingRatePct ?? 0.01;
+    const atr1hPct = rec.indicators?.atr1hPct ?? 0;
+    const atr15mPct = rec.indicators?.atr15mPct ?? 0;
+
+    const trailingRec = evaluateTrailingRecommendation({
+      asset: this.assetSpec.asset,
+      botType,
+      direction: rec.direction,
+      currentPrice: safePrice,
+      minPx: rec.minPx,
+      maxPx: rec.maxPx,
+      rangeSpanUSD: rec.rangeSpanUSD,
+      gridNum: nextGridNum,
+      gridStepUSD: nextGridStepUSD,
+      liveDirectionalBias: rec.liveDirectionalBias,
+      adx1h,
+      rpiSnapshot: rec.rpiSnapshot,
+      riskStatus: rec.riskStatus,
+      finalScore: rec.finalScore ?? 50,
+    });
+
+    const slStressTest = computeSlStressTest({
+      asset: this.assetSpec.asset,
+      currentPrice: safePrice,
+      minPx: rec.minPx,
+      maxPx: rec.maxPx,
+      gridNum: nextGridNum,
+      botType,
+      openPositionOnCreation: Boolean(rec.openPositionOnCreation),
+      marginUSD: simMarginUSD,
+      leverage: simLeverage,
+      atr1hPct,
+      atr15mPct,
+    });
+
+    const feeRates = this.okxPort.getFeeRates?.() ??
+      this.trailingControlPort?.getFeeRates?.() ?? {
+        makerFeeRate: 0.0002,
+        takerFeeRate: this.trailingControlPort?.getTakerFeeRate?.() ?? 0.0005,
+      };
+    const preTradeUnitEconomics = computePreTradeUnitEconomics({
+      currentPrice: safePrice,
+      gridStepUSD: nextGridStepUSD,
+      gridNum: nextGridNum,
+      marginUSD: simMarginUSD,
+      leverage: simLeverage,
+      makerFeeRate: feeRates.makerFeeRate,
+      takerFeeRate: feeRates.takerFeeRate,
+      spreadBps,
+      fundingRate8hPct: fundingRatePct,
+      botType,
+    });
+
+    const trailingPullbackPp = this.state.config.autoManagement?.defaultTrailingPullbackPp ?? 1.0;
+    const directionalCalculation = computeDirectionalGridModel({
+      asset: this.assetSpec.asset,
+      botType,
+      openPrice: safePrice,
+      rangeSpanUSD: rec.rangeSpanUSD,
+      gridNum: nextGridNum,
+      minPx: rec.minPx,
+      maxPx: rec.maxPx,
+      marginUSD: simMarginUSD,
+      leverage: simLeverage,
+      slMarginPct: rec.slMarginPct || BTC_SL_MARGIN_PCT,
+      tpMarginPct: rec.tpMarginPct || BTC_TP_MARGIN_PCT,
+      openPositionOnCreation: Boolean(rec.openPositionOnCreation),
+      makerFeeRate: feeRates.makerFeeRate,
+      takerFeeRate: feeRates.takerFeeRate,
+      spreadBps,
+      fundingRate8hPct: fundingRatePct,
+      atr1hPct,
+      atr15mPct,
+      trailingPullbackPp,
+      priceDecimals: pxDec,
+      gridDecimals: gridDec,
+    });
+
+    let inverseDirectionalCalculation = rec.inverseDirectionalCalculation;
+    if (
+      rec.inverseDirectionalCalculation &&
+      (botType === 'Long Grid' || botType === 'Short Grid')
+    ) {
+      const prevInv = rec.inverseDirectionalCalculation;
+      inverseDirectionalCalculation = computeDirectionalGridModel({
+        asset: this.assetSpec.asset,
+        botType: prevInv.strategyType,
+        openPrice: safePrice,
+        rangeSpanUSD: prevInv.rangeSpanUSD,
+        gridNum: nextGridNum,
+        minPx: prevInv.minPx,
+        maxPx: prevInv.maxPx,
+        marginUSD: simMarginUSD,
+        leverage: simLeverage,
+        slMarginPct: rec.slMarginPct || BTC_SL_MARGIN_PCT,
+        tpMarginPct: rec.tpMarginPct || BTC_TP_MARGIN_PCT,
+        openPositionOnCreation: Boolean(rec.inverseOpenPositionOnCreation),
+        makerFeeRate: feeRates.makerFeeRate,
+        takerFeeRate: feeRates.takerFeeRate,
+        spreadBps,
+        fundingRate8hPct: fundingRatePct,
+        atr1hPct,
+        atr15mPct,
+        trailingPullbackPp,
+        priceDecimals: pxDec,
+        gridDecimals: gridDec,
+      });
+    }
+
+    this.state.activeRecommendation = {
+      ...rec,
+      gridNum: nextGridNum,
+      gridStepUSD: nextGridStepUSD,
+      gridStepPct: sizing.gridStepPct,
+      recommendedMarginUSD: sizing.recommendedMarginUSD,
+      recommendedLeverage: sizing.recommendedLeverage,
+      minMarginForFullGridsUSD: sizing.minMarginForFullGridsUSD,
+      sizingNote: sizing.sizingNote,
+      trailingRecommendation: trailingRec,
+      slStressTest,
+      preTradeUnitEconomics,
+      directionalCalculation,
+      inverseDirectionalCalculation,
+    };
+  }
+
   public updateConfig(updates: Partial<BtcSignalsConfig>): BtcSignalsConfig {
     const next: BtcSignalsConfig = {
       ...this.state.config,
       ...updates,
+      preferredGridNum:
+        updates.preferredGridNum !== undefined
+          ? sanitizePreferredGridNum(updates.preferredGridNum)
+          : sanitizePreferredGridNum(this.state.config.preferredGridNum),
       trackedAlgoIds:
         updates.trackedAlgoIds !== undefined
           ? sanitizeTrackedAlgoIds(updates.trackedAlgoIds)
@@ -2786,6 +3032,11 @@ export class BtcXPerpSignalMonitor {
     next.enabled = Boolean(next.enabled);
 
     this.state.config = next;
+    if (updates.preferredGridNum !== undefined && this.state.activeRecommendation) {
+      this.reapplyPreferredGridNumToActiveRecommendation(next.preferredGridNum ?? null);
+    } else if (updates.rpi && this.state.activeRecommendation) {
+      this.reapplyPreferredGridNumToActiveRecommendation(next.preferredGridNum ?? null);
+    }
     this.saveState();
     if (this.isStarted) {
       this.rescheduleLoops();
@@ -6166,6 +6417,7 @@ export class BtcXPerpSignalMonitor {
 
       // Resolve range explicitly per strategy type so Neutral Grid remains untouched while
       // Long Grid / Short Grid apply the asymmetric directional calculation model.
+      const preferredGridNum = sanitizePreferredGridNum(this.state.config.preferredGridNum);
       const { minPx, maxPx, rangeSpanUSD, gridStepUSD, gridNum } = computeDynamicGridRangeForAsset({
         asset: this.assetSpec.asset,
         currentPrice,
@@ -6174,6 +6426,7 @@ export class BtcXPerpSignalMonitor {
         atr1hUSD: atr1h.atrUsd,
         nearestSupport,
         nearestResistance,
+        preferredGridNum,
       });
 
       const rpiEval = evaluateRpiFactor({
@@ -6210,8 +6463,8 @@ export class BtcXPerpSignalMonitor {
       const reuseExistingProposal =
         (trigger === 'SCHEDULE' || trigger === 'STARTUP' || trigger === 'CAPITAL_RELEASED') &&
         prevRec !== null &&
-        (this.assetSpec.asset !== 'TOP_MOVER' ||
-          (prevRec.instId === instId && prevRec.gridNum === gridNum)) &&
+        prevRec.gridNum === gridNum &&
+        (this.assetSpec.asset !== 'TOP_MOVER' || prevRec.instId === instId) &&
         this.isRecommendationStillValid(prevRec, currentPrice) &&
         prevRec.direction === direction &&
         prevRec.recommendedBotType === botTypeEval.botType &&
@@ -6237,6 +6490,8 @@ export class BtcXPerpSignalMonitor {
         atr1hPct: atr1h.atrPct,
         configMarginUSD: rpiCfg.liveMarginUSDT,
         configLeverage: rpiCfg.liveLeverage,
+        ctVal: rpiSnapshot?.ctVal,
+        ctMult: rpiSnapshot?.ctMult,
       });
       const simMarginUSD =
         this.assetSpec.asset === 'TOP_MOVER'
@@ -6364,6 +6619,7 @@ export class BtcXPerpSignalMonitor {
           reuseExistingProposal &&
           prevInv !== undefined &&
           prevInv.strategyType === invBotType &&
+          prevInv.gridNum === effGridNum &&
           currentPrice > prevInv.minPx &&
           currentPrice < prevInv.maxPx;
 
@@ -6383,6 +6639,7 @@ export class BtcXPerpSignalMonitor {
               atr1hUSD: atr1h.atrUsd,
               nearestSupport,
               nearestResistance,
+              preferredGridNum,
             });
 
         const invOpenPosEval = evaluateOpenPositionOnCreation({

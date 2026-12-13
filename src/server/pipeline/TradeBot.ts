@@ -3441,6 +3441,7 @@ export class TradeBot {
     asset?: XPerpAssetKey;
     marginUSDT?: number;
     leverage?: number;
+    gridNum?: number;
     confirmLive?: boolean;
   }): Promise<{
     success: boolean;
@@ -3603,8 +3604,16 @@ export class TradeBot {
     const leverage = Math.max(1, Math.min(20, Math.round(Number(options?.leverage ?? defaultLev) || 3)));
     const totalNotionalUSD = marginUSDT * leverage;
     const minNotionalPerGridUSD = 5.0;
-    let effectiveGridNum = Math.max(4, rec.gridNum || 10);
-    if (effectiveGridNum > 6 && totalNotionalUSD / effectiveGridNum < minNotionalPerGridUSD) {
+    const manualGridOverride =
+      options?.gridNum !== undefined && Number.isFinite(Number(options.gridNum))
+        ? Math.max(2, Math.min(120, Math.round(Number(options.gridNum))))
+        : monitor.getConfig().preferredGridNum ?? null;
+    let effectiveGridNum = manualGridOverride ?? Math.max(4, rec.gridNum || 10);
+    if (
+      manualGridOverride === null &&
+      effectiveGridNum > 6 &&
+      totalNotionalUSD / effectiveGridNum < minNotionalPerGridUSD
+    ) {
       const maxEvenGrids = Math.floor(totalNotionalUSD / minNotionalPerGridUSD / 2) * 2;
       effectiveGridNum = Math.max(6, Math.min(effectiveGridNum, maxEvenGrids));
     }

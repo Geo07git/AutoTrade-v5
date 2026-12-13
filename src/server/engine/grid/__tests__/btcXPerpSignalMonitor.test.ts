@@ -4818,6 +4818,161 @@ test('41. Post-mortem exit check tracks +15m and +1h price outcome by direction'
   }
 });
 
+test('42. Configurable preferredGridNum per asset & ctVal-aware margin floor recalculates immediately', async () => {
+  // 1. BTC Auto stays strictly 10 grids ($100 step), while preferredGridNum=16 recalculates step cleanly
+  const btcAuto = computeDynamicGridRangeForAsset({
+    asset: 'BTC',
+    currentPrice: 90000,
+    direction: 'LONG',
+    botType: 'Long Grid',
+    atr1hUSD: 400,
+    nearestSupport: null,
+    nearestResistance: null,
+    preferredGridNum: null,
+  });
+  eq(btcAuto.gridNum, 10, 'BTC Auto stays 10 grids');
+  eq(btcAuto.gridStepUSD, 100, 'BTC Auto stays $100 step');
+
+  const btcCustom = computeDynamicGridRangeForAsset({
+    asset: 'BTC',
+    currentPrice: 90000,
+    direction: 'LONG',
+    botType: 'Long Grid',
+    atr1hUSD: 400,
+    nearestSupport: null,
+    nearestResistance: null,
+    preferredGridNum: 20,
+  });
+  eq(btcCustom.gridNum, 20, 'BTC custom preferredGridNum=20 overrides grid count');
+  eq(btcCustom.rangeSpanUSD, 1000, 'BTC custom preferredGridNum preserves $1000 range span');
+  eq(btcCustom.gridStepUSD, 50, 'BTC 20 grids over $1000 recalculates step to $50');
+
+  // 2. CAP-like TOP_MOVER ctVal=100 @ $0.1311: 36 grids @ 5x reflects real ~$100 floor; 16 grids lowers floor
+  const cap36 = computeOptimalXPerpSizing({
+    asset: 'TOP_MOVER',
+    currentPrice: 0.1311,
+    rangeSpanUSD: 0.0288,
+    gridNum: 36,
+    gridStepUSD: 0.0008,
+    atr1hPct: 5.0,
+    configMarginUSD: 25,
+    configLeverage: 3,
+    ctVal: 100,
+    ctMult: 1,
+  });
+  ok(
+    cap36.minMarginForFullGridsUSD >= 95 && cap36.recommendedMarginUSD >= cap36.minMarginForFullGridsUSD,
+    `36 grids with ctVal=100 reports realistic ~$100 floor (got min=$${cap36.minMarginForFullGridsUSD}, rec=$${cap36.recommendedMarginUSD})`
+  );
+  ok(cap36.sizingNote.includes('max ~'), 'warns when config margin/leverage fits fewer grids');
+
+  const cap16 = computeOptimalXPerpSizing({
+    asset: 'TOP_MOVER',
+    currentPrice: 0.1311,
+    rangeSpanUSD: 0.0288,
+    gridNum: 16,
+    gridStepUSD: 0.0018,
+    atr1hPct: 5.0,
+    configMarginUSD: 25,
+    configLeverage: 3,
+    ctVal: 100,
+    ctMult: 1,
+  });
+  ok(
+    cap16.minMarginForFullGridsUSD < 50 && cap16.minMarginForFullGridsUSD >= 40,
+    `16 grids lowers margin floor proportionally (got min=$${cap16.minMarginForFullGridsUSD})`
+  );
+
+  // 3. Monitor updateConfig immediately recalculates activeRecommendation and resets cleanly to Auto (null)
+  const dir = makeTempDir();
+  try {
+    const mkBars = (count: number, startPx: number, stepMs: number): Kline[] => {
+      const out: Kline[] = [];
+      let prev = startPx;
+      const base = Date.now() - count * stepMs;
+      for (let i = 0; i < count; i++) {
+        const close = parseFloat((startPx * (1 + Math.sin(i * 0.25) * 0.04)).toFixed(5));
+        const high = parseFloat((Math.max(prev, close) * 1.015).toFixed(5));
+        const low = parseFloat((Math.min(prev, close) * 0.985).toFixed(5));
+        out.push({
+          timestamp: base + i * stepMs,
+          open: prev,
+          high,
+          low,
+          close,
+          volume: 250_000,
+        });
+        prev = close;
+      }
+      return out;
+    };
+
+    const k1h = mkBars(180, 0.1311, 3600_000);
+    const k15m = mkBars(120, 0.1311, 900_000);
+    const k4h = mkBars(80, 0.1311, 14_400_000);
+    const px = k15m[k15m.length - 1].close;
+
+    const monitor = new BtcXPerpSignalMonitor(
+      {
+        hasCredentials: () => false,
+        isCredentialsPermanentlyFailed: () => false,
+        resolveLiveInstrumentId: async () => 'CAP-USD_UM_XPERP-310704',
+        findTopGainerXPerpCandidate: async () => ({
+          instId: 'CAP-USD_UM_XPERP-310704',
+          baseSymbol: 'CAP',
+          currentPrice: px,
+          priceChange24hPct: 19.5,
+          turnover24hUSDT: 2_500_000,
+        }),
+        getKlines: async (_sym, interval) =>
+          interval === '15m' ? k15m : interval === '4H' ? k4h : k1h,
+        getTickerPrice: async () => px,
+        fetchMarketIntelligenceExtras: async () => ({
+          openInterestUSD: 1_800_000,
+          fundingRatePct: 0.01,
+          nextFundingRatePct: 0.01,
+          orderBookImbalance: 0.2,
+          orderBookDepthUSD: 120_000,
+          spreadBps: 3.5,
+        }),
+        getNativeContractGridBots: async () => [],
+        getNativeContractGridDetails: async () => null,
+      },
+      { asset: 'TOP_MOVER', dataDir: dir }
+    );
+
+    const initialRec = await monitor.runMarketAnalysis('MANUAL');
+    const autoGridNum = initialRec.gridNum;
+    ok(autoGridNum >= 20 && autoGridNum <= 36, `initial TOP_MOVER Auto gridNum in 20..36 (got ${autoGridNum})`);
+
+    const updatedCfg = monitor.updateConfig({ preferredGridNum: 12 });
+    eq(updatedCfg.preferredGridNum, 12, 'persists preferredGridNum=12');
+    const recAfterManual = monitor.getFullStatus().activeRecommendation!;
+    eq(recAfterManual.gridNum, 12, 'immediately updates activeRecommendation.gridNum to 12');
+    ok(
+      recAfterManual.gridStepUSD > initialRec.gridStepUSD,
+      'fewer grids widens gridStepUSD immediately'
+    );
+    if (recAfterManual.directionalCalculation) {
+      eq(recAfterManual.directionalCalculation.gridNum, 12, 'updates directionalCalculation.gridNum to 12');
+    }
+    if (recAfterManual.inverseDirectionalCalculation) {
+      eq(
+        recAfterManual.inverseDirectionalCalculation.gridNum,
+        12,
+        'updates inverseDirectionalCalculation.gridNum to 12'
+      );
+    }
+
+    const resetCfg = monitor.updateConfig({ preferredGridNum: null });
+    eq(resetCfg.preferredGridNum, null, 'resets preferredGridNum back to null (Auto)');
+    const recAfterAuto = monitor.getFullStatus().activeRecommendation!;
+    eq(recAfterAuto.gridNum, autoGridNum, 'restores original Auto gridNum on reset');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

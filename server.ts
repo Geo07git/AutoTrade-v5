@@ -1966,6 +1966,20 @@ async function startServer() {
         }
         patch.signalValidityMinutes = Math.round(val);
       }
+      if (body.preferredGridNum !== undefined) {
+        if (body.preferredGridNum === null || body.preferredGridNum === '' || body.preferredGridNum === 0) {
+          patch.preferredGridNum = null;
+        } else {
+          const val = Number(body.preferredGridNum);
+          if (!Number.isFinite(val) || val < 2 || val > 120) {
+            return res.status(400).json({
+              success: false,
+              error: 'Numărul de grile trebuie să fie între 2 și 120 (sau Auto).',
+            });
+          }
+          patch.preferredGridNum = Math.round(val);
+        }
+      }
       if (body.trackedAlgoIds !== undefined) {
         if (!Array.isArray(body.trackedAlgoIds)) {
           return res.status(400).json({
@@ -2299,11 +2313,23 @@ async function startServer() {
         }
         leverage = Math.round(l);
       }
+      let gridNum: number | undefined;
+      if (body.gridNum !== undefined && body.gridNum !== null && body.gridNum !== '') {
+        const g = Number(body.gridNum);
+        if (!Number.isFinite(g) || g < 2 || g > 120) {
+          return res.status(400).json({
+            success: false,
+            error: 'Numărul de grile LIVE trebuie să fie între 2 și 120.',
+          });
+        }
+        gridNum = Math.round(g);
+      }
 
       const result = await tradeBot.executeSelectedXPerpLiveDecision({
         asset,
         marginUSDT,
         leverage,
+        gridNum,
         confirmLive: body.confirmLive === true,
       });
 

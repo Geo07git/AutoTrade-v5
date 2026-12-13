@@ -2435,6 +2435,7 @@ export interface BtcSignalsConfig {
   botMonitorIntervalSec: number;
   minProbabilityEdgePct: number;
   signalValidityMinutes: number;
+  preferredGridNum?: number | null;
   trackedAlgoIds?: string[];
   telegramPreferences: BtcTelegramPreferences;
   rpi?: RpiConfig;

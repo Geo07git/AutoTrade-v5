@@ -224,6 +224,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
   const [liveConfirmTarget, setLiveConfirmTarget] = useState<XPerpAssetKey | null>(null);
   const [liveMarginInput, setLiveMarginInput] = useState<string>('25');
   const [liveLeverageInput, setLiveLeverageInput] = useState<string>('3');
+  const [gridNumInput, setGridNumInput] = useState<string>('');
   const [isSyncingBots, setIsSyncingBots] = useState<boolean>(false);
   const [isSavingConfig, setIsSavingConfig] = useState<boolean>(false);
   const [isSendingTelegram, setIsSendingTelegram] = useState<boolean>(false);
@@ -362,6 +363,13 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
   }, [rpiConfig?.liveMarginUSDT, rpiConfig?.liveLeverage]);
 
   useEffect(() => {
+    const pref = status?.config?.preferredGridNum;
+    const recGrids = status?.activeRecommendation?.gridNum;
+    const targetVal = pref ?? recGrids ?? '';
+    setGridNumInput(targetVal !== '' ? String(targetVal) : '');
+  }, [selectedAsset, status?.config?.preferredGridNum, status?.activeRecommendation?.gridNum]);
+
+  useEffect(() => {
     const auto = status?.config?.autoManagement;
     if (auto) {
       setBeActivateInput(String(auto.breakEvenActivatePct ?? 2.5));
@@ -469,6 +477,16 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
   const handleExecuteLiveDecision = async (targetAsset: XPerpAssetKey) => {
     setIsExecutingLive(true);
     try {
+      const parsedGridInput = Number(gridNumInput);
+      const liveGridNum =
+        targetAsset === selectedAsset &&
+        gridNumInput.trim() !== '' &&
+        Number.isFinite(parsedGridInput) &&
+        parsedGridInput >= 2 &&
+        parsedGridInput <= 120
+          ? Math.round(parsedGridInput)
+          : statusByAsset[targetAsset]?.config?.preferredGridNum ?? undefined;
+
       const res = await fetch('/api/bot/btc-signals/execute-live', {
         method: 'POST',
         headers: {
@@ -479,6 +497,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
           asset: targetAsset,
           marginUSDT: Number(liveMarginInput) || rpiConfig?.liveMarginUSDT || 25,
           leverage: Number(liveLeverageInput) || rpiConfig?.liveLeverage || 3,
+          ...(liveGridNum ? { gridNum: liveGridNum } : {}),
           confirmLive: true,
         }),
       });
@@ -507,6 +526,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
   const handleUpdateConfig = async (patch: {
     enabled?: boolean;
     analysisIntervalSec?: number;
+    preferredGridNum?: number | null;
     trackedAlgoIds?: string[];
     telegramPreferences?: Partial<BtcTelegramPreferences>;
     rpi?: Partial<RpiConfig>;
@@ -547,7 +567,13 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
           }
           return next;
         });
-        onNotify({ type: 'success', text: `Preferințele ${targetAsset} / Automatizare au fost salvate.` });
+        const notifyMsg =
+          patch.preferredGridNum !== undefined
+            ? patch.preferredGridNum === null
+              ? `Număr de grile ${targetAsset} resetat pe Auto.`
+              : `Număr de grile ${targetAsset} setat la ${patch.preferredGridNum}.`
+            : `Preferințele ${targetAsset} / Automatizare au fost salvate.`;
+        onNotify({ type: 'success', text: notifyMsg });
         onRefreshParent?.();
       } else {
         onNotify({ type: 'error', text: data?.error || 'Eroare la salvarea configurației.' });
@@ -557,6 +583,24 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
     } finally {
       setIsSavingConfig(false);
     }
+  };
+
+  const handleApplyPreferredGridNum = async (resetToAuto = false) => {
+    if (resetToAuto) {
+      await handleUpdateConfig({ preferredGridNum: null });
+      return;
+    }
+    const raw = gridNumInput.trim();
+    if (!raw) {
+      await handleUpdateConfig({ preferredGridNum: null });
+      return;
+    }
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed) || parsed < 2 || parsed > 120) {
+      onNotify({ type: 'error', text: 'Numărul de grile trebuie să fie între 2 și 120.' });
+      return;
+    }
+    await handleUpdateConfig({ preferredGridNum: Math.round(parsed) });
   };
 
   const handleControlActiveBot = async (
@@ -2708,6 +2752,47 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                   />
                   <span className="text-[11px] text-zinc-400">x</span>
                 </label>
+                <div className="flex items-center gap-1 bg-black border border-zinc-700 rounded px-2 py-1">
+                  <span className="text-[11px] text-zinc-400">Grile</span>
+                  <input
+                    type="number"
+                    min={2}
+                    max={120}
+                    placeholder="Auto"
+                    value={gridNumInput}
+                    onChange={(e) => setGridNumInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        void handleApplyPreferredGridNum(false);
+                      }
+                    }}
+                    title="Număr de grile configurabil per activ (2–120). Enter sau Aplică salvează și recalculează pasul și marja minimă."
+                    className="w-11 bg-transparent font-mono text-white text-right focus:outline-none"
+                  />
+                  {gridNumInput.trim() !== '' &&
+                    Number(gridNumInput) !== (status?.config?.preferredGridNum ?? rec?.gridNum) && (
+                      <button
+                        type="button"
+                        disabled={isSavingConfig}
+                        onClick={() => void handleApplyPreferredGridNum(false)}
+                        className="px-1.5 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 font-bold text-[10px] cursor-pointer"
+                      >
+                        Aplică
+                      </button>
+                    )}
+                  {status?.config?.preferredGridNum != null && (
+                    <button
+                      type="button"
+                      disabled={isSavingConfig}
+                      onClick={() => void handleApplyPreferredGridNum(true)}
+                      title="Revino la calculul automat (Auto) al numărului de grile"
+                      className="px-1.5 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-300 font-semibold text-[10px] cursor-pointer"
+                    >
+                      Auto
+                    </button>
+                  )}
+                </div>
 
                 {rec?.recommendedMarginUSD &&
                   rec?.recommendedLeverage &&
@@ -2880,7 +2965,12 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
 
                   <div className="bg-black/60 border border-zinc-800 rounded p-2.5 flex flex-col justify-between">
                     <div>
-                      <div className="text-[11px] text-zinc-400">Grile &amp; Pas</div>
+                      <div className="text-[11px] text-zinc-400">
+                        Grile &amp; Pas{' '}
+                        <span className="text-[10px] text-zinc-500 font-mono">
+                          ({status?.config?.preferredGridNum != null ? 'Manual' : 'Auto'})
+                        </span>
+                      </div>
                       <div className="font-mono font-black text-sm text-white mt-0.5">
                         {rec.gridNum} grile · {formatUsd(rec.gridStepUSD, stepDecimals)}
                       </div>
