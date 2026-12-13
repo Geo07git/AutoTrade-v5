@@ -1980,6 +1980,22 @@ async function startServer() {
           patch.preferredGridNum = Math.round(val);
         }
       }
+      if (body.preferredDirectionMode !== undefined) {
+        const modeUp = String(body.preferredDirectionMode ?? '').trim().toUpperCase();
+        if (
+          modeUp !== 'AUTO' &&
+          modeUp !== 'LONG' &&
+          modeUp !== 'SHORT' &&
+          modeUp !== 'NEUTRAL' &&
+          modeUp !== 'INVERSE'
+        ) {
+          return res.status(400).json({
+            success: false,
+            error: 'Modul de direcție trebuie să fie AUTO, LONG, SHORT, NEUTRAL sau INVERSE.',
+          });
+        }
+        patch.preferredDirectionMode = modeUp;
+      }
       if (body.trackedAlgoIds !== undefined) {
         if (!Array.isArray(body.trackedAlgoIds)) {
           return res.status(400).json({
@@ -2372,11 +2388,30 @@ async function startServer() {
         gridNum = Math.round(g);
       }
 
+      let directionMode: 'AUTO' | 'LONG' | 'SHORT' | 'NEUTRAL' | 'INVERSE' | undefined;
+      if (body.directionMode !== undefined) {
+        const modeUp = String(body.directionMode ?? '').trim().toUpperCase();
+        if (
+          modeUp !== 'AUTO' &&
+          modeUp !== 'LONG' &&
+          modeUp !== 'SHORT' &&
+          modeUp !== 'NEUTRAL' &&
+          modeUp !== 'INVERSE'
+        ) {
+          return res.status(400).json({
+            success: false,
+            error: 'directionMode invalid (permis AUTO, LONG, SHORT, NEUTRAL sau INVERSE).',
+          });
+        }
+        directionMode = modeUp;
+      }
+
       const result = await tradeBot.executeSelectedXPerpLiveDecision({
         asset,
         marginUSDT,
         leverage,
         gridNum,
+        directionMode,
         confirmLive: body.confirmLive === true,
       });
 
@@ -2397,6 +2432,93 @@ async function startServer() {
       res.status(500).json({
         success: false,
         error: err?.message || 'Eroare la execuția LIVE din modulul BTC/ETH/ZEC',
+      });
+    }
+  });
+
+  app.post('/api/bot/btc-signals/reverse-bot', requireControlAuth, async (req, res) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const asset = parseXPerpAsset(body.asset ?? req.query.asset);
+      const algoId = String(body.algoId ?? '').trim();
+      if (!algoId) {
+        return res.status(400).json({
+          success: false,
+          error: 'Bot ID (algoId) obligatoriu pentru inversare.',
+        });
+      }
+      const rawDir = String(body.targetDirection ?? '').trim().toLowerCase();
+      if (rawDir !== 'long' && rawDir !== 'short') {
+        return res.status(400).json({
+          success: false,
+          error: 'targetDirection trebuie să fie "long" sau "short".',
+        });
+      }
+
+      let marginUSDT: number | undefined;
+      if (body.marginUSDT !== undefined && body.marginUSDT !== null && body.marginUSDT !== '') {
+        const m = Number(body.marginUSDT);
+        if (!Number.isFinite(m) || m < 5 || m > 10_000) {
+          return res.status(400).json({
+            success: false,
+            error: 'Marja trebuie să fie între 5 și 10,000 USDC.',
+          });
+        }
+        marginUSDT = m;
+      }
+
+      let leverage: number | undefined;
+      if (body.leverage !== undefined && body.leverage !== null && body.leverage !== '') {
+        const l = Number(body.leverage);
+        if (!Number.isFinite(l) || l < 1 || l > 20) {
+          return res.status(400).json({
+            success: false,
+            error: 'Levierul trebuie să fie între 1x și 20x.',
+          });
+        }
+        leverage = Math.round(l);
+      }
+
+      let gridNum: number | undefined;
+      if (body.gridNum !== undefined && body.gridNum !== null && body.gridNum !== '') {
+        const g = Number(body.gridNum);
+        if (!Number.isFinite(g) || g < 2 || g > 120) {
+          return res.status(400).json({
+            success: false,
+            error: 'Numărul de grile trebuie să fie între 2 și 120.',
+          });
+        }
+        gridNum = Math.round(g);
+      }
+
+      const result = await tradeBot.reverseActiveXPerpBot({
+        asset,
+        algoId,
+        targetDirection: rawDir,
+        marginUSDT,
+        leverage,
+        gridNum,
+        confirmLive: body.confirmLive === true,
+      });
+
+      const appStatus = tradeBot.getStatus();
+      const payload = {
+        ...result,
+        asset,
+        summaries: tradeBot.getXPerpSummaries(),
+        ...tradeBot.getXPerpRankingOverview(),
+        executionMode: appStatus.executionMode,
+        killSwitchEngaged: Boolean(appStatus.config?.killSwitchEngaged),
+        parentStatus: appStatus,
+      };
+      if (!result.success) {
+        return res.status(400).json(payload);
+      }
+      res.json(payload);
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Eroare la inversarea botului LIVE',
       });
     }
   });

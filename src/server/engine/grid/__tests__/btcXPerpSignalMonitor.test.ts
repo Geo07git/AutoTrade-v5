@@ -39,8 +39,10 @@ import {
   isBtcXPerpInstrument,
   isXPerpInstrumentForAsset,
   rankXPerpCandidates,
+  resolveDirectionForOverrideMode,
   resolveDirectionWithHysteresis,
   resolveRecommendedDirection,
+  sanitizePreferredDirectionMode,
 } from '../BtcXPerpSignalMonitor';
 import {
   classifyMarketRegimeWithHysteresis,
@@ -5172,6 +5174,173 @@ test('43. Optimized Profit-Lock: calibrated defaults (3%/1%), min-pullback cap, 
     const sFlatBe = await monitor.syncMonitoredBots();
     eq(sFlatBe.activeBots[0].autoProtection?.breakEvenArmed, true, 'BE still arms when progressive Profit-Lock is OFF');
     eq(sFlatBe.activeBots[0].autoProtection?.breakEvenFloorPct, 1.0, 'flat BE floor stays at +1.0% without progressive ratcheting');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('44. Automation preferredDirectionMode (AUTO/LONG/SHORT/INVERSE/NEUTRAL) & computeReversalGeometry for active bot flip', async () => {
+  eq(sanitizePreferredDirectionMode('fade'), 'AUTO', 'unknown string sanitizes to AUTO');
+  eq(sanitizePreferredDirectionMode('inverse'), 'INVERSE', 'case-insensitive INVERSE accepted');
+
+  const invRes = resolveDirectionForOverrideMode({
+    autoDirection: 'LONG',
+    autoBotType: 'Long Grid',
+    mode: 'INVERSE',
+  });
+  eq(invRes.direction, 'SHORT', 'INVERSE flips LONG -> SHORT');
+  eq(invRes.botType, 'Short Grid', 'INVERSE flips Long Grid -> Short Grid');
+
+  const dir = makeTempDir();
+  try {
+    const mkBars = (count: number, startPx: number, stepMs: number) => {
+      const out: any[] = [];
+      let prev = startPx;
+      const base = Date.now() - count * stepMs;
+      for (let i = 0; i < count; i++) {
+        // Gentle uptrend with oscillation so calibration + indicators stay healthy
+        const close = parseFloat((startPx * (1 + i * 0.0005 + Math.sin(i * 0.3) * 0.015)).toFixed(5));
+        const high = parseFloat((Math.max(prev, close) * 1.012).toFixed(5));
+        const low = parseFloat((Math.min(prev, close) * 0.988).toFixed(5));
+        out.push({
+          timestamp: base + i * stepMs,
+          open: prev,
+          high,
+          low,
+          close,
+          volume: 300_000,
+        });
+        prev = close;
+      }
+      return out;
+    };
+
+    const k1h = mkBars(180, 0.13, 3600_000);
+    const k15m = mkBars(120, 0.14, 900_000);
+    const k4h = mkBars(80, 0.125, 14_400_000);
+    const px = k15m[k15m.length - 1].close;
+    let runningBotDir: 'long' | 'short' = 'long';
+
+    const makeRawBot = () => ({
+      algoId: 'grid_rev_test_1',
+      instId: 'CAP-USD_UM_XPERP-310919',
+      direction: runningBotDir,
+      state: 'running',
+      last: String(px),
+      minPx: String(Number((px * 0.95).toFixed(4))),
+      maxPx: String(Number((px * 1.12).toFixed(4))),
+      gridNum: '24',
+      lever: '5',
+      actualLever: '2.5',
+      investment: '40',
+      investmentCcy: 'USDC',
+      liqPx: '0.09',
+      tpRatio: '0.05',
+      slRatio: '0.025',
+      totalPnl: '0',
+      gridProfit: '0',
+      floatProfit: '0',
+      arbitrageNum: '0',
+      cTime: String(Date.now() - 600_000),
+      uTime: String(Date.now()),
+    });
+
+    const monitor = new BtcXPerpSignalMonitor(
+      {
+        hasCredentials: () => true,
+        isCredentialsPermanentlyFailed: () => false,
+        resolveLiveInstrumentId: async () => 'CAP-USD_UM_XPERP-310919',
+        findTopGainerXPerpCandidate: async () => ({
+          instId: 'CAP-USD_UM_XPERP-310919',
+          baseSymbol: 'CAP',
+          currentPrice: px,
+          priceChange24hPct: 16.0,
+          turnover24hUSDT: 3_000_000,
+        }),
+        getKlines: async (_sym, interval) =>
+          interval === '15m' ? k15m : interval === '4H' ? k4h : k1h,
+        getTickerPrice: async () => px,
+        fetchMarketIntelligenceExtras: async () => ({
+          openInterestUSD: 2_000_000,
+          fundingRatePct: -0.02,
+          nextFundingRatePct: -0.02,
+          orderBookImbalance: 0.25,
+          orderBookDepthUSD: 150_000,
+          spreadBps: 3.0,
+        }),
+        getNativeContractGridBots: async (mode) => (mode === 'pending' ? [makeRawBot()] : []),
+        getNativeContractGridDetails: async () => makeRawBot(),
+      },
+      { asset: 'TOP_MOVER', dataDir: dir }
+    );
+
+    await monitor.syncMonitoredBots();
+    const autoRec = await monitor.runMarketAnalysis('MANUAL');
+    const naturalDir = autoRec.autoDirection || autoRec.direction;
+    const expectedInvDir = naturalDir === 'LONG' ? 'SHORT' : 'LONG';
+
+    // Force opposite directional side immediately via updateConfig
+    const forcedMode = expectedInvDir;
+    monitor.updateConfig({ preferredDirectionMode: forcedMode });
+    const forcedRec = monitor.getFullStatus().activeRecommendation!;
+    eq(forcedRec.direction, expectedInvDir, 'immediately flips direction via preferredDirectionMode');
+    eq(
+      forcedRec.recommendedBotType,
+      expectedInvDir === 'LONG' ? 'Long Grid' : 'Short Grid',
+      'updates recommendedBotType to match forced direction'
+    );
+    eq(forcedRec.autoDirection, naturalDir, 'preserves original market autoDirection');
+    ok(forcedRec.minPx < px && forcedRec.maxPx > px, 'recomputed asymmetric bounds enclose live price');
+    ok(
+      forcedRec.inverseDirectionalCalculation?.direction === naturalDir,
+      'Fade calculation automatically flips to the opposing side'
+    );
+
+    // Asymmetric bounds check for SHORT vs LONG
+    monitor.updateConfig({ preferredDirectionMode: 'SHORT' });
+    const shortRec = monitor.getFullStatus().activeRecommendation!;
+    const shortAbove = shortRec.maxPx - px;
+    const shortBelow = px - shortRec.minPx;
+    ok(shortBelow > shortAbove, 'Short Grid puts wider room below price and tighter cushion above');
+
+    monitor.updateConfig({ preferredDirectionMode: 'LONG' });
+    const longRec = monitor.getFullStatus().activeRecommendation!;
+    const longAbove = longRec.maxPx - px;
+    const longBelow = px - longRec.minPx;
+    ok(longAbove > longBelow, 'Long Grid puts wider room above price and tighter cushion below');
+
+    // NEUTRAL mode removes directional fade block
+    monitor.updateConfig({ preferredDirectionMode: 'NEUTRAL' });
+    const neutralRec = monitor.getFullStatus().activeRecommendation!;
+    eq(neutralRec.recommendedBotType, 'Neutral Grid', 'NEUTRAL forces Neutral Grid');
+    eq(neutralRec.inverseDirectionalCalculation, undefined, 'Neutral Grid clears Fade block');
+
+    // INVERSE persists across runMarketAnalysis
+    monitor.updateConfig({ preferredDirectionMode: 'INVERSE' });
+    const analyzedInv = await monitor.runMarketAnalysis('MANUAL');
+    eq(analyzedInv.directionOverrideMode, 'INVERSE', 'runMarketAnalysis honors persisted INVERSE mode');
+    eq(analyzedInv.autoDirection, naturalDir, 'runMarketAnalysis keeps true autoDirection');
+    eq(analyzedInv.direction, analyzedInv.autoDirection === 'LONG' ? 'SHORT' : 'LONG', 'INVERSE chooses opposite direction');
+
+    // Reset back to AUTO restores natural direction
+    monitor.updateConfig({ preferredDirectionMode: 'AUTO' });
+    const restoredRec = monitor.getFullStatus().activeRecommendation!;
+    eq(restoredRec.direction, naturalDir, 'resetting to AUTO restores original autoDirection');
+
+    // computeReversalGeometry flips an active running bot cleanly (long -> short)
+    const revGeom = monitor.computeReversalGeometry({
+      algoId: 'grid_rev_test_1',
+      targetDirection: 'short',
+      currentPrice: px,
+    });
+    eq(revGeom.ok, true, 'computeReversalGeometry succeeds on running bot');
+    eq(revGeom.targetDirection, 'short', 'reversal geometry targets short');
+    eq(revGeom.botType, 'Short Grid', 'reversal geometry uses Short Grid');
+    eq(revGeom.gridNum, 24, 'preserves active bot gridNum when preferredGridNum is Auto');
+    eq(revGeom.marginUSDT, 40, 'preserves active bot margin');
+    eq(revGeom.leverage, 5, 'preserves active bot leverage');
+    ok((revGeom.minPx ?? 0) < px && (revGeom.maxPx ?? 0) > px, 'reversal bounds enclose live price');
+    ok((px - (revGeom.minPx ?? px)) > ((revGeom.maxPx ?? px) - px), 'reversed Short Grid uses asymmetric Short bounds');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

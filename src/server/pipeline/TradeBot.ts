@@ -28,6 +28,7 @@ import {
   XPerpAttributionRecord,
   XPerpAttributionSummary,
   XPerpBotAutoProtectionState,
+  XPerpDirectionOverrideMode,
   XPerpLiveExecutionRecord,
   XPerpPortfolioRiskSnapshot,
   XPerpTrailingTpState,
@@ -48,6 +49,7 @@ import {
   evaluateRpiFactor,
   rankXPerpCandidates,
   sanitizeAutoManagementConfig,
+  sanitizePreferredDirectionMode,
   sanitizeRpiConfig,
   type XPerpCapitalAvailability,
   type XPerpTrailingControlPort,
@@ -3464,6 +3466,7 @@ export class TradeBot {
     marginUSDT?: number;
     leverage?: number;
     gridNum?: number;
+    directionMode?: XPerpDirectionOverrideMode;
     confirmLive?: boolean;
   }): Promise<{
     success: boolean;
@@ -3481,6 +3484,12 @@ export class TradeBot {
         ? options.asset
         : overview.ranking[0]?.asset || 'BTC';
     const monitor = this.getSignalMonitor(targetAsset);
+    if (options?.directionMode !== undefined) {
+      const normalizedDirMode = sanitizePreferredDirectionMode(options.directionMode);
+      if (normalizedDirMode !== monitor.getConfig().preferredDirectionMode) {
+        monitor.updateConfig({ preferredDirectionMode: normalizedDirMode });
+      }
+    }
     const fullStatus = monitor.getFullStatus();
     const rec = fullStatus.activeRecommendation;
 
@@ -3594,6 +3603,7 @@ export class TradeBot {
         validUntil: rec.validUntil,
         invalidatedAt: rec.invalidatedAt,
         finalScore: freshFinalScore,
+        directionOverrideMode: rec.directionOverrideMode,
       },
       minProbabilityEdgePct: monitor.getConfig().minProbabilityEdgePct,
       rpiEval: freshRpiEval,
@@ -3690,6 +3700,249 @@ export class TradeBot {
       freshRpi,
     });
     return { success: true, bot: createRes.bot, decision };
+  }
+
+  public async reverseActiveXPerpBot(params: {
+    asset: XPerpAssetKey;
+    algoId: string;
+    targetDirection: 'long' | 'short';
+    marginUSDT?: number;
+    leverage?: number;
+    gridNum?: number;
+    confirmLive?: boolean;
+  }): Promise<{
+    success: boolean;
+    stoppedAlgoId?: string;
+    bot?: any;
+    error?: string;
+    status: BtcSignalsFullStatus;
+  }> {
+    const monitor = this.getSignalMonitor(params.asset);
+    const cfg = this.configStore.get();
+
+    if (cfg.executionMode !== 'LIVE') {
+      return {
+        success: false,
+        error: 'Inversarea unui bot LIVE este blocată în modul PAPER. Comută terminalul în LIVE.',
+        status: monitor.getFullStatus(),
+      };
+    }
+    if (this.isKillSwitchEngagedForMode('LIVE')) {
+      return {
+        success: false,
+        error: 'Kill Switch LIVE este activat. Inversarea botului LIVE este blocată.',
+        status: monitor.getFullStatus(),
+      };
+    }
+    if (params.confirmLive !== true) {
+      return {
+        success: false,
+        error: 'Confirmare explicită LIVE (confirmLive=true) necesară înainte de inversarea botului.',
+        status: monitor.getFullStatus(),
+      };
+    }
+    if (!this.hasOKXCredentials() || this.okxAdapter.isCredentialsPermanentlyFailed()) {
+      return {
+        success: false,
+        error: 'Acreditările OKX EEA lipsesc sau autentificarea este eșuată.',
+        status: monitor.getFullStatus(),
+      };
+    }
+
+    const algoId = String(params.algoId || '').trim();
+    if (!algoId) {
+      return {
+        success: false,
+        error: 'Bot ID (algoId) lipsă pentru inversare.',
+        status: monitor.getFullStatus(),
+      };
+    }
+
+    let runningBot = monitor
+      .getFullStatus()
+      .activeBots.find((b) => b.algoId === algoId && b.state === 'running');
+    if (!runningBot) {
+      await monitor.syncMonitoredBots().catch(() => {});
+      runningBot = monitor
+        .getFullStatus()
+        .activeBots.find((b) => b.algoId === algoId && b.state === 'running');
+    }
+    if (!runningBot) {
+      return {
+        success: false,
+        error: `Botul #${algoId} nu mai este activ pe ${params.asset}.`,
+        status: monitor.getFullStatus(),
+      };
+    }
+
+    if (runningBot.direction === params.targetDirection) {
+      return {
+        success: false,
+        error: `Botul #${algoId} rulează deja pe direcția ${params.targetDirection.toUpperCase()}.`,
+        status: monitor.getFullStatus(),
+      };
+    }
+
+    const livePrice =
+      (await this.okxAdapter.getTickerPrice(runningBot.instId).catch(() => null)) ||
+      runningBot.currentPx;
+
+    const geom = monitor.computeReversalGeometry({
+      algoId,
+      targetDirection: params.targetDirection,
+      currentPrice: livePrice,
+      gridNumOverride: params.gridNum,
+      marginOverride: params.marginUSDT,
+      leverageOverride: params.leverage,
+    });
+
+    if (
+      !geom.ok ||
+      !geom.instId ||
+      geom.minPx === undefined ||
+      geom.maxPx === undefined ||
+      geom.gridNum === undefined ||
+      geom.marginUSDT === undefined ||
+      geom.leverage === undefined
+    ) {
+      return {
+        success: false,
+        error: geom.error || 'Nu am putut calcula geometria asimetrică pentru inversarea botului.',
+        status: monitor.getFullStatus(),
+      };
+    }
+
+    // Step 1: Stop the currently active bot cleanly (with market close) BEFORE opening opposite side
+    const isManagedLocalBot =
+      algoId.toLowerCase().startsWith('grid') ||
+      this.nativeGridEngine.getAllBots().some((b) => String(b.algoId) === algoId) ||
+      this.gridEngine.getRunningBots().some((b) => b.botId === algoId);
+
+    let stoppedOk = false;
+    let stopError = '';
+    if (isManagedLocalBot) {
+      const stopRes = await this.stopNativeGridBot(
+        algoId,
+        '1',
+        `Inversare sens automatizare → ${params.targetDirection.toUpperCase()}`
+      ).catch((err: any) => ({
+        success: false,
+        error: err?.message || 'Eroare la oprirea botului AUTO-LIMIT',
+      }));
+      stoppedOk = Boolean(stopRes?.success);
+      if (!stoppedOk) {
+        stopError = (stopRes as any)?.error || 'Oprirea botului AUTO-LIMIT existent a eșuat.';
+      }
+    } else {
+      try {
+        stoppedOk = await this.okxAdapter.stopNativeContractGrid({
+          algoId: runningBot.algoId,
+          instId: runningBot.instId,
+          stopType: '1',
+          isDemo: false,
+        });
+      } catch (err: any) {
+        stopError = err?.message || 'stop-order-algo failed';
+      }
+      if (!stoppedOk) {
+        stoppedOk = await this.okxAdapter
+          .closeNativeContractGridPosition({
+            algoId: runningBot.algoId,
+            mktClose: true,
+            isDemo: false,
+          })
+          .catch(() => false);
+      }
+    }
+
+    if (!stoppedOk) {
+      const errMsg = `Oprirea botului #${algoId} a eșuat (${stopError || 'OKX reject'}) — noul bot opus NU a fost deschis pentru a evita dublarea expunerii.`;
+      this.logAudit('GRID_RISK_TRIGGERED', `[X-PERP REVERSE] ${errMsg}`, {
+        asset: params.asset,
+        algoId,
+        targetDirection: params.targetDirection,
+      });
+      return {
+        success: false,
+        error: errMsg,
+        status: monitor.getFullStatus(),
+      };
+    }
+
+    const normalizedInst = this.okxAdapter.normalizeSymbol
+      ? this.okxAdapter.normalizeSymbol(geom.instId)
+      : geom.instId;
+    const leftoverRunning = this.gridEngine
+      .getRunningBots()
+      .find((b) => b.executionMode === 'LIVE' && b.symbol === normalizedInst);
+    if (leftoverRunning) {
+      const errMsg = `Botul #${algoId} a fost oprit, dar există încă un bot LIVE activ (#${leftoverRunning.botId}) pe ${normalizedInst}.`;
+      this.logAudit('GRID_RISK_TRIGGERED', `[X-PERP REVERSE] ${errMsg}`, {
+        asset: params.asset,
+        algoId,
+        leftoverBotId: leftoverRunning.botId,
+      });
+      await monitor.syncMonitoredBots().catch(() => {});
+      return {
+        success: false,
+        stoppedAlgoId: algoId,
+        error: errMsg,
+        status: monitor.getFullStatus(),
+      };
+    }
+
+    // Step 2: Open reversed bot strictly through AUTO-LIMIT path
+    const createRes = await this.createNativeGridBot({
+      instId: geom.instId,
+      minPx: geom.minPx,
+      maxPx: geom.maxPx,
+      gridNum: geom.gridNum,
+      runType: '1',
+      lever: geom.leverage,
+      sz: geom.marginUSDT,
+      stopLossPct: geom.slMarginPct ?? 2.5,
+      takeProfitPct: geom.tpMarginPct ?? 5,
+      stopOnRangeBreakout: true,
+      botDirection: params.targetDirection,
+      direction: params.targetDirection,
+      executionVariant: 'AUTO_LIMIT',
+    });
+
+    await monitor.syncMonitoredBots().catch(() => {});
+
+    if (!createRes.success || !createRes.bot) {
+      const errMsg = `Botul #${algoId} (${runningBot.direction.toUpperCase()}) a fost oprit, dar deschiderea noului bot ${geom.botType} a eșuat: ${createRes.error || 'refuzat'}.`;
+      this.logAudit('GRID_RISK_TRIGGERED', `[X-PERP REVERSE] ${errMsg}`, {
+        asset: params.asset,
+        stoppedAlgoId: algoId,
+        targetDirection: params.targetDirection,
+        geom,
+      });
+      return {
+        success: false,
+        stoppedAlgoId: algoId,
+        error: errMsg,
+        status: monitor.getFullStatus(),
+      };
+    }
+
+    const msg = `Bot #${algoId} (${runningBot.direction.toUpperCase()}) inversat în ${geom.botType} (#${createRes.bot.algoId}) pe ${geom.instId}: ${geom.minPx}–${geom.maxPx} · ${geom.gridNum}g · ${geom.marginUSDT} USDC @ ${geom.leverage}x.`;
+    this.logAudit('CANDIDATE_SELECTED', `[X-PERP REVERSE] ${msg}`, {
+      asset: params.asset,
+      stoppedAlgoId: algoId,
+      newAlgoId: createRes.bot.algoId,
+      previousDirection: runningBot.direction,
+      targetDirection: params.targetDirection,
+      geom,
+    });
+    void telegramService.sendMessage(`🔄 INVERSARE BOT LIVE (${params.asset})\n${msg}`).catch(() => false);
+
+    return {
+      success: true,
+      stoppedAlgoId: algoId,
+      bot: createRes.bot,
+      status: monitor.getFullStatus(),
+    };
   }
 
   public async sendBtcSignalToTelegramNow(asset: XPerpAssetKey = 'BTC'): Promise<{

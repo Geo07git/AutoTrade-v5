@@ -2141,6 +2141,8 @@ export interface BtcDirectionHysteresisState {
   updatedAt: number;
 }
 
+export type XPerpDirectionOverrideMode = 'AUTO' | 'LONG' | 'SHORT' | 'NEUTRAL' | 'INVERSE';
+
 export interface BtcSignalRecommendation {
   id: string;
   asset?: XPerpAssetKey;
@@ -2151,6 +2153,10 @@ export interface BtcSignalRecommendation {
   botType: 'OKX Native Futures Grid' | XPerpBotTypeRecommendation;
   recommendedBotType?: XPerpBotTypeRecommendation;
   recommendedBotTypeReason?: string;
+  autoDirection?: BtcGridDirection;
+  autoRecommendedBotType?: XPerpBotTypeRecommendation;
+  autoRecommendedBotTypeReason?: string;
+  directionOverrideMode?: XPerpDirectionOverrideMode;
   openPositionOnCreation?: boolean;
   openPositionOnCreationReason?: string;
   trailingRecommendation?: XPerpTrailingRecommendation;
@@ -2441,6 +2447,7 @@ export interface BtcSignalsConfig {
   minProbabilityEdgePct: number;
   signalValidityMinutes: number;
   preferredGridNum?: number | null;
+  preferredDirectionMode?: XPerpDirectionOverrideMode;
   trackedAlgoIds?: string[];
   telegramPreferences: BtcTelegramPreferences;
   rpi?: RpiConfig;
@@ -2486,6 +2493,7 @@ export interface BtcSignalsStatusSummary {
   currentPrice: number;
   recommendedDirection: BtcGridDirection | null;
   recommendedBotType?: XPerpBotTypeRecommendation;
+  preferredDirectionMode?: XPerpDirectionOverrideMode;
   marketRegime?: XPerpMarketRegime;
   volatilityRegime?: XPerpVolatilityRegime;
   initialScore?: number;

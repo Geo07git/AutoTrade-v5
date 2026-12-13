@@ -14,6 +14,7 @@ import {
   XPerpAttributionRecord,
   XPerpAttributionSummary,
   XPerpAutoManagementConfig,
+  XPerpDirectionOverrideMode,
   XPerpInventoryAction,
   XPerpLiveExecutionRecord,
   XPerpMarketRegime,
@@ -26,6 +27,7 @@ import {
   Activity,
   AlertTriangle,
   ArrowDownRight,
+  ArrowLeftRight,
   ArrowUpRight,
   Award,
   Bell,
@@ -246,6 +248,11 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
   >({});
   const [savingBotControlAlgoId, setSavingBotControlAlgoId] = useState<string | null>(null);
   const [confirmStopAlgoId, setConfirmStopAlgoId] = useState<string | null>(null);
+  const [confirmReverseBot, setConfirmReverseBot] = useState<{
+    algoId: string;
+    targetDirection: 'long' | 'short';
+  } | null>(null);
+  const [reversingAlgoId, setReversingAlgoId] = useState<string | null>(null);
   const [selectedClosedBot, setSelectedClosedBot] = useState<BtcMonitoredBot | null>(null);
   const [beActivateInput, setBeActivateInput] = useState<string>('3.0');
   const [beFloorInput, setBeFloorInput] = useState<string>('1.0');
@@ -510,6 +517,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
           marginUSDT: Number(liveMarginInput) || rpiConfig?.liveMarginUSDT || 25,
           leverage: Number(liveLeverageInput) || rpiConfig?.liveLeverage || 3,
           ...(liveGridNum ? { gridNum: liveGridNum } : {}),
+          directionMode: statusByAsset[targetAsset]?.config?.preferredDirectionMode ?? 'AUTO',
           confirmLive: true,
         }),
       });
@@ -539,6 +547,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
     enabled?: boolean;
     analysisIntervalSec?: number;
     preferredGridNum?: number | null;
+    preferredDirectionMode?: XPerpDirectionOverrideMode;
     trackedAlgoIds?: string[];
     telegramPreferences?: Partial<BtcTelegramPreferences>;
     rpi?: Partial<RpiConfig>;
@@ -579,8 +588,16 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
           }
           return next;
         });
+        const dirModeLabel =
+          patch.preferredDirectionMode === 'INVERSE'
+            ? 'Fade (Invers)'
+            : patch.preferredDirectionMode === 'NEUTRAL'
+            ? 'Neutral'
+            : patch.preferredDirectionMode;
         const notifyMsg =
-          patch.preferredGridNum !== undefined
+          patch.preferredDirectionMode !== undefined
+            ? `Sens automatizare ${targetAsset} setat pe ${dirModeLabel}. Calculele, limitele și Trailing au fost actualizate.`
+            : patch.preferredGridNum !== undefined
             ? patch.preferredGridNum === null
               ? `Număr de grile ${targetAsset} resetat pe Auto.`
               : `Număr de grile ${targetAsset} setat la ${patch.preferredGridNum}.`
@@ -658,6 +675,50 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
       onNotify({ type: 'error', text: err?.message || 'Eroare de rețea la controlul botului.' });
     } finally {
       setSavingBotControlAlgoId(null);
+    }
+  };
+
+  const handleReverseActiveBot = async (
+    bot: XPerpActiveBotEntry,
+    targetDirection: 'long' | 'short'
+  ) => {
+    setReversingAlgoId(bot.algoId);
+    try {
+      const res = await fetch('/api/bot/btc-signals/reverse-bot', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-bot-token': controlToken,
+        },
+        body: JSON.stringify({
+          asset: bot.asset,
+          algoId: bot.algoId,
+          targetDirection,
+          confirmLive: true,
+        }),
+      });
+      const data = await res.json();
+      applyServerOverview(data);
+      if (data?.status) {
+        setStatusByAsset((prev) => ({ ...prev, [bot.asset]: data.status }));
+      }
+      setConfirmReverseBot(null);
+      if (data?.success && data?.bot) {
+        onNotify({
+          type: 'success',
+          text: `Bot #${bot.algoId} inversat în ${targetDirection.toUpperCase()} (#${data.bot.algoId}) cu limite noi asimetrice.`,
+        });
+        onRefreshParent?.();
+      } else {
+        onNotify({
+          type: 'error',
+          text: data?.error || 'Inversarea botului LIVE a eșuat.',
+        });
+      }
+    } catch (err: any) {
+      onNotify({ type: 'error', text: err?.message || 'Eroare de rețea la inversarea botului.' });
+    } finally {
+      setReversingAlgoId(null);
     }
   };
 
@@ -2485,45 +2546,133 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                                     className="w-10 bg-transparent text-white text-right focus:outline-none"
                                   />
                                 </label>
-                                <button
-                                  type="button"
-                                  disabled={isBusyCtrl}
-                                  onClick={() => void handleControlActiveBot(bot, 'add_margin')}
-                                  className="px-2 py-0.5 rounded bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-200 font-bold cursor-pointer disabled:opacity-40"
-                                >
-                                  Adaugă Marjă
-                                </button>
-                                {confirmStopAlgoId === bot.algoId ? (
-                                  <span className="inline-flex items-center gap-1 ml-2">
+                                  <button
+                                    type="button"
+                                    disabled={isBusyCtrl || reversingAlgoId === bot.algoId}
+                                    onClick={() => void handleControlActiveBot(bot, 'add_margin')}
+                                    className="px-2 py-0.5 rounded bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-200 font-bold cursor-pointer disabled:opacity-40"
+                                  >
+                                    Adaugă Marjă
+                                  </button>
+                                  {executionMode === 'LIVE' && (() => {
+                                    const isReversing = reversingAlgoId === bot.algoId;
+                                    const isNeutral = bot.direction === 'neutral';
+                                    const singleTarget: 'long' | 'short' =
+                                      bot.direction === 'long' ? 'short' : 'long';
+                                    if (confirmReverseBot?.algoId === bot.algoId) {
+                                      const tDir = confirmReverseBot.targetDirection;
+                                      return (
+                                        <span className="inline-flex items-center gap-1 ml-2">
+                                          <button
+                                            type="button"
+                                            disabled={isBusyCtrl || isReversing}
+                                            onClick={() => void handleReverseActiveBot(bot, tDir)}
+                                            className={`px-2 py-0.5 rounded font-bold cursor-pointer disabled:opacity-40 ${
+                                              tDir === 'long'
+                                                ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                                                : 'bg-rose-600 hover:bg-rose-500 text-white'
+                                            }`}
+                                          >
+                                            {isReversing
+                                              ? 'Se inversează...'
+                                              : `Confirmă închidere + ${tDir.toUpperCase()}`}
+                                          </button>
+                                          <button
+                                            type="button"
+                                            disabled={isReversing}
+                                            onClick={() => setConfirmReverseBot(null)}
+                                            className="px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-300 cursor-pointer"
+                                          >
+                                            Anulează
+                                          </button>
+                                        </span>
+                                      );
+                                    }
+                                    if (isNeutral) {
+                                      return (
+                                        <span className="inline-flex items-center gap-1 ml-2">
+                                          <button
+                                            type="button"
+                                            disabled={isBusyCtrl || isReversing}
+                                            onClick={() =>
+                                              setConfirmReverseBot({
+                                                algoId: bot.algoId,
+                                                targetDirection: 'long',
+                                              })
+                                            }
+                                            title="Oprește Neutral Grid și deschide Long Grid AUTO-LIMIT cu limite noi asimetrice"
+                                            className="px-2 py-0.5 rounded bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-300 font-bold cursor-pointer inline-flex items-center gap-1"
+                                          >
+                                            <ArrowLeftRight className="w-3 h-3" />
+                                            <span>→ LONG</span>
+                                          </button>
+                                          <button
+                                            type="button"
+                                            disabled={isBusyCtrl || isReversing}
+                                            onClick={() =>
+                                              setConfirmReverseBot({
+                                                algoId: bot.algoId,
+                                                targetDirection: 'short',
+                                              })
+                                            }
+                                            title="Oprește Neutral Grid și deschide Short Grid AUTO-LIMIT cu limite noi asimetrice"
+                                            className="px-2 py-0.5 rounded bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 text-rose-300 font-bold cursor-pointer inline-flex items-center gap-1"
+                                          >
+                                            <ArrowLeftRight className="w-3 h-3" />
+                                            <span>→ SHORT</span>
+                                          </button>
+                                        </span>
+                                      );
+                                    }
+                                    return (
+                                      <button
+                                        type="button"
+                                        disabled={isBusyCtrl || isReversing}
+                                        onClick={() =>
+                                          setConfirmReverseBot({
+                                            algoId: bot.algoId,
+                                            targetDirection: singleTarget,
+                                          })
+                                        }
+                                        title={`Închide botul ${bot.direction.toUpperCase()} și deschide imediat ${singleTarget.toUpperCase()} Grid AUTO-LIMIT cu limite asimetrice recalculate`}
+                                        className="px-2 py-0.5 rounded bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 text-cyan-200 font-bold cursor-pointer ml-2 inline-flex items-center gap-1"
+                                      >
+                                        <ArrowLeftRight className="w-3 h-3" />
+                                        <span>Inversează → {singleTarget.toUpperCase()}</span>
+                                      </button>
+                                    );
+                                  })()}
+                                  {confirmStopAlgoId === bot.algoId ? (
+                                    <span className="inline-flex items-center gap-1 ml-2">
+                                      <button
+                                        type="button"
+                                        disabled={isBusyCtrl}
+                                        onClick={() => void handleControlActiveBot(bot, 'stop')}
+                                        className="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white font-bold cursor-pointer"
+                                      >
+                                        Confirmă Oprire OKX
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setConfirmStopAlgoId(null)}
+                                        className="px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-300 cursor-pointer"
+                                      >
+                                        Anulează
+                                      </button>
+                                    </span>
+                                  ) : (
                                     <button
                                       type="button"
                                       disabled={isBusyCtrl}
-                                      onClick={() => void handleControlActiveBot(bot, 'stop')}
-                                      className="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white font-bold cursor-pointer"
+                                      onClick={() => setConfirmStopAlgoId(bot.algoId)}
+                                      className="px-2 py-0.5 rounded bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 text-rose-300 font-bold cursor-pointer ml-2"
                                     >
-                                      Confirmă Oprire OKX
+                                      Oprește Bot
                                     </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => setConfirmStopAlgoId(null)}
-                                      className="px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-300 cursor-pointer"
-                                    >
-                                      Anulează
-                                    </button>
-                                  </span>
-                                ) : (
-                                  <button
-                                    type="button"
-                                    disabled={isBusyCtrl}
-                                    onClick={() => setConfirmStopAlgoId(bot.algoId)}
-                                    className="px-2 py-0.5 rounded bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 text-rose-300 font-bold cursor-pointer ml-2"
-                                  >
-                                    Oprește Bot
-                                  </button>
-                                )}
-                              </div>
-                            );
-                          })()}
+                                  )}
+                                </div>
+                              );
+                            })()}
                           {bot.inventoryAdvisory && (
                             <div className="mt-2 pt-2 border-t border-zinc-800/80 space-y-1">
                               <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
@@ -2834,6 +2983,13 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                     <span className="text-xs font-mono text-zinc-400 tabular-nums">
                       · <strong className="text-cyan-300">{rec.recommendedBotType || 'Neutral Grid'}</strong>{' '}
                       · <strong className={directionTextClass(rec.direction)}>{rec.direction}</strong>
+                      {rec.directionOverrideMode && rec.directionOverrideMode !== 'AUTO' && (
+                        <span className="text-amber-300">
+                          {' '}
+                          (Sens {rec.directionOverrideMode === 'INVERSE' ? 'Fade' : rec.directionOverrideMode}
+                          {rec.autoDirection ? ` · piață ${rec.autoDirection}` : ''})
+                        </span>
+                      )}
                       {' · '}Scor <strong className="text-white">{rec.finalScore?.toFixed(1) ?? '—'}</strong>
                       {rec.chosenDirectionProbabilityPct !== null &&
                         rec.chosenDirectionProbabilityPct !== undefined && (
@@ -2925,6 +3081,46 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                       Auto
                     </button>
                   )}
+                </div>
+
+                <div
+                  className="flex items-center gap-0.5 bg-black border border-zinc-700 rounded p-0.5"
+                  title="Schimbă sensul folosit de automatizare și la Deschide LIVE (Auto, Long, Short, Fade inversat sau Neutru) cu recalculare imediată."
+                >
+                  <span className="text-[11px] text-zinc-400 px-1.5">Sens</span>
+                  {(
+                    [
+                      ['AUTO', 'Auto'],
+                      ['LONG', 'Long'],
+                      ['SHORT', 'Short'],
+                      ['INVERSE', 'Fade'],
+                      ['NEUTRAL', 'Neutru'],
+                    ] as Array<[XPerpDirectionOverrideMode, string]>
+                  ).map(([modeVal, label]) => {
+                    const activeMode = status?.config?.preferredDirectionMode ?? 'AUTO';
+                    const isActive = activeMode === modeVal;
+                    return (
+                      <button
+                        key={modeVal}
+                        type="button"
+                        disabled={isSavingConfig}
+                        onClick={() => void handleUpdateConfig({ preferredDirectionMode: modeVal })}
+                        className={`px-2 py-0.5 rounded text-[11px] font-bold cursor-pointer disabled:opacity-40 whitespace-nowrap ${
+                          isActive
+                            ? modeVal === 'LONG'
+                              ? 'bg-emerald-500 text-black'
+                              : modeVal === 'SHORT'
+                              ? 'bg-rose-500 text-white'
+                              : modeVal === 'INVERSE'
+                              ? 'bg-cyan-500 text-black'
+                              : 'bg-amber-400 text-black'
+                            : 'text-zinc-300 hover:bg-zinc-800'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
                 </div>
 
                 {rec?.recommendedMarginUSD &&
@@ -4677,6 +4873,32 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                     <option value={300}>300s</option>
                   </select>
                 </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 bg-black/60 border border-zinc-800 rounded p-2.5">
+                <div>
+                  <span className="text-zinc-200 font-semibold">Sens Automatizare ({selectedShortLabel})</span>
+                  <div className="text-[10px] text-zinc-400">
+                    Controlează direcția pe care automatizarea o aplică la scanare și la Deschide LIVE
+                  </div>
+                </div>
+                <select
+                  aria-label={`Sens automatizare ${selectedAsset}`}
+                  value={cfg?.preferredDirectionMode ?? 'AUTO'}
+                  disabled={isSavingConfig}
+                  onChange={(e) =>
+                    void handleUpdateConfig({
+                      preferredDirectionMode: e.target.value as XPerpDirectionOverrideMode,
+                    })
+                  }
+                  className="bg-zinc-900 border border-zinc-700 rounded px-2 py-1.5 text-xs font-bold text-white cursor-pointer"
+                >
+                  <option value="AUTO">Auto (Semnal piață)</option>
+                  <option value="LONG">Forțat LONG (Long Grid)</option>
+                  <option value="SHORT">Forțat SHORT (Short Grid)</option>
+                  <option value="INVERSE">Fade (Direcție inversă)</option>
+                  <option value="NEUTRAL">Forțat Neutru (Neutral Grid)</option>
+                </select>
               </div>
 
               {effRpiCfg && (

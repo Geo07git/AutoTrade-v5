@@ -27,6 +27,7 @@ import {
   XPerpBotEntryContext,
   XPerpBotLimitStatus,
   XPerpBotTypeRecommendation,
+  XPerpDirectionOverrideMode,
   XPerpDirectionalGridCalculation,
   XPerpInventoryAdvisoryState,
   XPerpLiveEligibilityStatus,
@@ -448,6 +449,62 @@ export function sanitizePreferredGridNum(raw: unknown): number | null {
   return Math.max(2, Math.min(120, Math.round(n)));
 }
 
+export function sanitizePreferredDirectionMode(raw: unknown): XPerpDirectionOverrideMode {
+  const upper = String(raw ?? '').trim().toUpperCase();
+  if (upper === 'LONG' || upper === 'SHORT' || upper === 'NEUTRAL' || upper === 'INVERSE') {
+    return upper;
+  }
+  return 'AUTO';
+}
+
+export function resolveDirectionForOverrideMode(params: {
+  autoDirection: BtcGridDirection;
+  autoBotType: XPerpBotTypeRecommendation;
+  mode: XPerpDirectionOverrideMode;
+  autoReason?: string;
+}): {
+  direction: BtcGridDirection;
+  botType: XPerpBotTypeRecommendation;
+  reason: string;
+} {
+  const { autoDirection, autoBotType, mode, autoReason } = params;
+  if (mode === 'LONG') {
+    return {
+      direction: 'LONG',
+      botType: 'Long Grid',
+      reason: `Override automatizare: forțat LONG (Long Grid). Semnal piață: ${autoBotType} (${autoDirection}).`,
+    };
+  }
+  if (mode === 'SHORT') {
+    return {
+      direction: 'SHORT',
+      botType: 'Short Grid',
+      reason: `Override automatizare: forțat SHORT (Short Grid). Semnal piață: ${autoBotType} (${autoDirection}).`,
+    };
+  }
+  if (mode === 'NEUTRAL') {
+    return {
+      direction: autoDirection,
+      botType: 'Neutral Grid',
+      reason: `Override automatizare: forțat Neutral Grid. Semnal piață: ${autoBotType} (${autoDirection}).`,
+    };
+  }
+  if (mode === 'INVERSE') {
+    const invDir: BtcGridDirection = autoDirection === 'LONG' ? 'SHORT' : 'LONG';
+    const invBot: XPerpBotTypeRecommendation = invDir === 'LONG' ? 'Long Grid' : 'Short Grid';
+    return {
+      direction: invDir,
+      botType: invBot,
+      reason: `Mod INVERSE (Fade): inversat automat din ${autoBotType} (${autoDirection}) → ${invBot} (${invDir}).`,
+    };
+  }
+  return {
+    direction: autoDirection,
+    botType: autoBotType,
+    reason: autoReason || `${autoBotType} (${autoDirection})`,
+  };
+}
+
 export const DEFAULT_BTC_SIGNALS_CONFIG: BtcSignalsConfig = {
   enabled: true,
   analysisIntervalSec: 120,
@@ -455,6 +512,7 @@ export const DEFAULT_BTC_SIGNALS_CONFIG: BtcSignalsConfig = {
   minProbabilityEdgePct: 54,
   signalValidityMinutes: 30,
   preferredGridNum: null,
+  preferredDirectionMode: 'AUTO',
   trackedAlgoIds: [],
   telegramPreferences: {
     onLongOpportunity: true,
@@ -2276,6 +2334,75 @@ export function evaluateRpiFactor(params: {
   };
 }
 
+export function evaluateRiskStatusForDirection(params: {
+  calibration: BtcHistoricalCalibrationResult;
+  chosenDirectionProbabilityPct: number | null;
+  minProbabilityEdgePct: number;
+  liveDirectionalBias: number;
+  atr1hPct: number;
+  atr1hUSD: number;
+  highVolAtrPct: number;
+  spreadBps: number;
+  directionOverrideMode?: XPerpDirectionOverrideMode;
+  direction?: BtcGridDirection;
+  botType?: XPerpBotTypeRecommendation;
+}): { riskStatus: BtcSignalRiskStatus; riskReasons: string[] } {
+  const {
+    calibration,
+    chosenDirectionProbabilityPct,
+    minProbabilityEdgePct,
+    liveDirectionalBias,
+    atr1hPct,
+    atr1hUSD,
+    highVolAtrPct,
+    spreadBps,
+    directionOverrideMode = 'AUTO',
+    direction,
+    botType,
+  } = params;
+  const riskReasons: string[] = [];
+  let riskStatus: BtcSignalRiskStatus = 'VALID';
+
+  if (calibration.status === 'INSUFFICIENT_DATA') {
+    riskStatus = 'INSUFFICIENT_DATA';
+    riskReasons.push('Date insuficiente pentru probabilitate validată pe istoricul OKX.');
+  } else if (
+    chosenDirectionProbabilityPct !== null &&
+    chosenDirectionProbabilityPct < minProbabilityEdgePct
+  ) {
+    riskStatus = 'HIGH_RISK';
+    riskReasons.push(
+      `Probabilitatea calibrată (${chosenDirectionProbabilityPct}%) este sub pragul minim recomandat (${minProbabilityEdgePct}%).`
+    );
+  }
+
+  if (Math.abs(liveDirectionalBias) < 1.0) {
+    if (riskStatus === 'VALID') riskStatus = 'HIGH_RISK';
+    riskReasons.push('Semnale mixte între indicatori — piață fără direcție dominantă clară.');
+  }
+  if (atr1hPct > highVolAtrPct) {
+    if (riskStatus === 'VALID') riskStatus = 'HIGH_RISK';
+    riskReasons.push(`Volatilitate ridicată (ATR 1H ${atr1hPct}% / $${atr1hUSD}) — risc de atingere rapidă a SL 2.5%.`);
+  }
+  if (spreadBps > 8) {
+    if (riskStatus === 'VALID') riskStatus = 'HIGH_RISK';
+    riskReasons.push(`Spread ridicat (${spreadBps.toFixed(1)} bps).`);
+  }
+
+  if (directionOverrideMode !== 'AUTO' && direction && botType) {
+    const contrarian =
+      (direction === 'LONG' && liveDirectionalBias <= -1.0) ||
+      (direction === 'SHORT' && liveDirectionalBias >= 1.0);
+    if (contrarian && botType !== 'Neutral Grid') {
+      riskReasons.push(
+        `Mod automatizare ${directionOverrideMode} activ (${botType} contrarian față de bias piață ${liveDirectionalBias >= 0 ? '+' : ''}${liveDirectionalBias.toFixed(1)}).`
+      );
+    }
+  }
+
+  return { riskStatus, riskReasons };
+}
+
 export function evaluateLiveEligibility(params: {
   recommendation: Pick<
     BtcSignalRecommendation,
@@ -2289,6 +2416,7 @@ export function evaluateLiveEligibility(params: {
     | 'validUntil'
     | 'invalidatedAt'
     | 'finalScore'
+    | 'directionOverrideMode'
   >;
   minProbabilityEdgePct: number;
   rpiEval: { severeBlockReason?: string };
@@ -2297,6 +2425,9 @@ export function evaluateLiveEligibility(params: {
   const { recommendation, minProbabilityEdgePct, rpiEval } = params;
   const now = params.now ?? Date.now();
   const reasons: string[] = [];
+  const isManualDirOverride = Boolean(
+    recommendation.directionOverrideMode && recommendation.directionOverrideMode !== 'AUTO'
+  );
 
   if (recommendation.invalidatedAt) {
     reasons.push('Semnalul este invalidat.');
@@ -2312,10 +2443,13 @@ export function evaluateLiveEligibility(params: {
   }
   if (recommendation.riskStatus === 'INSUFFICIENT_DATA') {
     reasons.push('Probabilitate istorică insuficient calibrată.');
-  } else if (recommendation.riskStatus === 'HIGH_RISK' || recommendation.riskStatus === 'INVALIDATED') {
+  } else if (recommendation.riskStatus === 'INVALIDATED') {
+    reasons.push(...(recommendation.riskReasons.length > 0 ? recommendation.riskReasons : ['Semnal invalidat pentru LIVE.']));
+  } else if (!isManualDirOverride && recommendation.riskStatus === 'HIGH_RISK') {
     reasons.push(...(recommendation.riskReasons.length > 0 ? recommendation.riskReasons : ['Status de risc nevalidat pentru LIVE.']));
   }
   if (
+    !isManualDirOverride &&
     recommendation.probabilityStatus === 'CALIBRATED' &&
     recommendation.chosenDirectionProbabilityPct !== null &&
     recommendation.chosenDirectionProbabilityPct < minProbabilityEdgePct
@@ -2324,8 +2458,9 @@ export function evaluateLiveEligibility(params: {
       `Probabilitate (${recommendation.chosenDirectionProbabilityPct}%) sub pragul minim LIVE (${minProbabilityEdgePct}%).`
     );
   }
-  if ((recommendation.finalScore ?? 0) < 48) {
-    reasons.push(`Scor final (${(recommendation.finalScore ?? 0).toFixed(1)}) sub pragul minim LIVE (48).`);
+  const minScoreFloor = isManualDirOverride ? 35 : 48;
+  if ((recommendation.finalScore ?? 0) < minScoreFloor) {
+    reasons.push(`Scor final (${(recommendation.finalScore ?? 0).toFixed(1)}) sub pragul minim LIVE (${minScoreFloor}).`);
   }
 
   // RPI cannot promote an ineligible candidate; it can only tighten eligibility on severe liquidity risk
@@ -2658,6 +2793,7 @@ export class BtcXPerpSignalMonitor {
           ...defaults.config,
           ...(parsed.config || {}),
           preferredGridNum: sanitizePreferredGridNum(parsed.config?.preferredGridNum),
+          preferredDirectionMode: sanitizePreferredDirectionMode(parsed.config?.preferredDirectionMode),
           trackedAlgoIds: sanitizeTrackedAlgoIds(parsed.config?.trackedAlgoIds),
           telegramPreferences: {
             ...defaults.config.telegramPreferences,
@@ -2836,6 +2972,7 @@ export class BtcXPerpSignalMonitor {
     return {
       ...this.state.config,
       preferredGridNum: sanitizePreferredGridNum(this.state.config.preferredGridNum),
+      preferredDirectionMode: sanitizePreferredDirectionMode(this.state.config.preferredDirectionMode),
       trackedAlgoIds: [...(this.state.config.trackedAlgoIds || [])],
       telegramPreferences: { ...this.state.config.telegramPreferences },
       rpi: sanitizeRpiConfig(this.state.config.rpi),
@@ -2843,7 +2980,10 @@ export class BtcXPerpSignalMonitor {
     };
   }
 
-  private reapplyPreferredGridNumToActiveRecommendation(preferredGridNum: number | null): void {
+  private reapplyConfigOverridesToActiveRecommendation(
+    preferredGridNum: number | null,
+    preferredDirectionMode: XPerpDirectionOverrideMode
+  ): void {
     const rec = this.state.activeRecommendation;
     if (!rec) return;
 
@@ -2853,35 +2993,149 @@ export class BtcXPerpSignalMonitor {
     const stepDec = this.getStepDecimals(safePrice);
     const rpiCfg = sanitizeRpiConfig(this.state.config.rpi);
 
+    const autoDirection: BtcGridDirection = rec.autoDirection || rec.direction;
+    const autoBotType: XPerpBotTypeRecommendation =
+      rec.autoRecommendedBotType || rec.recommendedBotType || 'Neutral Grid';
+    const autoReason = rec.autoRecommendedBotTypeReason || rec.recommendedBotTypeReason;
+
+    const resolved = resolveDirectionForOverrideMode({
+      autoDirection,
+      autoBotType,
+      mode: preferredDirectionMode,
+      autoReason,
+    });
+    const nextDirection = resolved.direction;
+    const nextBotType = resolved.botType;
+    const directionOrTypeChanged =
+      nextDirection !== rec.direction ||
+      nextBotType !== (rec.recommendedBotType || 'Neutral Grid') ||
+      (rec.directionOverrideMode ?? 'AUTO') !== preferredDirectionMode;
+
+    const atr1hUSD = rec.indicators?.atr1hUSD || 0;
+    const atr1hPct = rec.indicators?.atr1hPct ?? 0;
+    const atr15mPct = rec.indicators?.atr15mPct ?? 0;
+    const adx1h = rec.indicators?.adx1h ?? null;
+    const choppiness1h = rec.indicators?.choppiness1h ?? null;
+    const efficiencyRatio1h = rec.indicators?.efficiencyRatio1h ?? null;
+    const spreadBps = rec.indicators?.spreadBps ?? 1.5;
+    const fundingRatePct = rec.indicators?.fundingRatePct ?? 0.01;
+    const nearestSupport = rec.indicators?.nearestSupport ?? null;
+    const nearestResistance = rec.indicators?.nearestResistance ?? null;
+    const liveDirectionalBias = rec.liveDirectionalBias ?? 0;
+
+    let nextMinPx = rec.minPx;
+    let nextMaxPx = rec.maxPx;
+    let nextRangeSpanUSD = rec.rangeSpanUSD;
     let nextGridNum: number;
-    if (preferredGridNum !== null) {
-      nextGridNum = preferredGridNum;
-    } else {
-      const autoGeom = computeDynamicGridRangeForAsset({
+    let nextGridStepUSD: number;
+
+    if (directionOrTypeChanged) {
+      const nextGeom = computeDynamicGridRangeForAsset({
         asset: this.assetSpec.asset,
         currentPrice: safePrice,
-        direction: rec.direction,
-        botType: rec.recommendedBotType,
-        atr1hUSD: rec.indicators?.atr1hUSD || 0,
-        nearestSupport: null,
-        nearestResistance: null,
-        preferredGridNum: null,
+        direction: nextDirection,
+        botType: nextBotType,
+        atr1hUSD,
+        nearestSupport,
+        nearestResistance,
+        preferredGridNum,
       });
-      nextGridNum = autoGeom.gridNum;
+      nextMinPx = nextGeom.minPx;
+      nextMaxPx = nextGeom.maxPx;
+      nextRangeSpanUSD = nextGeom.rangeSpanUSD;
+      nextGridNum = nextGeom.gridNum;
+      nextGridStepUSD = nextGeom.gridStepUSD;
+    } else {
+      if (preferredGridNum !== null) {
+        nextGridNum = preferredGridNum;
+      } else {
+        const autoGeom = computeDynamicGridRangeForAsset({
+          asset: this.assetSpec.asset,
+          currentPrice: safePrice,
+          direction: nextDirection,
+          botType: nextBotType,
+          atr1hUSD,
+          nearestSupport,
+          nearestResistance,
+          preferredGridNum: null,
+        });
+        nextGridNum = autoGeom.gridNum;
+      }
+      nextGridStepUSD = Math.max(
+        Math.pow(10, -stepDec),
+        parseFloat((nextRangeSpanUSD / nextGridNum).toFixed(stepDec))
+      );
     }
 
-    const nextGridStepUSD = Math.max(
-      Math.pow(10, -stepDec),
-      parseFloat((rec.rangeSpanUSD / nextGridNum).toFixed(stepDec))
+    const chosenDirectionProbabilityPct =
+      rec.calibration?.status === 'CALIBRATED'
+        ? nextDirection === 'LONG'
+          ? rec.calibration.longProbabilityPct
+          : rec.calibration.shortProbabilityPct
+        : rec.chosenDirectionProbabilityPct;
+    const oppositeProb =
+      rec.calibration?.status === 'CALIBRATED'
+        ? nextDirection === 'LONG'
+          ? rec.calibration.shortProbabilityPct
+          : rec.calibration.longProbabilityPct
+        : null;
+    const probabilityEdgePct =
+      chosenDirectionProbabilityPct !== null && oppositeProb !== null
+        ? parseFloat((chosenDirectionProbabilityPct - oppositeProb).toFixed(1))
+        : rec.probabilityEdgePct;
+
+    const riskEval = evaluateRiskStatusForDirection({
+      calibration: rec.calibration,
+      chosenDirectionProbabilityPct,
+      minProbabilityEdgePct: this.state.config.minProbabilityEdgePct,
+      liveDirectionalBias,
+      atr1hPct,
+      atr1hUSD,
+      highVolAtrPct: this.assetSpec.highVolAtrPct,
+      spreadBps,
+      directionOverrideMode: preferredDirectionMode,
+      direction: nextDirection,
+      botType: nextBotType,
+    });
+    const nextRiskStatus: BtcSignalRiskStatus =
+      rec.invalidatedAt || rec.riskStatus === 'INVALIDATED' ? 'INVALIDATED' : riskEval.riskStatus;
+    const nextRiskReasons =
+      rec.invalidatedAt || rec.riskStatus === 'INVALIDATED'
+        ? rec.riskReasons
+        : riskEval.riskReasons;
+
+    const initialScore = computeInitialSignalScore({
+      liveDirectionalBias,
+      chosenDirectionProbabilityPct,
+      probabilityEdgePct,
+      adx1h,
+      choppiness1h,
+      efficiencyRatio1h,
+      atr1hPct,
+      highVolAtrPct: this.assetSpec.highVolAtrPct,
+      spreadBps,
+      riskStatus: nextRiskStatus,
+    });
+
+    const rpiEval = evaluateRpiFactor({
+      snapshot: rec.rpiSnapshot,
+      favoredDirection: nextDirection,
+      botType: nextBotType,
+      config: rpiCfg,
+      asset: this.assetSpec.asset,
+    });
+
+    const finalScore = parseFloat(
+      Math.max(0, Math.min(100, initialScore + rpiEval.adjustment)).toFixed(1)
     );
 
     const sizing = computeOptimalXPerpSizing({
       asset: this.assetSpec.asset,
       currentPrice: safePrice,
-      rangeSpanUSD: rec.rangeSpanUSD,
+      rangeSpanUSD: nextRangeSpanUSD,
       gridNum: nextGridNum,
       gridStepUSD: nextGridStepUSD,
-      atr1hPct: rec.indicators?.atr1hPct || 0,
+      atr1hPct,
       configMarginUSD: rpiCfg.liveMarginUSDT,
       configLeverage: rpiCfg.liveLeverage,
       ctVal: rec.rpiSnapshot?.ctVal,
@@ -2897,38 +3151,63 @@ export class BtcXPerpSignalMonitor {
         ? Math.max(rpiCfg.liveLeverage, sizing.recommendedLeverage)
         : rpiCfg.liveLeverage;
 
-    const botType: XPerpBotTypeRecommendation = rec.recommendedBotType || 'Neutral Grid';
-    const adx1h = rec.indicators?.adx1h ?? null;
-    const spreadBps = rec.indicators?.spreadBps ?? 1.5;
-    const fundingRatePct = rec.indicators?.fundingRatePct ?? 0.01;
-    const atr1hPct = rec.indicators?.atr1hPct ?? 0;
-    const atr15mPct = rec.indicators?.atr15mPct ?? 0;
+    const openPosEval = evaluateOpenPositionOnCreation({
+      botType: nextBotType,
+      direction: nextDirection,
+      currentPrice: safePrice,
+      minPx: nextMinPx,
+      maxPx: nextMaxPx,
+      liveDirectionalBias,
+      adx1h,
+      rpiSnapshot: rec.rpiSnapshot,
+      riskStatus: nextRiskStatus,
+      finalScore,
+    });
+
+    const eligibilityEval = evaluateLiveEligibility({
+      recommendation: {
+        riskStatus: nextRiskStatus,
+        riskReasons: nextRiskReasons,
+        probabilityStatus: rec.probabilityStatus,
+        chosenDirectionProbabilityPct,
+        minPx: nextMinPx,
+        maxPx: nextMaxPx,
+        currentPrice: safePrice,
+        validUntil: rec.validUntil,
+        invalidatedAt: rec.invalidatedAt,
+        finalScore,
+        directionOverrideMode: preferredDirectionMode,
+      },
+      minProbabilityEdgePct: this.state.config.minProbabilityEdgePct,
+      rpiEval,
+      now: Date.now(),
+    });
 
     const trailingRec = evaluateTrailingRecommendation({
       asset: this.assetSpec.asset,
-      botType,
-      direction: rec.direction,
+      botType: nextBotType,
+      direction: nextDirection,
       currentPrice: safePrice,
-      minPx: rec.minPx,
-      maxPx: rec.maxPx,
-      rangeSpanUSD: rec.rangeSpanUSD,
+      minPx: nextMinPx,
+      maxPx: nextMaxPx,
+      rangeSpanUSD: nextRangeSpanUSD,
       gridNum: nextGridNum,
       gridStepUSD: nextGridStepUSD,
-      liveDirectionalBias: rec.liveDirectionalBias,
+      liveDirectionalBias,
       adx1h,
       rpiSnapshot: rec.rpiSnapshot,
-      riskStatus: rec.riskStatus,
-      finalScore: rec.finalScore ?? 50,
+      riskStatus: nextRiskStatus,
+      finalScore,
     });
 
     const slStressTest = computeSlStressTest({
       asset: this.assetSpec.asset,
       currentPrice: safePrice,
-      minPx: rec.minPx,
-      maxPx: rec.maxPx,
+      minPx: nextMinPx,
+      maxPx: nextMaxPx,
       gridNum: nextGridNum,
-      botType,
-      openPositionOnCreation: Boolean(rec.openPositionOnCreation),
+      botType: nextBotType,
+      openPositionOnCreation: openPosEval.openPositionOnCreation,
       marginUSD: simMarginUSD,
       leverage: simLeverage,
       atr1hPct,
@@ -2950,23 +3229,23 @@ export class BtcXPerpSignalMonitor {
       takerFeeRate: feeRates.takerFeeRate,
       spreadBps,
       fundingRate8hPct: fundingRatePct,
-      botType,
+      botType: nextBotType,
     });
 
     const trailingPullbackPp = this.state.config.autoManagement?.defaultTrailingPullbackPp ?? 1.0;
     const directionalCalculation = computeDirectionalGridModel({
       asset: this.assetSpec.asset,
-      botType,
+      botType: nextBotType,
       openPrice: safePrice,
-      rangeSpanUSD: rec.rangeSpanUSD,
+      rangeSpanUSD: nextRangeSpanUSD,
       gridNum: nextGridNum,
-      minPx: rec.minPx,
-      maxPx: rec.maxPx,
+      minPx: nextMinPx,
+      maxPx: nextMaxPx,
       marginUSD: simMarginUSD,
       leverage: simLeverage,
       slMarginPct: rec.slMarginPct || BTC_SL_MARGIN_PCT,
       tpMarginPct: rec.tpMarginPct || BTC_TP_MARGIN_PCT,
-      openPositionOnCreation: Boolean(rec.openPositionOnCreation),
+      openPositionOnCreation: openPosEval.openPositionOnCreation,
       makerFeeRate: feeRates.makerFeeRate,
       takerFeeRate: feeRates.takerFeeRate,
       spreadBps,
@@ -2978,25 +3257,51 @@ export class BtcXPerpSignalMonitor {
       gridDecimals: gridDec,
     });
 
-    let inverseDirectionalCalculation = rec.inverseDirectionalCalculation;
-    if (
-      rec.inverseDirectionalCalculation &&
-      (botType === 'Long Grid' || botType === 'Short Grid')
-    ) {
-      const prevInv = rec.inverseDirectionalCalculation;
+    let inverseDirectionalCalculation: XPerpDirectionalGridCalculation | undefined;
+    let inverseOpenPositionOnCreation: boolean | undefined;
+    let inverseOpenPositionOnCreationReason: string | undefined;
+
+    if (nextBotType === 'Long Grid' || nextBotType === 'Short Grid') {
+      const invDirection: BtcGridDirection = nextDirection === 'LONG' ? 'SHORT' : 'LONG';
+      const invBotType: 'Long Grid' | 'Short Grid' =
+        invDirection === 'LONG' ? 'Long Grid' : 'Short Grid';
+      const invRange = computeDynamicGridRangeForAsset({
+        asset: this.assetSpec.asset,
+        currentPrice: safePrice,
+        direction: invDirection,
+        botType: invBotType,
+        atr1hUSD,
+        nearestSupport,
+        nearestResistance,
+        preferredGridNum,
+      });
+      const invOpenPosEval = evaluateOpenPositionOnCreation({
+        botType: invBotType,
+        direction: invDirection,
+        currentPrice: safePrice,
+        minPx: invRange.minPx,
+        maxPx: invRange.maxPx,
+        liveDirectionalBias: -liveDirectionalBias,
+        adx1h,
+        rpiSnapshot: rec.rpiSnapshot,
+        riskStatus: nextRiskStatus,
+        finalScore,
+      });
+      inverseOpenPositionOnCreation = invOpenPosEval.openPositionOnCreation;
+      inverseOpenPositionOnCreationReason = invOpenPosEval.reason;
       inverseDirectionalCalculation = computeDirectionalGridModel({
         asset: this.assetSpec.asset,
-        botType: prevInv.strategyType,
+        botType: invBotType,
         openPrice: safePrice,
-        rangeSpanUSD: prevInv.rangeSpanUSD,
-        gridNum: nextGridNum,
-        minPx: prevInv.minPx,
-        maxPx: prevInv.maxPx,
+        rangeSpanUSD: invRange.rangeSpanUSD,
+        gridNum: invRange.gridNum,
+        minPx: invRange.minPx,
+        maxPx: invRange.maxPx,
         marginUSD: simMarginUSD,
         leverage: simLeverage,
         slMarginPct: rec.slMarginPct || BTC_SL_MARGIN_PCT,
         tpMarginPct: rec.tpMarginPct || BTC_TP_MARGIN_PCT,
-        openPositionOnCreation: Boolean(rec.inverseOpenPositionOnCreation),
+        openPositionOnCreation: invOpenPosEval.openPositionOnCreation,
         makerFeeRate: feeRates.makerFeeRate,
         takerFeeRate: feeRates.takerFeeRate,
         spreadBps,
@@ -3009,8 +3314,34 @@ export class BtcXPerpSignalMonitor {
       });
     }
 
+    const favoredArgs = (rec.contributions || [])
+      .filter((c) => c.favoredDirection === nextDirection)
+      .map((c) => `${c.label}: ${c.valueText} (${c.detail})`);
+    const nextArguments =
+      favoredArgs.length > 0
+        ? favoredArgs
+        : directionOrTypeChanged
+        ? [
+            `Mod sens: ${preferredDirectionMode} → ${nextBotType} (${nextDirection})`,
+            `Bias live: ${liveDirectionalBias >= 0 ? '+' : ''}${liveDirectionalBias.toFixed(1)} | ADX 1H: ${adx1h ?? 'N/A'}`,
+            `ATR 1H: $${atr1hUSD} | Funding: ${fundingRatePct.toFixed(4)}%`,
+          ]
+        : rec.arguments;
+
     this.state.activeRecommendation = {
       ...rec,
+      direction: nextDirection,
+      recommendedBotType: nextBotType,
+      recommendedBotTypeReason: resolved.reason,
+      autoDirection,
+      autoRecommendedBotType: autoBotType,
+      autoRecommendedBotTypeReason: autoReason,
+      directionOverrideMode: preferredDirectionMode,
+      openPositionOnCreation: openPosEval.openPositionOnCreation,
+      openPositionOnCreationReason: openPosEval.reason,
+      minPx: nextMinPx,
+      maxPx: nextMaxPx,
+      rangeSpanUSD: nextRangeSpanUSD,
       gridNum: nextGridNum,
       gridStepUSD: nextGridStepUSD,
       gridStepPct: sizing.gridStepPct,
@@ -3018,11 +3349,25 @@ export class BtcXPerpSignalMonitor {
       recommendedLeverage: sizing.recommendedLeverage,
       minMarginForFullGridsUSD: sizing.minMarginForFullGridsUSD,
       sizingNote: sizing.sizingNote,
+      chosenDirectionProbabilityPct,
+      probabilityEdgePct,
+      initialScore,
+      rpiAdjustment: rpiEval.adjustment,
+      finalScore,
+      rpiExplanation: rpiEval.explanation,
+      rpiFallbackUsed: rpiEval.fallbackUsed,
+      liveEligibility: eligibilityEval.status,
+      liveEligibilityReasons: eligibilityEval.reasons,
+      riskStatus: nextRiskStatus,
+      riskReasons: nextRiskReasons,
+      arguments: nextArguments,
       trailingRecommendation: trailingRec,
       slStressTest,
       preTradeUnitEconomics,
       directionalCalculation,
       inverseDirectionalCalculation,
+      inverseOpenPositionOnCreation,
+      inverseOpenPositionOnCreationReason,
     };
   }
 
@@ -3034,6 +3379,10 @@ export class BtcXPerpSignalMonitor {
         updates.preferredGridNum !== undefined
           ? sanitizePreferredGridNum(updates.preferredGridNum)
           : sanitizePreferredGridNum(this.state.config.preferredGridNum),
+      preferredDirectionMode:
+        updates.preferredDirectionMode !== undefined
+          ? sanitizePreferredDirectionMode(updates.preferredDirectionMode)
+          : sanitizePreferredDirectionMode(this.state.config.preferredDirectionMode),
       trackedAlgoIds:
         updates.trackedAlgoIds !== undefined
           ? sanitizeTrackedAlgoIds(updates.trackedAlgoIds)
@@ -3070,10 +3419,16 @@ export class BtcXPerpSignalMonitor {
     next.enabled = Boolean(next.enabled);
 
     this.state.config = next;
-    if (updates.preferredGridNum !== undefined && this.state.activeRecommendation) {
-      this.reapplyPreferredGridNumToActiveRecommendation(next.preferredGridNum ?? null);
-    } else if (updates.rpi && this.state.activeRecommendation) {
-      this.reapplyPreferredGridNumToActiveRecommendation(next.preferredGridNum ?? null);
+    if (
+      (updates.preferredGridNum !== undefined ||
+        updates.preferredDirectionMode !== undefined ||
+        updates.rpi !== undefined) &&
+      this.state.activeRecommendation
+    ) {
+      this.reapplyConfigOverridesToActiveRecommendation(
+        next.preferredGridNum ?? null,
+        sanitizePreferredDirectionMode(next.preferredDirectionMode)
+      );
     }
     this.saveState();
     if (this.isStarted) {
@@ -3188,6 +3543,7 @@ export class BtcXPerpSignalMonitor {
       currentPrice: this.state.currentPrice,
       recommendedDirection: rec ? rec.direction : null,
       recommendedBotType: rec?.recommendedBotType,
+      preferredDirectionMode: sanitizePreferredDirectionMode(this.state.config.preferredDirectionMode),
       marketRegime: rec?.marketRegime?.regime,
       volatilityRegime: rec?.volatilityRegime?.regime,
       initialScore: rec?.initialScore,
@@ -6407,66 +6763,35 @@ export class BtcXPerpSignalMonitor {
         nowMs: issuedAt,
       });
       this.state.directionHysteresisState = dirHysteresis.nextState;
-      const direction = dirHysteresis.direction;
+      const autoDirection = dirHysteresis.direction;
 
-      const chosenDirectionProbabilityPct =
+      const autoProb =
         calibration.status === 'CALIBRATED'
-          ? direction === 'LONG'
+          ? autoDirection === 'LONG'
             ? calibration.longProbabilityPct
             : calibration.shortProbabilityPct
           : null;
-      const oppositeProb =
+      const autoOppositeProb =
         calibration.status === 'CALIBRATED'
-          ? direction === 'LONG'
+          ? autoDirection === 'LONG'
             ? calibration.shortProbabilityPct
             : calibration.longProbabilityPct
           : null;
-      const probabilityEdgePct =
-        chosenDirectionProbabilityPct !== null && oppositeProb !== null
-          ? parseFloat((chosenDirectionProbabilityPct - oppositeProb).toFixed(1))
+      const autoProbabilityEdgePct =
+        autoProb !== null && autoOppositeProb !== null
+          ? parseFloat((autoProb - autoOppositeProb).toFixed(1))
           : null;
 
-      // Risk evaluation
-      const riskReasons: string[] = [];
-      let riskStatus: BtcSignalRiskStatus = 'VALID';
-
-      if (calibration.status === 'INSUFFICIENT_DATA') {
-        riskStatus = 'INSUFFICIENT_DATA';
-        riskReasons.push('Date insuficiente pentru probabilitate validată pe istoricul OKX.');
-      } else if (
-        chosenDirectionProbabilityPct !== null &&
-        chosenDirectionProbabilityPct < this.state.config.minProbabilityEdgePct
-      ) {
-        riskStatus = 'HIGH_RISK';
-        riskReasons.push(
-          `Probabilitatea calibrată (${chosenDirectionProbabilityPct}%) este sub pragul minim recomandat (${this.state.config.minProbabilityEdgePct}%).`
-        );
-      }
-
-      if (Math.abs(liveDirectionalBias) < 1.0) {
-        if (riskStatus === 'VALID') riskStatus = 'HIGH_RISK';
-        riskReasons.push('Semnale mixte între indicatori — piață fără direcție dominantă clară.');
-      }
-      if (atr1h.atrPct > this.assetSpec.highVolAtrPct) {
-        if (riskStatus === 'VALID') riskStatus = 'HIGH_RISK';
-        riskReasons.push(`Volatilitate ridicată (ATR 1H ${atr1h.atrPct}% / $${atr1h.atrUsd}) — risc de atingere rapidă a SL 2.5%.`);
-      }
-      if (extras.spreadBps > 8) {
-        if (riskStatus === 'VALID') riskStatus = 'HIGH_RISK';
-        riskReasons.push(`Spread ridicat (${extras.spreadBps.toFixed(1)} bps).`);
-      }
-
-      const favoredArgs = contributions
-        .filter((c) => c.favoredDirection === direction)
-        .map((c) => `${c.label}: ${c.valueText} (${c.detail})`);
-      const argsList =
-        favoredArgs.length > 0
-          ? favoredArgs
-          : [
-              `Structură 1H ${structure1h} / 4H ${structure4h}`,
-              `RSI 1H: ${rsi1h ?? 'N/A'} | ADX 1H: ${di1h.adx ?? 'N/A'}`,
-              `ATR 1H: $${atr1h.atrUsd} | Funding: ${extras.fundingRatePct.toFixed(4)}%`,
-            ];
+      const autoRiskEval = evaluateRiskStatusForDirection({
+        calibration,
+        chosenDirectionProbabilityPct: autoProb,
+        minProbabilityEdgePct: this.state.config.minProbabilityEdgePct,
+        liveDirectionalBias,
+        atr1hPct: atr1h.atrPct,
+        atr1hUSD: atr1h.atrUsd,
+        highVolAtrPct: this.assetSpec.highVolAtrPct,
+        spreadBps: extras.spreadBps,
+      });
 
       const validUntil = issuedAt + this.state.config.signalValidityMinutes * 60_000;
 
@@ -6479,22 +6804,21 @@ export class BtcXPerpSignalMonitor {
         nowMs: issuedAt,
       });
 
-      // Preserve existing initial scoring + apply deterministic RPI adjustment & bot-type decision
-      const initialScore = computeInitialSignalScore({
+      const autoInitialScore = computeInitialSignalScore({
         liveDirectionalBias,
-        chosenDirectionProbabilityPct,
-        probabilityEdgePct,
+        chosenDirectionProbabilityPct: autoProb,
+        probabilityEdgePct: autoProbabilityEdgePct,
         adx1h: di1h.adx,
         choppiness1h,
         efficiencyRatio1h,
         atr1hPct: atr1h.atrPct,
         highVolAtrPct: this.assetSpec.highVolAtrPct,
         spreadBps: extras.spreadBps,
-        riskStatus,
+        riskStatus: autoRiskEval.riskStatus,
       });
 
       const rawBotTypeEval = evaluateRecommendedBotType({
-        direction,
+        direction: autoDirection,
         liveDirectionalBias,
         adx1h: di1h.adx,
         choppiness1h,
@@ -6516,7 +6840,7 @@ export class BtcXPerpSignalMonitor {
         efficiencyRatio1h,
         liveDirectionalBias,
         recommendedBotType: rawBotTypeEval.botType,
-        direction,
+        direction: autoDirection,
         volatility: volatilityRegime,
         prevHysteresis: this.state.marketRegimeState,
         nowMs: issuedAt,
@@ -6524,24 +6848,93 @@ export class BtcXPerpSignalMonitor {
       this.state.marketRegimeState = regimeResult.nextHysteresis;
       indicators.adx4h = regimeResult.assessment.adx4h;
 
-      let resolvedBotType = regimeResult.resolvedBotType;
-      let resolvedBotReason = regimeResult.resolvedBotTypeReasonAppend
+      let resolvedAutoBotType = regimeResult.resolvedBotType;
+      let resolvedAutoBotReason = regimeResult.resolvedBotTypeReasonAppend
         ? `${rawBotTypeEval.reason} ${regimeResult.resolvedBotTypeReasonAppend}`
         : rawBotTypeEval.reason;
 
       // Ensure directional botType never contradicts the hysteresis-confirmed direction
       if (
-        (resolvedBotType === 'Long Grid' && direction === 'SHORT') ||
-        (resolvedBotType === 'Short Grid' && direction === 'LONG')
+        (resolvedAutoBotType === 'Long Grid' && autoDirection === 'SHORT') ||
+        (resolvedAutoBotType === 'Short Grid' && autoDirection === 'LONG')
       ) {
-        resolvedBotType = 'Neutral Grid';
-        resolvedBotReason += ` Tranziție direcțională în așteptare (${this.state.directionHysteresisState?.pendingCount || 0}/${DIRECTION_REVERSAL_CONFIRMATIONS}) — menținut Neutral Grid până la confirmare.`;
+        resolvedAutoBotType = 'Neutral Grid';
+        resolvedAutoBotReason += ` Tranziție direcțională în așteptare (${this.state.directionHysteresisState?.pendingCount || 0}/${DIRECTION_REVERSAL_CONFIRMATIONS}) — menținut Neutral Grid până la confirmare.`;
       }
 
+      const preferredDirectionMode = sanitizePreferredDirectionMode(
+        this.state.config.preferredDirectionMode
+      );
+      const overrideApplied = resolveDirectionForOverrideMode({
+        autoDirection,
+        autoBotType: resolvedAutoBotType,
+        mode: preferredDirectionMode,
+        autoReason: resolvedAutoBotReason,
+      });
+      const direction = overrideApplied.direction;
       const botTypeEval = {
-        botType: resolvedBotType,
-        reason: resolvedBotReason,
+        botType: overrideApplied.botType,
+        reason: overrideApplied.reason,
       };
+
+      const chosenDirectionProbabilityPct =
+        calibration.status === 'CALIBRATED'
+          ? direction === 'LONG'
+            ? calibration.longProbabilityPct
+            : calibration.shortProbabilityPct
+          : null;
+      const oppositeProb =
+        calibration.status === 'CALIBRATED'
+          ? direction === 'LONG'
+            ? calibration.shortProbabilityPct
+            : calibration.longProbabilityPct
+          : null;
+      const probabilityEdgePct =
+        chosenDirectionProbabilityPct !== null && oppositeProb !== null
+          ? parseFloat((chosenDirectionProbabilityPct - oppositeProb).toFixed(1))
+          : null;
+
+      const { riskStatus, riskReasons } = evaluateRiskStatusForDirection({
+        calibration,
+        chosenDirectionProbabilityPct,
+        minProbabilityEdgePct: this.state.config.minProbabilityEdgePct,
+        liveDirectionalBias,
+        atr1hPct: atr1h.atrPct,
+        atr1hUSD: atr1h.atrUsd,
+        highVolAtrPct: this.assetSpec.highVolAtrPct,
+        spreadBps: extras.spreadBps,
+        directionOverrideMode: preferredDirectionMode,
+        direction,
+        botType: botTypeEval.botType,
+      });
+
+      const initialScore =
+        preferredDirectionMode === 'AUTO'
+          ? autoInitialScore
+          : computeInitialSignalScore({
+              liveDirectionalBias,
+              chosenDirectionProbabilityPct,
+              probabilityEdgePct,
+              adx1h: di1h.adx,
+              choppiness1h,
+              efficiencyRatio1h,
+              atr1hPct: atr1h.atrPct,
+              highVolAtrPct: this.assetSpec.highVolAtrPct,
+              spreadBps: extras.spreadBps,
+              riskStatus,
+            });
+
+      const favoredArgs = contributions
+        .filter((c) => c.favoredDirection === direction)
+        .map((c) => `${c.label}: ${c.valueText} (${c.detail})`);
+      const argsList =
+        favoredArgs.length > 0
+          ? favoredArgs
+          : [
+              `Structură 1H ${structure1h} / 4H ${structure4h}`,
+              `RSI 1H: ${rsi1h ?? 'N/A'} | ADX 1H: ${di1h.adx ?? 'N/A'}`,
+              `ATR 1H: $${atr1h.atrUsd} | Funding: ${extras.fundingRatePct.toFixed(4)}%`,
+            ];
 
       // Resolve range explicitly per strategy type so Neutral Grid remains untouched while
       // Long Grid / Short Grid apply the asymmetric directional calculation model.
@@ -6592,6 +6985,7 @@ export class BtcXPerpSignalMonitor {
         (trigger === 'SCHEDULE' || trigger === 'STARTUP' || trigger === 'CAPITAL_RELEASED') &&
         prevRec !== null &&
         prevRec.gridNum === gridNum &&
+        (prevRec.directionOverrideMode ?? 'AUTO') === preferredDirectionMode &&
         (this.assetSpec.asset !== 'TOP_MOVER' || prevRec.instId === instId) &&
         this.isRecommendationStillValid(prevRec, currentPrice) &&
         prevRec.direction === direction &&
@@ -6641,6 +7035,7 @@ export class BtcXPerpSignalMonitor {
           currentPrice,
           validUntil: proposalValidUntil,
           finalScore,
+          directionOverrideMode: preferredDirectionMode,
         },
         minProbabilityEdgePct: this.state.config.minProbabilityEdgePct,
         rpiEval,
@@ -6827,6 +7222,10 @@ export class BtcXPerpSignalMonitor {
         botType: 'OKX Native Futures Grid',
         recommendedBotType: botTypeEval.botType,
         recommendedBotTypeReason: botTypeEval.reason,
+        autoDirection,
+        autoRecommendedBotType: resolvedAutoBotType,
+        autoRecommendedBotTypeReason: resolvedAutoBotReason,
+        directionOverrideMode: preferredDirectionMode,
         openPositionOnCreation: openPosEval.openPositionOnCreation,
         openPositionOnCreationReason: openPosEval.reason,
         trailingRecommendation: trailingRec,
@@ -7100,6 +7499,163 @@ export class BtcXPerpSignalMonitor {
       this.state.lastDispatchedDirection = isNeutralBot ? undefined : rec.direction;
     }
     return sent;
+  }
+
+  public computeReversalGeometry(params: {
+    algoId: string;
+    targetDirection: 'long' | 'short';
+    currentPrice?: number;
+    gridNumOverride?: number | null;
+    marginOverride?: number;
+    leverageOverride?: number;
+  }): {
+    ok: boolean;
+    error?: string;
+    instId?: string;
+    previousDirection?: BtcMonitoredBotDirection;
+    targetDirection?: 'long' | 'short';
+    botType?: 'Long Grid' | 'Short Grid';
+    currentPrice?: number;
+    minPx?: number;
+    maxPx?: number;
+    rangeSpanUSD?: number;
+    gridNum?: number;
+    gridStepUSD?: number;
+    gridStepPct?: number;
+    marginUSDT?: number;
+    leverage?: number;
+    tpMarginPct?: number;
+    slMarginPct?: number;
+    directionalCalculation?: XPerpDirectionalGridCalculation;
+  } {
+    const algoId = String(params.algoId || '').trim();
+    const bot = this.state.activeBots.find(
+      (b) => b.algoId === algoId && b.state === 'running'
+    );
+    if (!bot) {
+      return {
+        ok: false,
+        error: `Botul #${algoId} nu este activ pe ${this.getDisplayInstrument()}.`,
+      };
+    }
+
+    const targetDir = params.targetDirection === 'long' ? 'long' : 'short';
+    const gridDir: BtcGridDirection = targetDir === 'long' ? 'LONG' : 'SHORT';
+    const botType: 'Long Grid' | 'Short Grid' =
+      gridDir === 'LONG' ? 'Long Grid' : 'Short Grid';
+
+    const refPrice =
+      params.currentPrice && Number.isFinite(params.currentPrice) && params.currentPrice > 0
+        ? params.currentPrice
+        : bot.currentPx > 0
+        ? bot.currentPx
+        : this.state.currentPrice;
+    if (!(refPrice > 0)) {
+      return {
+        ok: false,
+        error: `Prețul live pentru ${bot.instId} este indisponibil momentan.`,
+      };
+    }
+
+    const targetGridNum =
+      sanitizePreferredGridNum(
+        params.gridNumOverride ?? this.state.config.preferredGridNum ?? bot.gridNum
+      ) ?? Math.max(2, Math.min(120, Math.round(bot.gridNum || 10)));
+
+    const rec = this.state.activeRecommendation;
+    const atr1hUSD = rec?.indicators?.atr1hUSD || refPrice * 0.015;
+    const atr1hPct = rec?.indicators?.atr1hPct ?? 1.5;
+    const atr15mPct = rec?.indicators?.atr15mPct ?? 0.6;
+    const spreadBps = rec?.indicators?.spreadBps ?? 1.5;
+    const fundingRatePct = rec?.indicators?.fundingRatePct ?? 0.01;
+
+    const geom = computeDynamicGridRangeForAsset({
+      asset: this.assetSpec.asset,
+      currentPrice: refPrice,
+      direction: gridDir,
+      botType,
+      atr1hUSD,
+      nearestSupport: null,
+      nearestResistance: null,
+      preferredGridNum: targetGridNum,
+    });
+
+    const marginUSDT = Math.max(
+      5,
+      Number(params.marginOverride ?? bot.investedMarginUSD) || 25
+    );
+    const leverage = Math.max(
+      1,
+      Math.min(20, Math.round(Number(params.leverageOverride ?? bot.lever) || 3))
+    );
+    const tpMarginPct =
+      bot.tpMarginPct && bot.tpMarginPct > 0 ? bot.tpMarginPct : BTC_TP_MARGIN_PCT;
+    const slMarginPct =
+      bot.slMarginPct && bot.slMarginPct > 0 ? bot.slMarginPct : BTC_SL_MARGIN_PCT;
+
+    const sizing = computeOptimalXPerpSizing({
+      asset: this.assetSpec.asset,
+      currentPrice: refPrice,
+      rangeSpanUSD: geom.rangeSpanUSD,
+      gridNum: geom.gridNum,
+      gridStepUSD: geom.gridStepUSD,
+      atr1hPct,
+      configMarginUSD: marginUSDT,
+      configLeverage: leverage,
+      ctVal: rec?.rpiSnapshot?.ctVal,
+      ctMult: rec?.rpiSnapshot?.ctMult,
+    });
+
+    const feeRates = this.okxPort.getFeeRates?.() ??
+      this.trailingControlPort?.getFeeRates?.() ?? {
+        makerFeeRate: 0.0002,
+        takerFeeRate: this.trailingControlPort?.getTakerFeeRate?.() ?? 0.0005,
+      };
+    const pxDec = this.getPriceDecimals(refPrice);
+    const gridDec = this.getGridDecimals(refPrice);
+    const directionalCalculation = computeDirectionalGridModel({
+      asset: this.assetSpec.asset,
+      botType,
+      openPrice: refPrice,
+      rangeSpanUSD: geom.rangeSpanUSD,
+      gridNum: geom.gridNum,
+      minPx: geom.minPx,
+      maxPx: geom.maxPx,
+      marginUSD: marginUSDT,
+      leverage,
+      slMarginPct,
+      tpMarginPct,
+      openPositionOnCreation: false,
+      makerFeeRate: feeRates.makerFeeRate,
+      takerFeeRate: feeRates.takerFeeRate,
+      spreadBps,
+      fundingRate8hPct: fundingRatePct,
+      atr1hPct,
+      atr15mPct,
+      trailingPullbackPp: this.state.config.autoManagement?.defaultTrailingPullbackPp ?? 1.0,
+      priceDecimals: pxDec,
+      gridDecimals: gridDec,
+    });
+
+    return {
+      ok: true,
+      instId: bot.instId,
+      previousDirection: bot.direction,
+      targetDirection: targetDir,
+      botType,
+      currentPrice: parseFloat(refPrice.toFixed(pxDec)),
+      minPx: geom.minPx,
+      maxPx: geom.maxPx,
+      rangeSpanUSD: geom.rangeSpanUSD,
+      gridNum: geom.gridNum,
+      gridStepUSD: geom.gridStepUSD,
+      gridStepPct: sizing.gridStepPct,
+      marginUSDT,
+      leverage,
+      tpMarginPct,
+      slMarginPct,
+      directionalCalculation,
+    };
   }
 
   public formatRecommendationTelegramMessage(
