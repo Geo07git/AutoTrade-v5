@@ -79,6 +79,11 @@ const formatUsd = (val?: number | null, decimals = 1): string => {
   })}`;
 };
 
+const formatPlainNumber = (val?: number | null, decimals = 1): string => {
+  if (val === undefined || val === null || !Number.isFinite(val)) return '—';
+  return val.toFixed(decimals);
+};
+
 const formatCompactUsd = (val?: number | null): string => {
   if (val === undefined || val === null || !Number.isFinite(val) || val <= 0) return '—';
   if (val >= 1_000_000_000) return `$${(val / 1_000_000_000).toFixed(2)}B`;
@@ -828,28 +833,28 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
       ? 'Indisponibil pe Neutral Grid'
       : dc
       ? dc.direction === 'SHORT'
-        ? `Trailing Down (+${dc.favorableExtensionGrids}g): $${dc.favorableTrailingTargetPx} (Bandă ${dc.shiftedBandAfterExtension.minPx}–${dc.shiftedBandAfterExtension.maxPx}) · Prag advers Up (+${dc.adverseTrailingThresholdPct}%): $${dc.adverseTrailingThresholdPx}`
-        : `Trailing Up (+${dc.favorableExtensionGrids}g): $${dc.favorableTrailingTargetPx} (Bandă ${dc.shiftedBandAfterExtension.minPx}–${dc.shiftedBandAfterExtension.maxPx}) · Prag advers Down (-${dc.adverseTrailingThresholdPct}%): $${dc.adverseTrailingThresholdPx}`
+        ? `Trailing Down (+${dc.favorableExtensionGrids}g): ${formatPlainNumber(dc.favorableTrailingTargetPx, gridBoundDecimals)} (Bandă ${formatPlainNumber(dc.shiftedBandAfterExtension.minPx, gridBoundDecimals)}–${formatPlainNumber(dc.shiftedBandAfterExtension.maxPx, gridBoundDecimals)}) · Prag advers Up (+${dc.adverseTrailingThresholdPct}%): ${formatPlainNumber(dc.adverseTrailingThresholdPx, gridBoundDecimals)}`
+        : `Trailing Up (+${dc.favorableExtensionGrids}g): ${formatPlainNumber(dc.favorableTrailingTargetPx, gridBoundDecimals)} (Bandă ${formatPlainNumber(dc.shiftedBandAfterExtension.minPx, gridBoundDecimals)}–${formatPlainNumber(dc.shiftedBandAfterExtension.maxPx, gridBoundDecimals)}) · Prag advers Down (-${dc.adverseTrailingThresholdPct}%): ${formatPlainNumber(dc.adverseTrailingThresholdPx, gridBoundDecimals)}`
       : tr.trailingUp
-      ? `Trailing Up${extSuffix}: ~$${tr.trailingUpPrice}${tr.adverseTrailingThresholdPx ? ` · Prag advers: ~$${tr.adverseTrailingThresholdPx}` : ''}`
+      ? `Trailing Up${extSuffix}: ${formatPlainNumber(tr.trailingUpPrice, gridBoundDecimals)}${tr.adverseTrailingThresholdPx ? ` · Prag advers: ${formatPlainNumber(tr.adverseTrailingThresholdPx, gridBoundDecimals)}` : ''}`
       : tr.trailingDown
-      ? `Trailing Down${extSuffix}: ~$${tr.trailingDownPrice}${tr.adverseTrailingThresholdPx ? ` · Prag advers: ~$${tr.adverseTrailingThresholdPx}` : ''}`
+      ? `Trailing Down${extSuffix}: ${formatPlainNumber(tr.trailingDownPrice, gridBoundDecimals)}${tr.adverseTrailingThresholdPx ? ` · Prag advers: ${formatPlainNumber(tr.adverseTrailingThresholdPx, gridBoundDecimals)}` : ''}`
       : tr.adverseTrailingThresholdPx
-      ? `Prag advers: ~$${tr.adverseTrailingThresholdPx}`
+      ? `Prag advers: ${formatPlainNumber(tr.adverseTrailingThresholdPx, gridBoundDecimals)}`
       : '—';
     const inv = rec.inverseDirectionalCalculation;
     const directionalExtra = dc
       ? [
-          `Model asimetric ${dc.strategyType}: Favorabil ${dc.favorableRoomPctOfBand}% ($${dc.favorableRoomUSD}) / Advers ${dc.adverseRoomPctOfBand}% ($${dc.adverseRoomUSD}, prag ${dc.effectiveAdverseOffsetPct}%)`,
-          `Prag advers Trailing ${dc.direction === 'SHORT' ? 'Up' : 'Down'}: ${dc.adverseTrailingThresholdPx} (±${dc.adverseTrailingThresholdPct}%) · Extensie favorabilă: ${dc.favorableExtensionGrids} grile ($${dc.favorableTrailingTargetPx})`,
-          `SL -${dc.slMarginPct}% (-$${dc.slLossUSD}) @ expunere efectivă $${dc.effectiveExposureUSD} (est. $${dc.slPriceEffectiveExposure}) | TP +${dc.tpMarginPct}% (+$${dc.tpGrossUSD} brut / +$${dc.netEstimatedProfitUSD.toFixed(2)} net) · R:R net ${dc.netRiskRewardRatio}:1`,
+          `Model asimetric ${dc.strategyType}: Favorabil ${dc.favorableRoomPctOfBand}% (${formatPlainNumber(dc.favorableRoomUSD, gridBoundDecimals)}) / Advers ${dc.adverseRoomPctOfBand}% (${formatPlainNumber(dc.adverseRoomUSD, gridBoundDecimals)}, prag ${dc.effectiveAdverseOffsetPct}%)`,
+          `Prag advers Trailing ${dc.direction === 'SHORT' ? 'Up' : 'Down'}: ${formatPlainNumber(dc.adverseTrailingThresholdPx, gridBoundDecimals)} (±${dc.adverseTrailingThresholdPct}%) · Extensie favorabilă: ${dc.favorableExtensionGrids} grile (${formatPlainNumber(dc.favorableTrailingTargetPx, gridBoundDecimals)})`,
+          `SL -${dc.slMarginPct}% (-${dc.slLossUSD} USDC) @ expunere efectivă ${dc.effectiveExposureUSD} USDC (est. ${formatPlainNumber(dc.slPriceEffectiveExposure, priceDecimals)}) | TP +${dc.tpMarginPct}% (+${dc.tpGrossUSD} brut / +${dc.netEstimatedProfitUSD.toFixed(2)} net) · R:R net ${dc.netRiskRewardRatio}:1`,
           ...(inv
             ? [
                 `--- FADE (Direcție inversă: ${inv.strategyType} · ${inv.direction}) ---`,
-                `Fade Preț minim: ${inv.minPx} · Preț maxim: ${inv.maxPx} · ${inv.gridNum} grile (pas ${formatUsd(inv.gridStepUSD, stepDecimals)}, lățime ${formatUsd(inv.rangeSpanUSD, gridBoundDecimals)})`,
+                `Fade Preț minim: ${formatPlainNumber(inv.minPx, gridBoundDecimals)} · Preț maxim: ${formatPlainNumber(inv.maxPx, gridBoundDecimals)} · ${inv.gridNum} grile (pas ${formatPlainNumber(inv.gridStepUSD, stepDecimals)}, lățime ${formatPlainNumber(inv.rangeSpanUSD, gridBoundDecimals)})`,
                 `Fade Open position on creation: ${rec.inverseOpenPositionOnCreation ? 'DA (ON)' : 'NU (OFF)'}`,
-                `Fade Trailing ${inv.direction === 'SHORT' ? 'Down' : 'Up'} (+${inv.favorableExtensionGrids}g): $${inv.favorableTrailingTargetPx} (Bandă ${inv.shiftedBandAfterExtension.minPx}–${inv.shiftedBandAfterExtension.maxPx}) · Prag advers: $${inv.adverseTrailingThresholdPx}`,
-                `Fade SL -${inv.slMarginPct}% (-$${inv.slLossUSD} @ ~$${inv.slPriceEffectiveExposure}) | TP +${inv.tpMarginPct}% (+$${inv.netEstimatedProfitUSD.toFixed(2)} net) · R:R net ${inv.netRiskRewardRatio}:1`,
+                `Fade Trailing ${inv.direction === 'SHORT' ? 'Down' : 'Up'} (+${inv.favorableExtensionGrids}g): ${formatPlainNumber(inv.favorableTrailingTargetPx, gridBoundDecimals)} (Bandă ${formatPlainNumber(inv.shiftedBandAfterExtension.minPx, gridBoundDecimals)}–${formatPlainNumber(inv.shiftedBandAfterExtension.maxPx, gridBoundDecimals)}) · Prag advers: ${formatPlainNumber(inv.adverseTrailingThresholdPx, gridBoundDecimals)}`,
+                `Fade SL -${inv.slMarginPct}% (-${inv.slLossUSD} USDC @ ${formatPlainNumber(inv.slPriceEffectiveExposure, priceDecimals)}) | TP +${inv.tpMarginPct}% (+${inv.netEstimatedProfitUSD.toFixed(2)} USDC net) · R:R net ${inv.netRiskRewardRatio}:1`,
               ]
             : []),
         ]
@@ -861,12 +866,12 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
       `Open a position on creation: ${rec.openPositionOnCreation ? 'DA (ON)' : 'NU (OFF)'}${rec.openPositionOnCreationReason ? ` — ${rec.openPositionOnCreationReason}` : ''}`,
       `Trailing Up/Down: ${trailingCopyText}`,
       `Scor: ${rec.finalScore ?? '—'} (Inițial ${rec.initialScore ?? '—'}, RPI ${rec.rpiAdjustment !== undefined ? (rec.rpiAdjustment >= 0 ? `+${rec.rpiAdjustment}` : rec.rpiAdjustment) : '0'})`,
-      `Preț minim: ${rec.minPx}`,
-      `Preț maxim: ${rec.maxPx}`,
-      `Număr grile: ${rec.gridNum} (pas ${formatUsd(rec.gridStepUSD, stepDecimals)}${rec.gridStepPct ? ` / ${rec.gridStepPct.toFixed(2)}%` : ''})`,
+      `Preț minim: ${formatPlainNumber(rec.minPx, gridBoundDecimals)}`,
+      `Preț maxim: ${formatPlainNumber(rec.maxPx, gridBoundDecimals)}`,
+      `Număr grile: ${rec.gridNum} (pas ${formatPlainNumber(rec.gridStepUSD, stepDecimals)}${rec.gridStepPct ? ` / ${rec.gridStepPct.toFixed(2)}%` : ''})`,
       ...(rec.recommendedMarginUSD && rec.recommendedLeverage
         ? [
-            `Sizing optim recomandat: $${rec.recommendedMarginUSD} @ ${rec.recommendedLeverage}x (min pt. ${rec.gridNum} grile: $${rec.minMarginForFullGridsUSD ?? rec.recommendedMarginUSD})`,
+            `Sizing optim recomandat: ${rec.recommendedMarginUSD} USDC @ ${rec.recommendedLeverage}x (min pt. ${rec.gridNum} grile: ${rec.minMarginForFullGridsUSD ?? rec.recommendedMarginUSD} USDC)`,
           ]
         : []),
       `Take Profit: ${rec.tpMarginPct}% din invested margin`,
@@ -1176,11 +1181,11 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                         Open pos: {row.openPositionOnCreation ? 'ON' : 'OFF'}
                         {row.trailingRecommendation?.supportedByBotType
                           ? row.trailingRecommendation.trailingUp
-                            ? ` · Trail Up ${formatUsd(row.trailingRecommendation.trailingUpPrice || 0, rowGridDecimals)}`
+                            ? ` · Trail Up ${formatPlainNumber(row.trailingRecommendation.trailingUpPrice || 0, rowGridDecimals)}`
                             : row.trailingRecommendation.trailingDown
-                            ? ` · Trail Down ${formatUsd(row.trailingRecommendation.trailingDownPrice || 0, rowGridDecimals)}`
+                            ? ` · Trail Down ${formatPlainNumber(row.trailingRecommendation.trailingDownPrice || 0, rowGridDecimals)}`
                             : row.trailingRecommendation.adverseTrailingThresholdPx
-                            ? ` · Prag ${formatUsd(row.trailingRecommendation.adverseTrailingThresholdPx, rowGridDecimals)}`
+                            ? ` · Prag ${formatPlainNumber(row.trailingRecommendation.adverseTrailingThresholdPx, rowGridDecimals)}`
                             : ''
                           : ''}
                       </div>
@@ -1328,22 +1333,22 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
               <div className="bg-zinc-950 border border-zinc-800 rounded p-2">
                 <div className="text-[10px] text-zinc-400">Bandă după Trailing +5g</div>
                 <div className="text-white font-bold">
-                  {formatUsd(rec.directionalCalculation.shiftedBandAfterExtension.minPx, gridBoundDecimals)} –{' '}
-                  {formatUsd(rec.directionalCalculation.shiftedBandAfterExtension.maxPx, gridBoundDecimals)}
+                  {formatPlainNumber(rec.directionalCalculation.shiftedBandAfterExtension.minPx, gridBoundDecimals)} –{' '}
+                  {formatPlainNumber(rec.directionalCalculation.shiftedBandAfterExtension.maxPx, gridBoundDecimals)}
                 </div>
                 <div className="text-[10px] text-zinc-500">
-                  Extensie {formatUsd(rec.directionalCalculation.favorableExtensionUSD, stepDecimals)} · Prag advers{' '}
-                  {formatUsd(rec.directionalCalculation.adverseTrailingThresholdPx, gridBoundDecimals)}
+                  Extensie {formatPlainNumber(rec.directionalCalculation.favorableExtensionUSD, stepDecimals)} · Prag advers{' '}
+                  {formatPlainNumber(rec.directionalCalculation.adverseTrailingThresholdPx, gridBoundDecimals)}
                 </div>
               </div>
               <div className="bg-zinc-950 border border-zinc-800 rounded p-2">
                 <div className="text-[10px] text-zinc-400">SL -2.5% Marjă</div>
                 <div className="text-rose-400 font-bold">
                   -${rec.directionalCalculation.slLossUSD.toFixed(2)} @{' '}
-                  {formatUsd(rec.directionalCalculation.slPriceEffectiveExposure, priceDecimals)}
+                  {formatPlainNumber(rec.directionalCalculation.slPriceEffectiveExposure, priceDecimals)}
                 </div>
                 <div className="text-[10px] text-zinc-500">
-                  Full lev: {formatUsd(rec.directionalCalculation.slPriceFullNotional, priceDecimals)} (
+                  Full lev: {formatPlainNumber(rec.directionalCalculation.slPriceFullNotional, priceDecimals)} (
                   {rec.directionalCalculation.slMovePctFullNotional.toFixed(2)}%)
                 </div>
               </div>
@@ -1390,34 +1395,34 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                   <div className="bg-zinc-950 border border-zinc-800 rounded p-2">
                     <div className="text-[10px] text-zinc-400">Interval Fade (Min – Max)</div>
                     <div className="text-cyan-300 font-bold">
-                      {formatUsd(rec.inverseDirectionalCalculation.minPx, gridBoundDecimals)} –{' '}
-                      {formatUsd(rec.inverseDirectionalCalculation.maxPx, gridBoundDecimals)}
+                      {formatPlainNumber(rec.inverseDirectionalCalculation.minPx, gridBoundDecimals)} –{' '}
+                      {formatPlainNumber(rec.inverseDirectionalCalculation.maxPx, gridBoundDecimals)}
                     </div>
                     <div className="text-[10px] text-zinc-500">
                       {rec.inverseDirectionalCalculation.gridNum}g ·{' '}
-                      {formatUsd(rec.inverseDirectionalCalculation.gridStepUSD, stepDecimals)} (
+                      {formatPlainNumber(rec.inverseDirectionalCalculation.gridStepUSD, stepDecimals)} (
                       {rec.inverseDirectionalCalculation.gridStepPct.toFixed(2)}%)
                     </div>
                   </div>
                   <div className="bg-zinc-950 border border-zinc-800 rounded p-2">
                     <div className="text-[10px] text-zinc-400">Bandă Fade după Trailing +5g</div>
                     <div className="text-white font-bold">
-                      {formatUsd(rec.inverseDirectionalCalculation.shiftedBandAfterExtension.minPx, gridBoundDecimals)} –{' '}
-                      {formatUsd(rec.inverseDirectionalCalculation.shiftedBandAfterExtension.maxPx, gridBoundDecimals)}
+                      {formatPlainNumber(rec.inverseDirectionalCalculation.shiftedBandAfterExtension.minPx, gridBoundDecimals)} –{' '}
+                      {formatPlainNumber(rec.inverseDirectionalCalculation.shiftedBandAfterExtension.maxPx, gridBoundDecimals)}
                     </div>
                     <div className="text-[10px] text-zinc-500">
-                      Target {formatUsd(rec.inverseDirectionalCalculation.favorableTrailingTargetPx, gridBoundDecimals)} ·
-                      Advers {formatUsd(rec.inverseDirectionalCalculation.adverseTrailingThresholdPx, gridBoundDecimals)}
+                      Target {formatPlainNumber(rec.inverseDirectionalCalculation.favorableTrailingTargetPx, gridBoundDecimals)} ·
+                      Advers {formatPlainNumber(rec.inverseDirectionalCalculation.adverseTrailingThresholdPx, gridBoundDecimals)}
                     </div>
                   </div>
                   <div className="bg-zinc-950 border border-zinc-800 rounded p-2">
                     <div className="text-[10px] text-zinc-400">Fade SL -2.5% Marjă</div>
                     <div className="text-rose-400 font-bold">
                       -${rec.inverseDirectionalCalculation.slLossUSD.toFixed(2)} @{' '}
-                      {formatUsd(rec.inverseDirectionalCalculation.slPriceEffectiveExposure, priceDecimals)}
+                      {formatPlainNumber(rec.inverseDirectionalCalculation.slPriceEffectiveExposure, priceDecimals)}
                     </div>
                     <div className="text-[10px] text-zinc-500">
-                      Full lev: {formatUsd(rec.inverseDirectionalCalculation.slPriceFullNotional, priceDecimals)} (
+                      Full lev: {formatPlainNumber(rec.inverseDirectionalCalculation.slPriceFullNotional, priceDecimals)} (
                       {rec.inverseDirectionalCalculation.slMovePctFullNotional.toFixed(2)}%)
                     </div>
                   </div>
@@ -1836,9 +1841,9 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                             `Bot existent: #${b.algoId} (${b.direction.toUpperCase()})`,
                             `Recomandare schimbare limite (Manual în OKX):`,
                             `Direcție analizată: ${sr.direction}`,
-                            `Preț minim nou: ${sr.minPx}`,
-                            `Preț maxim nou: ${sr.maxPx}`,
-                            `Număr grile: ${sr.gridNum || b.gridNum || 10} (pas ${formatUsd(sr.gridStepUSD, botStepDecimals)})`,
+                            `Preț minim nou: ${formatPlainNumber(sr.minPx, botBoundDecimals)}`,
+                            `Preț maxim nou: ${formatPlainNumber(sr.maxPx, botBoundDecimals)}`,
+                            `Număr grile: ${sr.gridNum || b.gridNum || 10} (pas ${formatPlainNumber(sr.gridStepUSD, botStepDecimals)})`,
                             `Take Profit: 5% din invested margin`,
                             `Stop Loss: 2.5% din invested margin`,
                           ].join('\n');
@@ -1862,11 +1867,11 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                     <div className="bg-black/60 border border-zinc-800 rounded px-2.5 py-1.5 font-mono text-[11px] flex flex-wrap items-center gap-x-4 gap-y-1">
                       <span>
                         Limite noi OKX:{' '}
-                        <strong className="text-emerald-300">{formatUsd(sr.minPx, botBoundDecimals)}</strong> –{' '}
-                        <strong className="text-rose-300">{formatUsd(sr.maxPx, botBoundDecimals)}</strong>
+                        <strong className="text-emerald-300">{formatPlainNumber(sr.minPx, botBoundDecimals)}</strong> –{' '}
+                        <strong className="text-rose-300">{formatPlainNumber(sr.maxPx, botBoundDecimals)}</strong>
                       </span>
                       <span className="text-zinc-300">
-                        {sr.gridNum || b.gridNum || 10} grile · Pas {formatUsd(sr.gridStepUSD, botStepDecimals)}
+                        {sr.gridNum || b.gridNum || 10} grile · Pas {formatPlainNumber(sr.gridStepUSD, botStepDecimals)}
                       </span>
                       <span className={directionTextClass(sr.direction)}>
                         Direcție: <strong>{sr.direction}</strong>
@@ -2934,11 +2939,11 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                       }}
                       title={
                         rec.sizingNote ||
-                        `Setează marja optimă $${rec.recommendedMarginUSD} și levierul ${rec.recommendedLeverage}x pentru ${rec.gridNum} grile`
+                        `Setează marja optimă ${rec.recommendedMarginUSD} USDC și levierul ${rec.recommendedLeverage}x pentru ${rec.gridNum} grile`
                       }
                       className="px-2.5 py-1.5 rounded bg-emerald-950/60 hover:bg-emerald-900/70 border border-emerald-500/40 text-emerald-300 font-bold text-[11px] cursor-pointer whitespace-nowrap shrink-0"
                     >
-                      Optim ${rec.recommendedMarginUSD} · {rec.recommendedLeverage}x
+                      Optim {rec.recommendedMarginUSD} · {rec.recommendedLeverage}x
                     </button>
                   )}
 
@@ -3027,7 +3032,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                         </span>
                       </div>
                       <div className="text-[10px] text-zinc-500 mt-0.5 font-mono">
-                        Preț {formatUsd(currentPrice, priceDecimals)}
+                        Preț {formatPlainNumber(currentPrice, priceDecimals)}
                       </div>
                     </div>
                     {rec.inverseDirectionalCalculation && (
@@ -3044,7 +3049,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                     <div>
                       <div className="text-[11px] text-zinc-400">Preț Minim</div>
                       <div className="font-mono font-black text-sm text-emerald-300 mt-0.5">
-                        {formatUsd(rec.minPx, gridBoundDecimals)}
+                        {formatPlainNumber(rec.minPx, gridBoundDecimals)}
                       </div>
                       <div className="text-[10px] text-zinc-500 mt-0.5 font-mono">
                         {currentPrice > 0
@@ -3055,7 +3060,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                     {rec.inverseDirectionalCalculation && (
                       <div className="mt-1.5 pt-1.5 border-t border-zinc-800/80 text-[10px] font-mono text-cyan-300 font-bold">
                         Fade {rec.inverseDirectionalCalculation.direction}:{' '}
-                        {formatUsd(rec.inverseDirectionalCalculation.minPx, gridBoundDecimals)} (
+                        {formatPlainNumber(rec.inverseDirectionalCalculation.minPx, gridBoundDecimals)} (
                         {currentPrice > 0
                           ? `${(((rec.inverseDirectionalCalculation.minPx - currentPrice) / currentPrice) * 100).toFixed(2)}%`
                           : '—'}
@@ -3068,7 +3073,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                     <div>
                       <div className="text-[11px] text-zinc-400">Preț Maxim</div>
                       <div className="font-mono font-black text-sm text-rose-300 mt-0.5">
-                        {formatUsd(rec.maxPx, gridBoundDecimals)}
+                        {formatPlainNumber(rec.maxPx, gridBoundDecimals)}
                       </div>
                       <div className="text-[10px] text-zinc-500 mt-0.5 font-mono">
                         {currentPrice > 0
@@ -3079,7 +3084,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                     {rec.inverseDirectionalCalculation && (
                       <div className="mt-1.5 pt-1.5 border-t border-zinc-800/80 text-[10px] font-mono text-cyan-300 font-bold">
                         Fade {rec.inverseDirectionalCalculation.direction}:{' '}
-                        {formatUsd(rec.inverseDirectionalCalculation.maxPx, gridBoundDecimals)} (
+                        {formatPlainNumber(rec.inverseDirectionalCalculation.maxPx, gridBoundDecimals)} (
                         {currentPrice > 0
                           ? `${rec.inverseDirectionalCalculation.maxPx >= currentPrice ? '+' : ''}${(
                               ((rec.inverseDirectionalCalculation.maxPx - currentPrice) / currentPrice) *
@@ -3100,10 +3105,10 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                         </span>
                       </div>
                       <div className="font-mono font-black text-sm text-white mt-0.5">
-                        {rec.gridNum} grile · {formatUsd(rec.gridStepUSD, stepDecimals)}
+                        {rec.gridNum} grile · {formatPlainNumber(rec.gridStepUSD, stepDecimals)}
                       </div>
                       <div className="text-[10px] text-zinc-500 mt-0.5 font-mono">
-                        Lățime {formatUsd(rec.rangeSpanUSD, gridBoundDecimals)} ·{' '}
+                        Lățime {formatPlainNumber(rec.rangeSpanUSD, gridBoundDecimals)} ·{' '}
                         {(
                           rec.gridStepPct ??
                           (currentPrice > 0 ? (rec.gridStepUSD / currentPrice) * 100 : 0)
@@ -3120,8 +3125,8 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                       <div className="mt-1.5 pt-1.5 border-t border-zinc-800/80 text-[10px] font-mono text-cyan-300">
                         Fade {rec.inverseDirectionalCalculation.direction}:{' '}
                         {rec.inverseDirectionalCalculation.gridNum}g ·{' '}
-                        {formatUsd(rec.inverseDirectionalCalculation.gridStepUSD, stepDecimals)} (Lățime{' '}
-                        {formatUsd(rec.inverseDirectionalCalculation.rangeSpanUSD, gridBoundDecimals)})
+                        {formatPlainNumber(rec.inverseDirectionalCalculation.gridStepUSD, stepDecimals)} (Lățime{' '}
+                        {formatPlainNumber(rec.inverseDirectionalCalculation.rangeSpanUSD, gridBoundDecimals)})
                       </div>
                     )}
                   </div>
@@ -3191,7 +3196,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                                 : `Trailing Up (+${rec.directionalCalculation.favorableExtensionGrids}g)`}
                             </div>
                             <div className="font-mono font-black text-base text-emerald-300 mt-0.5">
-                              {formatUsd(rec.directionalCalculation.favorableTrailingTargetPx, gridBoundDecimals)}
+                              {formatPlainNumber(rec.directionalCalculation.favorableTrailingTargetPx, gridBoundDecimals)}
                             </div>
                           </div>
 
@@ -3200,8 +3205,8 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                               Bandă după +{rec.directionalCalculation.favorableExtensionGrids}g
                             </div>
                             <div className="font-mono font-black text-base text-white mt-0.5">
-                              {formatUsd(rec.directionalCalculation.shiftedBandAfterExtension.minPx, gridBoundDecimals)} –{' '}
-                              {formatUsd(rec.directionalCalculation.shiftedBandAfterExtension.maxPx, gridBoundDecimals)}
+                              {formatPlainNumber(rec.directionalCalculation.shiftedBandAfterExtension.minPx, gridBoundDecimals)} –{' '}
+                              {formatPlainNumber(rec.directionalCalculation.shiftedBandAfterExtension.maxPx, gridBoundDecimals)}
                             </div>
                           </div>
 
@@ -3212,7 +3217,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                                 : `Trailing Down (Prag advers -${rec.directionalCalculation.adverseTrailingThresholdPct}%)`}
                             </div>
                             <div className="font-mono font-black text-base text-amber-300 mt-0.5">
-                              {formatUsd(rec.directionalCalculation.adverseTrailingThresholdPx, gridBoundDecimals)}
+                              {formatPlainNumber(rec.directionalCalculation.adverseTrailingThresholdPx, gridBoundDecimals)}
                             </div>
                           </div>
                         </div>
@@ -3227,8 +3232,8 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                               <span className="text-zinc-400">
                                 Min–Max:{' '}
                                 <strong className="text-cyan-200">
-                                  {formatUsd(rec.inverseDirectionalCalculation.minPx, gridBoundDecimals)} –{' '}
-                                  {formatUsd(rec.inverseDirectionalCalculation.maxPx, gridBoundDecimals)}
+                                  {formatPlainNumber(rec.inverseDirectionalCalculation.minPx, gridBoundDecimals)} –{' '}
+                                  {formatPlainNumber(rec.inverseDirectionalCalculation.maxPx, gridBoundDecimals)}
                                 </strong>
                               </span>
                             </div>
@@ -3240,7 +3245,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                                     : `Fade Trailing Up (+${rec.inverseDirectionalCalculation.favorableExtensionGrids}g)`}
                                 </div>
                                 <div className="font-mono font-bold text-sm text-cyan-300 mt-0.5">
-                                  {formatUsd(
+                                  {formatPlainNumber(
                                     rec.inverseDirectionalCalculation.favorableTrailingTargetPx,
                                     gridBoundDecimals
                                   )}
@@ -3252,12 +3257,12 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                                   Bandă Fade după +{rec.inverseDirectionalCalculation.favorableExtensionGrids}g
                                 </div>
                                 <div className="font-mono font-bold text-sm text-zinc-200 mt-0.5">
-                                  {formatUsd(
+                                  {formatPlainNumber(
                                     rec.inverseDirectionalCalculation.shiftedBandAfterExtension.minPx,
                                     gridBoundDecimals
                                   )}{' '}
                                   –{' '}
-                                  {formatUsd(
+                                  {formatPlainNumber(
                                     rec.inverseDirectionalCalculation.shiftedBandAfterExtension.maxPx,
                                     gridBoundDecimals
                                   )}
@@ -3271,7 +3276,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                                     : `Fade Prag advers (-${rec.inverseDirectionalCalculation.adverseTrailingThresholdPct}%)`}
                                 </div>
                                 <div className="font-mono font-bold text-sm text-amber-300 mt-0.5">
-                                  {formatUsd(
+                                  {formatPlainNumber(
                                     rec.inverseDirectionalCalculation.adverseTrailingThresholdPx,
                                     gridBoundDecimals
                                   )}
@@ -3292,7 +3297,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                                 : ''}
                             </div>
                             <div className="font-mono font-black text-base text-emerald-300 mt-0.5">
-                              {formatUsd(
+                              {formatPlainNumber(
                                 (rec.trailingRecommendation.trailingUp
                                   ? rec.trailingRecommendation.trailingUpPrice
                                   : rec.trailingRecommendation.trailingDownPrice) || 0,
@@ -3305,7 +3310,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                           <div>
                             <div className="text-[11px] text-zinc-400">Prag advers</div>
                             <div className="font-mono font-black text-base text-amber-300 mt-0.5">
-                              {formatUsd(rec.trailingRecommendation.adverseTrailingThresholdPx, gridBoundDecimals)}
+                              {formatPlainNumber(rec.trailingRecommendation.adverseTrailingThresholdPx, gridBoundDecimals)}
                             </div>
                           </div>
                         )}

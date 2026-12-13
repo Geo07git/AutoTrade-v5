@@ -1392,7 +1392,7 @@ export function computeOptimalXPerpSizing(params: {
       recommendedLeverage: lev,
       minMarginForFullGridsUSD: minMargin,
       gridStepPct,
-      sizingNote: `${safeGrids} grile (pas ~${gridStepPct.toFixed(2)}%) · min $${minMargin} @ ${lev}x ($${minPerGridNotionalUSD.toFixed(1)}/grilă)${capHint}.`,
+      sizingNote: `${safeGrids} grile (pas ~${gridStepPct.toFixed(2)}%) · min ${minMargin} USDC @ ${lev}x (${minPerGridNotionalUSD.toFixed(1)} USDC/grilă)${capHint}.`,
     };
   }
 
@@ -1417,7 +1417,7 @@ export function computeOptimalXPerpSizing(params: {
     recommendedLeverage,
     minMarginForFullGridsUSD,
     gridStepPct,
-    sizingNote: `Optim ${safeGrids} grile (pas ${gridStepPct.toFixed(2)}%): $${recommendedMarginUSD} @ ${recommendedLeverage}x (~$${perGridAtRec.toFixed(1)}/grilă · min $${minMarginForFullGridsUSD} pt. toate grilele${capHint}).`,
+    sizingNote: `Optim ${safeGrids} grile (pas ${gridStepPct.toFixed(2)}%): ${recommendedMarginUSD} USDC @ ${recommendedLeverage}x (~${perGridAtRec.toFixed(1)} USDC/grilă · min ${minMarginForFullGridsUSD} USDC pt. toate grilele${capHint}).`,
   };
 }
 
