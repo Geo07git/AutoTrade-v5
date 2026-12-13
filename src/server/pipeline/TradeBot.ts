@@ -27,6 +27,7 @@ import {
   XPerpAssetKey,
   XPerpAttributionRecord,
   XPerpAttributionSummary,
+  XPerpBotAutoProtectionState,
   XPerpLiveExecutionRecord,
   XPerpPortfolioRiskSnapshot,
   XPerpTrailingTpState,
@@ -3363,6 +3364,27 @@ export class TradeBot {
       initialTpPct: params.initialTpPct,
       pullbackPp: params.pullbackPp,
       reserveTpPct: params.reserveTpPct,
+    });
+    return {
+      ...res,
+      status: monitor.getFullStatus(),
+    };
+  }
+
+  public configureXPerpProfitLock(params: {
+    asset: XPerpAssetKey;
+    algoId: string;
+    enabled: boolean;
+  }): {
+    success: boolean;
+    autoProtection?: XPerpBotAutoProtectionState;
+    status: BtcSignalsFullStatus;
+    error?: string;
+  } {
+    const monitor = this.getSignalMonitor(params.asset);
+    const res = monitor.configureBotProfitLock({
+      algoId: params.algoId,
+      enabled: params.enabled,
     });
     return {
       ...res,

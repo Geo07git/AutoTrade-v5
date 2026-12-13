@@ -3091,6 +3091,7 @@ test('post-creation autoManagement & controlActiveBot: exact positions, auto-Tra
         autoBreakEvenLock: true,
         breakEvenActivatePct: 2.5,
         breakEvenFloorPct: 0.5,
+        profitLockConfirmations: 1,
         autoTightenSlOnRisk: true,
         adaptiveTightSlPct: 2.0,
         autoExitOnCriticalIpi: true,
@@ -4164,6 +4165,8 @@ test('Auto-Protecție TB5: fast-loop triggers Break-Even close and SL Adaptiv re
         autoBreakEvenLock: true,
         breakEvenActivatePct: 2.5,
         breakEvenFloorPct: 0.5,
+        profitLockMinPullbackPp: 0,
+        profitLockConfirmations: 1,
         autoTightenSlOnRisk: true,
         adaptiveTightSlPct: 2.0,
         autoExitOnCriticalIpi: false,
@@ -4287,6 +4290,8 @@ test('Auto-Protecție TB5: custom Break-Even thresholds (1.5% arm / 0.3% floor) 
         autoBreakEvenLock: true,
         breakEvenActivatePct: 1.5,
         breakEvenFloorPct: 0.3,
+        profitLockMinPullbackPp: 0,
+        profitLockConfirmations: 1,
       },
     });
 
@@ -4430,6 +4435,8 @@ test('Auto-Protecție TB5: progressive Profit-Lock matches linear ratchet formul
         autoBreakEvenLock: true,
         breakEvenActivatePct: 1.5,
         breakEvenFloorPct: 0.3,
+        profitLockMinPullbackPp: 0,
+        profitLockConfirmations: 1,
       },
     });
 
@@ -4684,6 +4691,8 @@ test('40. Accelerated Profit-Lock activates on adverse breakout + IPI>=55, reduc
         autoBreakEvenLock: true,
         breakEvenActivatePct: 1.5,
         breakEvenFloorPct: 0.3,
+        profitLockMinPullbackPp: 0,
+        profitLockConfirmations: 1,
         autoTightenSlOnRisk: false,
         autoExitOnCriticalIpi: false,
         autoAddMarginOnLiqRisk: false,
@@ -4968,6 +4977,201 @@ test('42. Configurable preferredGridNum per asset & ctVal-aware margin floor rec
     eq(resetCfg.preferredGridNum, null, 'resets preferredGridNum back to null (Auto)');
     const recAfterAuto = monitor.getFullStatus().activeRecommendation!;
     eq(recAfterAuto.gridNum, autoGridNum, 'restores original Auto gridNum on reset');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('43. Optimized Profit-Lock: calibrated defaults (3%/1%), min-pullback cap, 2-conf anti-spike, and per-bot ON/OFF override', async () => {
+  eq(DEFAULT_AUTO_MANAGEMENT_CONFIG.breakEvenActivatePct, 3.0, 'default Break-Even arming raised to +3.0%');
+  eq(DEFAULT_AUTO_MANAGEMENT_CONFIG.breakEvenFloorPct, 1.0, 'default Break-Even floor raised to +1.0% to absorb close slippage');
+  eq(DEFAULT_AUTO_MANAGEMENT_CONFIG.profitLockMinPullbackPp, 1.5, 'default min normal pullback breathing room is 1.5 pp');
+  eq(DEFAULT_AUTO_MANAGEMENT_CONFIG.profitLockConfirmations, 2, 'default normal Profit-Lock anti-spike confirmations = 2');
+
+  // At Peak +4.37% (T=7.5%, D=0.9pp), raised thresholds (3%/1%) already expand pullback to 1.67pp (floor +2.70% vs old +3.27%)
+  const normalAt437 = computeProgressiveBreakEvenFloorPct({
+    peakNetPct: 4.37,
+    activatePct: 3.0,
+    baseFloorPct: 1.0,
+    trailingEnabled: true,
+    trailingInitialTpPct: 7.5,
+    trailingPullbackPp: 0.9,
+    minPullbackPp: 1.5,
+    acceleratedMode: false,
+  });
+  eq(normalAt437, 2.7, 'raised defaults give 1.67pp breathing room at +4.37% (vs tight +3.27% previously)');
+
+  // At Peak +6.0%, linear ratchet (+4.73%) would choke to 1.27pp; minPullbackPp=1.5 keeps +4.50% floor
+  const normalAt600 = computeProgressiveBreakEvenFloorPct({
+    peakNetPct: 6.0,
+    activatePct: 3.0,
+    baseFloorPct: 1.0,
+    trailingEnabled: true,
+    trailingInitialTpPct: 7.5,
+    trailingPullbackPp: 0.9,
+    minPullbackPp: 1.5,
+    acceleratedMode: false,
+  });
+  eq(normalAt600, 4.5, 'normal floor caps at Peak - 1.5pp = +4.50% instead of choking tightly');
+
+  const accelAt600 = computeProgressiveBreakEvenFloorPct({
+    peakNetPct: 6.0,
+    activatePct: 3.0,
+    baseFloorPct: 1.0,
+    trailingEnabled: true,
+    trailingInitialTpPct: 7.5,
+    trailingPullbackPp: 0.9,
+    minPullbackPp: 1.5,
+    acceleratedMode: true,
+  });
+  eq(accelAt600, 5.25, 'accelerated mode halves pullback from 1.5pp -> 0.75pp (+5.25%)');
+
+  const dir = makeTempDir();
+  try {
+    let algoId = '4180000000000000001';
+    let botState: 'running' | 'stopped' = 'running';
+    let totalPnl = '0.45'; // +2.25% gross -> +2.10% net (< 3.0%, so stays running under new default!)
+    let gridProfit = '0.45';
+    let floatProfit = '0.0';
+    const stopLog: string[] = [];
+
+    const makeRaw = () => ({
+      algoId,
+      instId: 'ZEC-USD_UM_XPERP-310530',
+      direction: 'short',
+      state: botState,
+      last: '800',
+      minPx: '760',
+      maxPx: '840',
+      gridNum: '20',
+      lever: '10',
+      actualLever: '2.0',
+      investment: '20',
+      investmentCcy: 'USDC',
+      liqPx: '1050',
+      tpRatio: '0.15',
+      slRatio: '0.025',
+      totalPnl,
+      gridProfit,
+      floatProfit,
+      arbitrageNum: '5',
+      cTime: String(Date.now() - 1800_000),
+      uTime: String(Date.now()),
+    });
+
+    const monitor = new BtcXPerpSignalMonitor(
+      {
+        hasCredentials: () => true,
+        isCredentialsPermanentlyFailed: () => false,
+        resolveLiveInstrumentId: async () => 'ZEC-USD_UM_XPERP-310530',
+        getKlines: async () => [],
+        getTickerPrice: async () => 800,
+        fetchMarketIntelligenceExtras: async () => ({
+          openInterestUSD: 15_000_000,
+          fundingRatePct: 0.01,
+          nextFundingRatePct: 0.01,
+          orderBookImbalance: 0,
+          orderBookDepthUSD: 300_000,
+          spreadBps: 2,
+        }),
+        getNativeContractGridBots: async (mode) =>
+          mode === 'pending' && botState === 'running' ? [makeRaw()] : [],
+        getNativeContractGridDetails: async () => makeRaw(),
+      },
+      {
+        asset: 'ZEC',
+        dataDir: dir,
+        trailingControlPort: {
+          amendNativeContractGrid: async () => true,
+          stopNativeContractGrid: async (p) => {
+            stopLog.push(p.algoId);
+            botState = 'stopped';
+            return true;
+          },
+          closeNativeContractGridPosition: async () => true,
+          getTakerFeeRate: () => 0.0005,
+        },
+      }
+    );
+
+    monitor.updateConfig({
+      autoManagement: {
+        ...DEFAULT_AUTO_MANAGEMENT_CONFIG,
+        autoBreakEvenLock: true,
+      },
+    });
+
+    // At +2.10% net (< 3.0% arming threshold), Profit-Lock does NOT arm on small noise
+    const sLow = await monitor.syncMonitoredBots();
+    eq(sLow.activeBots[0].autoProtection?.breakEvenArmed, false, 'does not arm prematurely at +2.10% (< +3.0%)');
+
+    // Climb to +3.50% net -> arms at +3.0% with +1.0% base floor
+    totalPnl = '0.73'; // 3.65% gross - 0.15% = +3.50% net
+    const sArm = await monitor.syncMonitoredBots();
+    eq(sArm.activeBots[0].autoProtection?.breakEvenArmed, true, 'arms at +3.50% >= +3.0%');
+    eq(sArm.activeBots[0].autoProtection?.breakEvenFloorPct, 1.0, 'sets +1.0% protective floor');
+
+    // Single-tick dip to +0.90% net (<= +1.0% floor) -> waits for 2nd confirmation (anti-spike)
+    totalPnl = '0.21'; // 1.05% - 0.15% = +0.90% net
+    const sDip1 = await monitor.syncMonitoredBots();
+    eq(stopLog.length, 0, 'does not close on 1st spike dip (1/2 confirmations)');
+    eq(sDip1.activeBots[0].autoProtection?.profitLockFloorConfirmations, 1, 'records 1/2 confirmation');
+
+    // Recovery above floor (+1.60% net) resets confirmation counter cleanly
+    totalPnl = '0.35';
+    const sRec = await monitor.syncMonitoredBots();
+    eq(sRec.activeBots[0].autoProtection?.profitLockFloorConfirmations, 0, 'resets confirmation count on recovery');
+
+    // 2 consecutive dips below floor -> closes on 2nd confirmation
+    totalPnl = '0.21';
+    await monitor.syncMonitoredBots();
+    eq(stopLog.length, 0, 'waits on 1st dip after reset');
+    await monitor.syncMonitoredBots();
+    eq(stopLog.length, 1, 'closes on 2nd consecutive confirmation below floor');
+
+    // Per-bot DISABLE override while global is ON: prevents arming & closing
+    algoId = '4180000000000000002';
+    botState = 'running';
+    totalPnl = '0.73';
+    await monitor.syncMonitoredBots();
+    const disRes = monitor.configureBotProfitLock({ algoId, enabled: false });
+    eq(disRes.success, true, 'per-bot Profit-Lock disable succeeds');
+    eq(disRes.autoProtection?.profitLockOverride, 'DISABLED', 'stores DISABLED override');
+    eq(disRes.autoProtection?.breakEvenArmed, false, 'immediately disarms Break-Even on that bot');
+
+    totalPnl = '0.15';
+    await monitor.syncMonitoredBots();
+    await monitor.syncMonitoredBots();
+    eq(stopLog.length, 1, 'disabled bot never closes via Profit-Lock even after drops');
+
+    // Per-bot ENABLE override while global is OFF: arms & watches that bot independently
+    monitor.updateConfig({
+      autoManagement: {
+        ...DEFAULT_AUTO_MANAGEMENT_CONFIG,
+        autoBreakEvenLock: false,
+      },
+    });
+    algoId = '4180000000000000003';
+    totalPnl = '0.73';
+    await monitor.syncMonitoredBots();
+    const enRes = monitor.configureBotProfitLock({ algoId, enabled: true });
+    eq(enRes.success, true, 'per-bot Profit-Lock enable succeeds even when global is OFF');
+    eq(enRes.autoProtection?.profitLockOverride, 'ENABLED', 'stores ENABLED override');
+    eq(enRes.autoProtection?.breakEvenArmed, true, 'immediately arms eligible bot on manual enable');
+
+    // Separate BE vs Progressive Profit-Lock: with enableProgressiveProfitLock=false, BE stays flat at +1.0% even at Peak +5.5%
+    monitor.updateConfig({
+      autoManagement: {
+        ...DEFAULT_AUTO_MANAGEMENT_CONFIG,
+        autoBreakEvenLock: true,
+        enableProgressiveProfitLock: false,
+      },
+    });
+    algoId = '4180000000000000004';
+    totalPnl = '1.13'; // ~+5.50% net on $20
+    const sFlatBe = await monitor.syncMonitoredBots();
+    eq(sFlatBe.activeBots[0].autoProtection?.breakEvenArmed, true, 'BE still arms when progressive Profit-Lock is OFF');
+    eq(sFlatBe.activeBots[0].autoProtection?.breakEvenFloorPct, 1.0, 'flat BE floor stays at +1.0% without progressive ratcheting');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

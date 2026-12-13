@@ -235,14 +235,17 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
     Record<string, { initialTpPct: string; pullbackPp: string }>
   >({});
   const [savingTrailingAlgoId, setSavingTrailingAlgoId] = useState<string | null>(null);
+  const [savingProfitLockAlgoId, setSavingProfitLockAlgoId] = useState<string | null>(null);
   const [botControlDrafts, setBotControlDrafts] = useState<
     Record<string, { tpPct: string; slPct: string; addMarginUsd: string }>
   >({});
   const [savingBotControlAlgoId, setSavingBotControlAlgoId] = useState<string | null>(null);
   const [confirmStopAlgoId, setConfirmStopAlgoId] = useState<string | null>(null);
   const [selectedClosedBot, setSelectedClosedBot] = useState<BtcMonitoredBot | null>(null);
-  const [beActivateInput, setBeActivateInput] = useState<string>('2.5');
-  const [beFloorInput, setBeFloorInput] = useState<string>('0.5');
+  const [beActivateInput, setBeActivateInput] = useState<string>('3.0');
+  const [beFloorInput, setBeFloorInput] = useState<string>('1.0');
+  const [beMinPullbackInput, setBeMinPullbackInput] = useState<string>('1.5');
+  const [beConfirmationsInput, setBeConfirmationsInput] = useState<string>('2');
   const [trailingInitInput, setTrailingInitInput] = useState<string>('5');
   const [trailingPullbackInput, setTrailingPullbackInput] = useState<string>('1');
   const [trailingReserveInput, setTrailingReserveInput] = useState<string>('15');
@@ -372,8 +375,10 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
   useEffect(() => {
     const auto = status?.config?.autoManagement;
     if (auto) {
-      setBeActivateInput(String(auto.breakEvenActivatePct ?? 2.5));
-      setBeFloorInput(String(auto.breakEvenFloorPct ?? 0.5));
+      setBeActivateInput(String(auto.breakEvenActivatePct ?? 3.0));
+      setBeFloorInput(String(auto.breakEvenFloorPct ?? 1.0));
+      setBeMinPullbackInput(String(auto.profitLockMinPullbackPp ?? 1.5));
+      setBeConfirmationsInput(String(auto.profitLockConfirmations ?? 2));
       setTrailingInitInput(String(auto.defaultTrailingInitialTpPct ?? 5));
       setTrailingPullbackInput(String(auto.defaultTrailingPullbackPp ?? 1));
       setTrailingReserveInput(String(auto.defaultTrailingReserveTpPct ?? 15));
@@ -382,6 +387,8 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
   }, [
     status?.config?.autoManagement?.breakEvenActivatePct,
     status?.config?.autoManagement?.breakEvenFloorPct,
+    status?.config?.autoManagement?.profitLockMinPullbackPp,
+    status?.config?.autoManagement?.profitLockConfirmations,
     status?.config?.autoManagement?.defaultTrailingInitialTpPct,
     status?.config?.autoManagement?.defaultTrailingPullbackPp,
     status?.config?.autoManagement?.defaultTrailingReserveTpPct,
@@ -762,6 +769,50 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
       });
     } finally {
       setSavingTrailingAlgoId(null);
+    }
+  };
+
+  const handleConfigureProfitLock = async (
+    bot: XPerpActiveBotEntry,
+    enabled: boolean
+  ) => {
+    setSavingProfitLockAlgoId(bot.algoId);
+    try {
+      const res = await fetch('/api/bot/btc-signals/profit-lock', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-bot-token': controlToken,
+        },
+        body: JSON.stringify({
+          asset: bot.asset,
+          algoId: bot.algoId,
+          enabled,
+        }),
+      });
+      const data = await res.json();
+      applyServerOverview(data);
+      if (data?.status) {
+        setStatusByAsset((prev) => ({ ...prev, [bot.asset]: data.status }));
+      }
+      if (data?.success) {
+        onNotify({
+          type: enabled ? 'success' : 'info',
+          text: `Profit-Lock ${enabled ? 'activat' : 'dezactivat'} pentru ${bot.asset} #${bot.algoId}.`,
+        });
+      } else {
+        onNotify({
+          type: 'error',
+          text: data?.error || 'Eroare la configurarea Profit-Lock.',
+        });
+      }
+    } catch (err: any) {
+      onNotify({
+        type: 'error',
+        text: err?.message || 'Eroare de rețea la configurarea Profit-Lock.',
+      });
+    } finally {
+      setSavingProfitLockAlgoId(null);
     }
   };
 
@@ -1638,6 +1689,46 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
             </button>
           </div>
 
+          <div className="inline-flex items-center gap-1.5">
+            <button
+              type="button"
+              disabled={isSavingConfig}
+              onClick={() =>
+                void handleUpdateConfig({
+                  autoManagement: { autoBreakEvenLock: !Boolean(cfg?.autoManagement?.autoBreakEvenLock) },
+                })
+              }
+              title="Activează sau dezactivează global protecția Auto Break-Even (BE)"
+              className={`px-2.5 py-1 rounded border text-[11px] font-bold cursor-pointer whitespace-nowrap disabled:opacity-40 ${
+                cfg?.autoManagement?.autoBreakEvenLock
+                  ? 'bg-cyan-500/15 hover:bg-cyan-500/25 border-cyan-500/40 text-cyan-300'
+                  : 'bg-black hover:bg-zinc-900 border-zinc-700 text-zinc-400'
+              }`}
+            >
+              BE Global: {cfg?.autoManagement?.autoBreakEvenLock ? 'ON' : 'OFF'}
+            </button>
+
+            <button
+              type="button"
+              disabled={isSavingConfig}
+              onClick={() =>
+                void handleUpdateConfig({
+                  autoManagement: {
+                    enableProgressiveProfitLock: cfg?.autoManagement?.enableProgressiveProfitLock === false,
+                  },
+                })
+              }
+              title="Activează sau dezactivează urcarea progresivă a pragului (Profit-Lock). Când e OFF, rămâne doar pragul fix de Break-Even (BE)."
+              className={`px-2.5 py-1 rounded border text-[11px] font-bold cursor-pointer whitespace-nowrap disabled:opacity-40 ${
+                cfg?.autoManagement?.enableProgressiveProfitLock !== false
+                  ? 'bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-500/40 text-emerald-300'
+                  : 'bg-black hover:bg-zinc-900 border-zinc-700 text-zinc-400'
+              }`}
+            >
+              Profit-Lock Progresiv: {cfg?.autoManagement?.enableProgressiveProfitLock !== false ? 'ON' : 'OFF'}
+            </button>
+          </div>
+
           <button
             type="button"
             onClick={() => setShowPinBotForm((prev) => !prev)}
@@ -2205,10 +2296,19 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                           </div>
                           {bot.autoProtection && (() => {
                             const autoCfg = statusByAsset[bot.asset]?.config?.autoManagement ?? cfg?.autoManagement;
-                            const beEnabled = Boolean(autoCfg?.autoBreakEvenLock);
+                            const globalBeEnabled = Boolean(autoCfg?.autoBreakEvenLock);
+                            const plOverride = bot.autoProtection.profitLockOverride;
+                            const beEnabled =
+                              plOverride === 'ENABLED'
+                                ? true
+                                : plOverride === 'DISABLED'
+                                ? false
+                                : globalBeEnabled;
                             const slEnabled = Boolean(autoCfg?.autoTightenSlOnRisk);
-                            const beActivatePct = autoCfg?.breakEvenActivatePct ?? 2.5;
-                            const beFloorPct = bot.autoProtection.breakEvenFloorPct ?? autoCfg?.breakEvenFloorPct ?? 0.5;
+                            const beActivatePct = autoCfg?.breakEvenActivatePct ?? 3.0;
+                            const beFloorPct = bot.autoProtection.breakEvenFloorPct ?? autoCfg?.breakEvenFloorPct ?? 1.0;
+                            const progressiveLockOn = autoCfg?.enableProgressiveProfitLock !== false;
+                            const beMinPb = autoCfg?.profitLockMinPullbackPp ?? 1.5;
                             const slTargetPct = autoCfg?.adaptiveTightSlPct ?? 1.5;
                             const anyProtectionActive =
                               beEnabled ||
@@ -2220,28 +2320,56 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                                 <span className={anyProtectionActive ? 'text-emerald-300 font-bold' : 'text-zinc-400 font-bold'}>
                                   Auto-Protecție TB5:
                                 </span>
-                                <span>
-                                  Break-Even:{' '}
-                                  <strong
-                                    className={
-                                      bot.autoProtection.acceleratedLockActive && bot.autoProtection.breakEvenArmed
-                                        ? 'text-amber-300'
-                                        : bot.autoProtection.breakEvenArmed
-                                        ? 'text-emerald-300'
+                                <span className="inline-flex items-center gap-1.5">
+                                  <span>
+                                    Break-Even (BE):{' '}
+                                    <strong
+                                      className={
+                                        bot.autoProtection.acceleratedLockActive && bot.autoProtection.breakEvenArmed
+                                          ? 'text-amber-300'
+                                          : bot.autoProtection.breakEvenArmed
+                                          ? 'text-emerald-300'
+                                          : beEnabled
+                                          ? 'text-cyan-300'
+                                          : 'text-zinc-500'
+                                      }
+                                    >
+                                      {bot.autoProtection.breakEvenArmed
+                                        ? progressiveLockOn &&
+                                          bot.autoProtection.breakEvenPeakPct &&
+                                          beFloorPct > (autoCfg?.breakEvenFloorPct ?? 1.0) + 0.01
+                                          ? `Profit-Lock${bot.autoProtection.acceleratedLockActive ? ' ⚡ACCEL 50%' : ''} (Peak +${bot.autoProtection.breakEvenPeakPct.toFixed(2)}% → prag +${beFloorPct.toFixed(2)}%)`
+                                          : `Armat${progressiveLockOn ? '' : ' BE fix'} (prag +${beFloorPct.toFixed(2)}%)`
                                         : beEnabled
-                                        ? 'text-cyan-300'
-                                        : 'text-zinc-500'
-                                    }
-                                  >
-                                    {bot.autoProtection.breakEvenArmed
-                                      ? bot.autoProtection.breakEvenPeakPct &&
-                                        beFloorPct > (autoCfg?.breakEvenFloorPct ?? 0.5) + 0.01
-                                        ? `Profit-Lock${bot.autoProtection.acceleratedLockActive ? ' ⚡ACCEL 50%' : ''} (Peak +${bot.autoProtection.breakEvenPeakPct.toFixed(2)}% → prag +${beFloorPct.toFixed(2)}%)`
-                                        : `Armat (prag +${beFloorPct.toFixed(2)}%)`
-                                      : beEnabled
-                                      ? `În așteptare (≥ +${beActivatePct.toFixed(1)}% net)`
-                                      : 'Dezactivat (Setări)'}
-                                  </strong>
+                                        ? `Activ ≥ +${beActivatePct.toFixed(1)}% (BE +${(autoCfg?.breakEvenFloorPct ?? 1.0).toFixed(1)}%${progressiveLockOn ? ` · Lock ≥${beMinPb.toFixed(1)}pp` : ' fix'})`
+                                        : plOverride === 'DISABLED'
+                                        ? 'Oprit pe acest bot'
+                                        : 'Dezactivat'}
+                                    </strong>
+                                  </span>
+                                  {bot.state === 'running' && (
+                                    <button
+                                      type="button"
+                                      disabled={savingProfitLockAlgoId === bot.algoId}
+                                      onClick={() => void handleConfigureProfitLock(bot, !beEnabled)}
+                                      className={`px-1.5 py-0.5 rounded border font-bold cursor-pointer disabled:opacity-40 ${
+                                        beEnabled
+                                          ? 'bg-zinc-900 hover:bg-zinc-800 border-amber-500/40 text-amber-300'
+                                          : 'bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-500/40 text-emerald-300'
+                                      }`}
+                                      title={
+                                        beEnabled
+                                          ? 'Dezactivează Break-Even / Profit-Lock doar pentru acest bot'
+                                          : 'Activează Break-Even / Profit-Lock pentru acest bot'
+                                      }
+                                    >
+                                      {savingProfitLockAlgoId === bot.algoId
+                                        ? '...'
+                                        : beEnabled
+                                        ? 'Dezactivează BE/Lock'
+                                        : 'Activează BE/Lock'}
+                                    </button>
+                                  )}
                                 </span>
                                 <span>
                                   SL Adaptiv:{' '}
@@ -4756,7 +4884,10 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                       <div>
                         <div className="text-zinc-200 font-semibold">Auto Break-Even &amp; Profit-Lock</div>
                         <div className="text-[10px] text-zinc-400">
-                          Armează la +{auto?.breakEvenActivatePct ?? 2.5}% net (prag +{auto?.breakEvenFloorPct ?? 0.5}%), apoi urcă liniar spre Trailing TP
+                          Armează la +{auto?.breakEvenActivatePct ?? 3.0}% net (prag +{auto?.breakEvenFloorPct ?? 1.0}%)
+                          {auto?.enableProgressiveProfitLock !== false
+                            ? `, apoi urcă spre Trailing TP (retr. min ${auto?.profitLockMinPullbackPp ?? 1.5} pp, ${auto?.profitLockConfirmations ?? 2} conf.)`
+                            : ` · Prag BE fix (+${auto?.breakEvenFloorPct ?? 1.0}%, ${auto?.profitLockConfirmations ?? 2} conf., Profit-Lock progresiv OPRIT)`}
                         </div>
                       </div>
                       <input
@@ -4771,90 +4902,165 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                         className="accent-cyan-400 w-4 h-4 cursor-pointer"
                       />
                     </label>
-                    <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-zinc-800/80 text-[10px] font-mono">
-                      <label className="flex items-center gap-1 bg-zinc-950 border border-zinc-800 rounded px-1.5 py-0.5">
-                        <span className="text-zinc-400">Armare +%</span>
-                        <input
-                          type="number"
-                          step="0.1"
-                          min={0.5}
-                          max={50}
-                          value={beActivateInput}
-                          onChange={(e) => setBeActivateInput(e.target.value)}
-                          className="w-11 bg-transparent text-cyan-300 font-bold text-right focus:outline-none"
-                        />
-                      </label>
-                      <label className="flex items-center gap-1 bg-zinc-950 border border-zinc-800 rounded px-1.5 py-0.5">
-                        <span className="text-zinc-400">Prag +%</span>
-                        <input
-                          type="number"
-                          step="0.1"
-                          min={0.1}
-                          max={49.9}
-                          value={beFloorInput}
-                          onChange={(e) => setBeFloorInput(e.target.value)}
-                          className="w-11 bg-transparent text-emerald-300 font-bold text-right focus:outline-none"
-                        />
-                      </label>
-                      <button
-                        type="button"
+                    <label className="flex items-center justify-between gap-2 pt-1 border-t border-zinc-800/80 text-[10px] cursor-pointer">
+                      <span className="text-zinc-300">
+                        Profit-Lock Progresiv <span className="text-zinc-500">(urcă pragul spre Peak; OFF = doar prag BE fix)</span>
+                      </span>
+                      <input
+                        type="checkbox"
+                        checked={auto?.enableProgressiveProfitLock !== false}
                         disabled={isSavingConfig}
-                        onClick={() => {
-                          const act = Number(beActivateInput);
-                          const flr = Number(beFloorInput);
-                          if (!Number.isFinite(act) || act < 0.5 || act > 50) {
-                            onNotify({ type: 'error', text: 'Pragul de armare Break-Even trebuie să fie între 0.5% și 50%.' });
-                            return;
-                          }
-                          if (!Number.isFinite(flr) || flr < 0.1 || flr >= act) {
-                            onNotify({
-                              type: 'error',
-                              text: `Pragul minim protejat trebuie să fie ≥ 0.1% și strict sub armare (${act}%).`,
-                            });
-                            return;
-                          }
+                        onChange={(e) =>
                           void handleUpdateConfig({
-                            autoManagement: {
-                              breakEvenActivatePct: Number(act.toFixed(2)),
-                              breakEvenFloorPct: Number(flr.toFixed(2)),
-                            },
+                            autoManagement: { enableProgressiveProfitLock: e.target.checked },
+                          })
+                        }
+                        className="accent-emerald-400 w-3.5 h-3.5 cursor-pointer"
+                      />
+                    </label>
+                    {(() => {
+                      const saveBreakEvenAndProfitLock = () => {
+                        const act = Number(beActivateInput);
+                        const flr = Number(beFloorInput);
+                        const minPb = Number(beMinPullbackInput);
+                        const confs = Math.round(Number(beConfirmationsInput));
+                        if (!Number.isFinite(act) || act < 0.5 || act > 50) {
+                          onNotify({ type: 'error', text: 'Pragul de armare Break-Even trebuie să fie între 0.5% și 50%.' });
+                          return;
+                        }
+                        if (!Number.isFinite(flr) || flr < 0.1 || flr >= act) {
+                          onNotify({
+                            type: 'error',
+                            text: `Pragul minim protejat trebuie să fie ≥ 0.1% și strict sub armare (${act}%).`,
                           });
-                        }}
-                        className="px-2 py-0.5 rounded bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 text-cyan-200 font-bold cursor-pointer disabled:opacity-40"
-                      >
-                        Salvează
-                      </button>
-                      <span className="text-zinc-600">|</span>
-                      {[
-                        { act: 1.5, flr: 0.3 },
-                        { act: 2.0, flr: 0.4 },
-                        { act: 2.5, flr: 0.5 },
-                      ].map((preset) => (
-                        <button
-                          key={preset.act}
-                          type="button"
-                          disabled={isSavingConfig}
-                          onClick={() => {
-                            setBeActivateInput(String(preset.act));
-                            setBeFloorInput(String(preset.flr));
-                            void handleUpdateConfig({
-                              autoManagement: {
-                                breakEvenActivatePct: preset.act,
-                                breakEvenFloorPct: preset.flr,
-                              },
-                            });
-                          }}
-                          className={`px-1.5 py-0.5 rounded border cursor-pointer disabled:opacity-40 ${
-                            Math.abs((auto?.breakEvenActivatePct ?? 2.5) - preset.act) < 0.01
-                              ? 'bg-cyan-500/20 border-cyan-500/50 text-cyan-200 font-bold'
-                              : 'bg-zinc-950 hover:bg-zinc-900 border-zinc-800 text-zinc-400'
-                          }`}
-                          title={`Armare +${preset.act}% net -> protejează +${preset.flr}%`}
-                        >
-                          {preset.act}%
-                        </button>
-                      ))}
-                    </div>
+                          return;
+                        }
+                        if (!Number.isFinite(minPb) || minPb < 0 || minPb > 10) {
+                          onNotify({ type: 'error', text: 'Retragerea minimă (pp) trebuie să fie între 0 și 10.' });
+                          return;
+                        }
+                        if (!Number.isFinite(confs) || confs < 1 || confs > 5) {
+                          onNotify({ type: 'error', text: 'Numărul de confirmări trebuie să fie între 1 și 5.' });
+                          return;
+                        }
+                        void handleUpdateConfig({
+                          autoManagement: {
+                            breakEvenActivatePct: Number(act.toFixed(2)),
+                            breakEvenFloorPct: Number(flr.toFixed(2)),
+                            profitLockMinPullbackPp: Number(minPb.toFixed(2)),
+                            profitLockConfirmations: confs,
+                          },
+                        });
+                      };
+                      return (
+                        <div className="space-y-1.5 pt-1 border-t border-zinc-800/80 text-[10px] font-mono">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <label className="flex items-center gap-1 bg-zinc-950 border border-zinc-800 rounded px-1.5 py-0.5">
+                              <span className="text-zinc-400">Armare +%</span>
+                              <input
+                                type="number"
+                                step="0.1"
+                                min={0.5}
+                                max={50}
+                                value={beActivateInput}
+                                onChange={(e) => setBeActivateInput(e.target.value)}
+                                className="w-11 bg-transparent text-cyan-300 font-bold text-right focus:outline-none"
+                              />
+                            </label>
+                            <label className="flex items-center gap-1 bg-zinc-950 border border-zinc-800 rounded px-1.5 py-0.5">
+                              <span className="text-zinc-400">Prag +%</span>
+                              <input
+                                type="number"
+                                step="0.1"
+                                min={0.1}
+                                max={49.9}
+                                value={beFloorInput}
+                                onChange={(e) => setBeFloorInput(e.target.value)}
+                                className="w-11 bg-transparent text-emerald-300 font-bold text-right focus:outline-none"
+                              />
+                            </label>
+                            <label
+                              className={`flex items-center gap-1 bg-zinc-950 border border-zinc-800 rounded px-1.5 py-0.5 ${
+                                auto?.enableProgressiveProfitLock === false ? 'opacity-45' : ''
+                              }`}
+                              title="Distanța minimă față de Peak în modul normal (pp) ca Profit-Lock să nu scoată botul pe zgomotul din bandă"
+                            >
+                              <span className="text-zinc-400">Retr. min pp</span>
+                              <input
+                                type="number"
+                                step="0.1"
+                                min={0}
+                                max={10}
+                                value={beMinPullbackInput}
+                                onChange={(e) => setBeMinPullbackInput(e.target.value)}
+                                className="w-10 bg-transparent text-amber-300 font-bold text-right focus:outline-none"
+                              />
+                            </label>
+                            <label
+                              className="flex items-center gap-1 bg-zinc-950 border border-zinc-800 rounded px-1.5 py-0.5"
+                              title="Confirmări consecutive sub prag în modul normal înainte de închidere (1–5)"
+                            >
+                              <span className="text-zinc-400">Conf.</span>
+                              <input
+                                type="number"
+                                step="1"
+                                min={1}
+                                max={5}
+                                value={beConfirmationsInput}
+                                onChange={(e) => setBeConfirmationsInput(e.target.value)}
+                                className="w-8 bg-transparent text-zinc-200 font-bold text-right focus:outline-none"
+                              />
+                            </label>
+                            <button
+                              type="button"
+                              disabled={isSavingConfig}
+                              onClick={saveBreakEvenAndProfitLock}
+                              className="px-2 py-0.5 rounded bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 text-cyan-200 font-bold cursor-pointer disabled:opacity-40"
+                            >
+                              Salvează
+                            </button>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-zinc-500">Preseturi:</span>
+                            {[
+                              { label: '1.5%', act: 1.5, flr: 0.3, minPb: 1.0, confs: 2 },
+                              { label: '2%', act: 2.0, flr: 0.5, minPb: 1.2, confs: 2 },
+                              { label: '2.5%', act: 2.5, flr: 0.8, minPb: 1.2, confs: 2 },
+                              { label: '3.0% Optim', act: 3.0, flr: 1.0, minPb: 1.5, confs: 2 },
+                            ].map((preset) => (
+                              <button
+                                key={preset.act}
+                                type="button"
+                                disabled={isSavingConfig}
+                                onClick={() => {
+                                  setBeActivateInput(String(preset.act));
+                                  setBeFloorInput(String(preset.flr));
+                                  setBeMinPullbackInput(String(preset.minPb));
+                                  setBeConfirmationsInput(String(preset.confs));
+                                  void handleUpdateConfig({
+                                    autoManagement: {
+                                      breakEvenActivatePct: preset.act,
+                                      breakEvenFloorPct: preset.flr,
+                                      profitLockMinPullbackPp: preset.minPb,
+                                      profitLockConfirmations: preset.confs,
+                                    },
+                                  });
+                                }}
+                                className={`px-1.5 py-0.5 rounded border cursor-pointer disabled:opacity-40 ${
+                                  Math.abs((auto?.breakEvenActivatePct ?? 3.0) - preset.act) < 0.01 &&
+                                  Math.abs((auto?.breakEvenFloorPct ?? 1.0) - preset.flr) < 0.01
+                                    ? 'bg-cyan-500/20 border-cyan-500/50 text-cyan-200 font-bold'
+                                    : 'bg-zinc-950 hover:bg-zinc-900 border-zinc-800 text-zinc-400'
+                                }`}
+                                title={`Armare +${preset.act}% net -> prag +${preset.flr}% (retr. min ${preset.minPb} pp, ${preset.confs} conf.)`}
+                              >
+                                {preset.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      );
+                    })()}
                   </div>
 
                   <div className="bg-black/60 border border-zinc-800 rounded px-3 py-2 space-y-2">

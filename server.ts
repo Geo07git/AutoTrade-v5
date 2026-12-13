@@ -2116,6 +2116,9 @@ async function startServer() {
         if (typeof a.autoBreakEvenLock === 'boolean') cleanAuto.autoBreakEvenLock = a.autoBreakEvenLock;
         if (a.breakEvenActivatePct !== undefined) cleanAuto.breakEvenActivatePct = Number(a.breakEvenActivatePct);
         if (a.breakEvenFloorPct !== undefined) cleanAuto.breakEvenFloorPct = Number(a.breakEvenFloorPct);
+        if (typeof a.enableProgressiveProfitLock === 'boolean') cleanAuto.enableProgressiveProfitLock = a.enableProgressiveProfitLock;
+        if (a.profitLockMinPullbackPp !== undefined) cleanAuto.profitLockMinPullbackPp = Number(a.profitLockMinPullbackPp);
+        if (a.profitLockConfirmations !== undefined) cleanAuto.profitLockConfirmations = Number(a.profitLockConfirmations);
         if (typeof a.autoTightenSlOnRisk === 'boolean') cleanAuto.autoTightenSlOnRisk = a.autoTightenSlOnRisk;
         if (a.adaptiveTightSlPct !== undefined) cleanAuto.adaptiveTightSlPct = Number(a.adaptiveTightSlPct);
         if (typeof a.autoExitOnCriticalIpi === 'boolean') cleanAuto.autoExitOnCriticalIpi = a.autoExitOnCriticalIpi;
@@ -2225,6 +2228,50 @@ async function startServer() {
       res.status(500).json({
         success: false,
         error: err?.message || 'Eroare la configurarea Trailing TP pentru botul X-PERP.',
+      });
+    }
+  });
+
+  app.post('/api/bot/btc-signals/profit-lock', requireControlAuth, async (req, res) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const asset = parseXPerpAsset(body.asset ?? req.query.asset);
+      const algoId = String(body.algoId || '').trim();
+      if (!/^\d{4,32}$/.test(algoId)) {
+        return res.status(400).json({
+          success: false,
+          error: 'Bot ID invalid pentru Profit-Lock (algoId numeric așteptat).',
+        });
+      }
+      if (typeof body.enabled !== 'boolean') {
+        return res.status(400).json({
+          success: false,
+          error: 'Parametrul enabled (boolean) este obligatoriu.',
+        });
+      }
+
+      const result = tradeBot.configureXPerpProfitLock({
+        asset,
+        algoId,
+        enabled: body.enabled,
+      });
+      const appStatus = tradeBot.getStatus();
+      const payload = {
+        ...result,
+        asset,
+        summaries: tradeBot.getXPerpSummaries(),
+        ...tradeBot.getXPerpRankingOverview(),
+        executionMode: appStatus.executionMode,
+        killSwitchEngaged: Boolean(appStatus.config?.killSwitchEngaged),
+      };
+      if (!result.success) {
+        return res.status(400).json(payload);
+      }
+      res.json(payload);
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Eroare la configurarea Profit-Lock pentru botul X-PERP.',
       });
     }
   });
