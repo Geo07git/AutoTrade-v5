@@ -25,6 +25,7 @@ import {
 } from '../../../shared/types';
 
 export interface InventoryMarketContext {
+  contextInstId?: string | null;
   adx1h?: number | null;
   liveDirectionalBias?: number | null;
   orderBookImbalance?: number | null;
@@ -186,6 +187,15 @@ export function evaluateNativeBotInventoryAdvisory(params: {
   advisory: XPerpInventoryAdvisory;
   nextState: XPerpInventoryAdvisoryState;
   shouldAlertTelegram: boolean;
+  snapshotMetrics: {
+    rawIpi: number;
+    nearSlTrigger: boolean;
+    nearLiq: boolean;
+    vDecay: number;
+    aAdv: number;
+    eErosion: number;
+    dataIncomplete: boolean;
+  };
 } {
   const { bot, market = {}, prevState, nowMs = Date.now() } = params;
   const marginUSD = Math.max(1, bot.investedMarginUSD || 0);
@@ -224,14 +234,18 @@ export function evaluateNativeBotInventoryAdvisory(params: {
   }
   const trimmedSamples = samples.slice(-IA_ASG_THRESHOLDS.maxHistorySamples);
 
-  // 2. Inventory Saturation rho
+  // 2. Inventory Saturation rho (never fabricate heuristic or unverified saturation)
   const hasExactPositions =
     bot.exactNotionalUSD !== undefined &&
     Number.isFinite(bot.exactNotionalUSD) &&
     bot.exactNotionalUSD >= 0 &&
     bot.investedMarginUSD > 0 &&
     bot.lever > 0;
-  const hasActualLev = bot.actualLever !== undefined && bot.actualLever >= 0 && bot.lever > 0;
+  const hasActualLev =
+    bot.actualLever !== undefined &&
+    Number.isFinite(bot.actualLever) &&
+    bot.actualLever >= 0 &&
+    bot.lever > 0;
   const rhoLev = hasActualLev ? clamp((bot.actualLever as number) / Math.max(1, bot.lever), 0, 1.5) : null;
   const hasMarginBreakdown =
     bot.investedMarginUSD > 0 && (bot.ordFrozenUSD !== undefined || bot.availEqUSD !== undefined);
@@ -243,7 +257,7 @@ export function evaluateNativeBotInventoryAdvisory(params: {
       )
     : null;
 
-  let rho: number;
+  let rho: number | null;
   let estimationMode: XPerpInventoryAdvisory['estimationMode'];
   if (hasExactPositions) {
     rho = clamp((bot.exactNotionalUSD as number) / (bot.investedMarginUSD * Math.max(1, bot.lever)), 0, 1.5);
@@ -254,20 +268,18 @@ export function evaluateNativeBotInventoryAdvisory(params: {
   } else if (rhoLev !== null) {
     rho = rhoLev;
     estimationMode = 'LEVER_AND_MARGIN';
-  } else if (rhoEq !== null) {
-    rho = rhoEq;
-    estimationMode = 'MARGIN_FALLBACK';
   } else {
-    rho = clamp(Math.abs(bot.floatProfitUSD) / Math.max(1, marginUSD * 0.04), 0, 0.9);
-    estimationMode = 'FLOAT_HEURISTIC';
+    rho = null;
+    estimationMode = 'DATA_UNAVAILABLE';
   }
 
-  const inventorySaturationPct = round1(rho * 100);
+  const dataIncomplete = estimationMode === 'DATA_UNAVAILABLE';
+  const inventorySaturationPct = rho !== null ? round1(rho * 100) : null;
   const estimatedNotionalUSD = hasExactPositions
     ? round2(bot.exactNotionalUSD as number)
-    : bot.actualLever !== undefined && bot.investedMarginUSD > 0
+    : rhoLev !== null && bot.actualLever !== undefined && bot.investedMarginUSD > 0
     ? round2(bot.actualLever * bot.investedMarginUSD)
-    : round2(rho * Math.max(1, bot.lever) * bot.investedMarginUSD);
+    : null;
 
   // 3. Unpaired PnL Velocity (% margin / hour) with minimum 10-min smoothing denominator
   const velRef = findReferenceSample(
@@ -359,7 +371,10 @@ export function evaluateNativeBotInventoryAdvisory(params: {
   const adverseDirectionalPressure = round1(aAdv * 100);
   const isCounterTrendAccumulation =
     Boolean(bot.isCounterTrendShift) ||
-    (opposingBias >= 1.2 && (adx1h ?? 0) >= 20 && (rho >= 0.45 || unpairedVelocityPctPerHour <= -1.0));
+    (!dataIncomplete &&
+      opposingBias >= 1.2 &&
+      (adx1h ?? 0) >= 20 &&
+      ((rho !== null && rho >= 0.45) || unpairedVelocityPctPerHour <= -1.0));
 
   // 6. Liquidation Distance, Funding Drag, ATR Volatility Risk
   const liqDistancePct =
@@ -385,7 +400,7 @@ export function evaluateNativeBotInventoryAdvisory(params: {
   );
 
   // 7. Composite Inventory Pressure Index (IPI 0..100)
-  const sInv = clamp((rho - 0.15) / 0.85, 0, 1);
+  const sInv = rho !== null ? clamp((rho - 0.15) / 0.85, 0, 1) : null;
   const floatLossDepthRatio =
     bot.floatProfitUSD < 0 ? clamp(Math.abs(bot.floatProfitUSD) / (0.015 * marginUSD), 0.25, 1.0) : 0.25;
   const vDecay = clamp((-unpairedVelocityPctPerHour / 4.0) * floatLossDepthRatio, 0, 1);
@@ -397,20 +412,26 @@ export function evaluateNativeBotInventoryAdvisory(params: {
     eErosion = clamp(marginalErosion * cumulWeight, 0, 1);
   }
 
-  let rawIpi = 100 * clamp(0.28 * sInv + 0.30 * vDecay + 0.24 * aAdv + 0.18 * eErosion, 0, 1);
+  let rawIpi = dataIncomplete
+    ? 0
+    : 100 * clamp(0.28 * (sInv ?? 0) + 0.30 * vDecay + 0.24 * aAdv + 0.18 * eErosion, 0, 1);
 
-  const slTargetPct = bot.slMarginPct ?? 2.5;
-  const nearSlTrigger = slTargetPct > 0 && bot.totalPnlPct <= -0.80 * slTargetPct;
-  const nearLiq = liqDistancePct !== null && liqDistancePct < 8;
+  const slTargetPct =
+    bot.slMarginPct !== undefined && Number.isFinite(bot.slMarginPct) && bot.slMarginPct > 0
+      ? bot.slMarginPct
+      : null;
+  const nearSlTrigger = !dataIncomplete && slTargetPct !== null && bot.totalPnlPct <= -0.80 * slTargetPct;
+  const nearLiq = !dataIncomplete && liqDistancePct !== null && liqDistancePct < 8;
   if (nearLiq || nearSlTrigger) {
     rawIpi = Math.max(rawIpi, 85);
   }
-  const ipi = round1(rawIpi);
+  const rawIpiRounded = round1(rawIpi);
+  const ipi = dataIncomplete ? prevState?.lastIpi ?? 0 : rawIpiRounded;
 
   // 8. Identify Dominant Risk Driver
   const trendDriverScore = clamp(trendComponent / 0.45 + (bot.isCounterTrendShift ? 0.25 : 0), 0, 1);
   const overexposureDriverScore = clamp(
-    (rho >= 0.7 ? (rho - 0.4) / 0.6 : 0) + (nearLiq ? 0.5 : 0),
+    (rho !== null && rho >= 0.7 ? (rho - 0.4) / 0.6 : 0) + (nearLiq ? 0.5 : 0),
     0,
     1
   );
@@ -421,7 +442,7 @@ export function evaluateNativeBotInventoryAdvisory(params: {
   );
 
   let dominantRiskDriver: XPerpInventoryRiskDriver = 'NONE';
-  if (ipi >= 25 || nearLiq || nearSlTrigger) {
+  if (!dataIncomplete && (ipi >= 25 || nearLiq || nearSlTrigger)) {
     const candidates: Array<{ k: XPerpInventoryRiskDriver; score: number }> = [
       { k: 'TREND', score: trendDriverScore },
       { k: 'OVEREXPOSURE', score: overexposureDriverScore },
@@ -457,7 +478,12 @@ export function evaluateNativeBotInventoryAdvisory(params: {
     ((bot.counterTrendGrids ?? bot.rangeShiftGrids ?? bot.rangeShiftCount ?? 0) >= 1.85 ||
       (bot.rangeShiftCount ?? 0) >= 2);
   let targetAction: XPerpInventoryAction = 'KEEP RUNNING';
-  if (ipi >= IA_ASG_THRESHOLDS.criticalIpi || nearLiq || nearSlTrigger) {
+  if (dataIncomplete) {
+    targetAction =
+      prevState?.currentAction && prevState.currentAction !== 'CRITICAL — REVIEW EXIT'
+        ? prevState.currentAction
+        : 'KEEP RUNNING';
+  } else if (ipi >= IA_ASG_THRESHOLDS.criticalIpi || nearLiq || nearSlTrigger) {
     targetAction = 'CRITICAL — REVIEW EXIT';
   } else if (
     hasRealAdverseStress &&
@@ -483,7 +509,14 @@ export function evaluateNativeBotInventoryAdvisory(params: {
   let pendingAction: XPerpInventoryAction | undefined;
   let pendingCount = 0;
 
-  if (prevState) {
+  if (dataIncomplete) {
+    resolvedAction =
+      prevState?.currentAction && prevState.currentAction !== 'CRITICAL — REVIEW EXIT'
+        ? prevState.currentAction
+        : 'KEEP RUNNING';
+    pendingAction = undefined;
+    pendingCount = 0;
+  } else if (prevState) {
     const prevAction = prevState.currentAction;
     const prevSev = ACTION_SEVERITY[prevAction];
     const targetSev = ACTION_SEVERITY[targetAction];
@@ -491,17 +524,26 @@ export function evaluateNativeBotInventoryAdvisory(params: {
     if (targetSev === prevSev) {
       resolvedAction = prevAction;
     } else if (targetSev > prevSev) {
-      // Escalation
-      if (targetAction === 'CRITICAL — REVIEW EXIT' || ipi >= IA_ASG_THRESHOLDS.fastTrackIpi) {
+      // Escalation: CRITICAL requires 2 confirmations unless nearLiq or explicit nearSlTrigger is verified
+      const allowImmediateCritical =
+        targetAction === 'CRITICAL — REVIEW EXIT' && (nearLiq || nearSlTrigger);
+      if (allowImmediateCritical) {
         resolvedAction = targetAction;
       } else if (targetAction === 'WATCH INVENTORY') {
+        resolvedAction = targetAction;
+      } else if (targetAction !== 'CRITICAL — REVIEW EXIT' && ipi >= IA_ASG_THRESHOLDS.fastTrackIpi) {
         resolvedAction = targetAction;
       } else {
         const nextPending = prevState.pendingAction === targetAction ? prevState.pendingCount + 1 : 1;
         if (nextPending >= IA_ASG_THRESHOLDS.escalationConfirmations) {
           resolvedAction = targetAction;
         } else {
-          resolvedAction = prevAction;
+          resolvedAction =
+            targetAction === 'CRITICAL — REVIEW EXIT' &&
+            ipi >= IA_ASG_THRESHOLDS.fastTrackIpi &&
+            prevSev < ACTION_SEVERITY['PREPARE MANUAL RECENTERING']
+              ? 'PREPARE MANUAL RECENTERING'
+              : prevAction;
           pendingAction = targetAction;
           pendingCount = nextPending;
         }
@@ -531,30 +573,44 @@ export function evaluateNativeBotInventoryAdvisory(params: {
         resolvedAction = prevAction;
       }
     }
+  } else if (
+    targetAction === 'CRITICAL — REVIEW EXIT' &&
+    !(nearLiq && estimationMode === 'EXACT_OKX_POSITIONS')
+  ) {
+    resolvedAction = ipi >= IA_ASG_THRESHOLDS.fastTrackIpi ? 'PREPARE MANUAL RECENTERING' : 'WATCH INVENTORY';
+    pendingAction = 'CRITICAL — REVIEW EXIT';
+    pendingCount = 1;
   }
 
   // 11. Human-readable concise reason in Romanian
+  const satLabel = inventorySaturationPct !== null ? `${inventorySaturationPct}%` : 'indisponibilă';
   let reason: string;
-  if (resolvedAction === 'CRITICAL — REVIEW EXIT') {
-    reason = `Presiune critică de inventar (IPI ${ipi}, saturație ${inventorySaturationPct}%, viteză ${unpairedVelocityPctPerHour.toFixed(1)}%/h${liqDistancePct !== null ? `, liq ${liqDistancePct}%` : ''}) — verifică urgent închiderea sau reducerea expunerii.`;
+  if (dataIncomplete) {
+    reason =
+      'Date de poziție/inventar indisponibile temporar (DATA_UNAVAILABLE) — evaluarea critică IA-ASG este suspendată până la recepționarea telemetriei complete.';
+  } else if (resolvedAction === 'CRITICAL — REVIEW EXIT') {
+    reason = `Presiune critică de inventar (IPI ${ipi}, saturație ${satLabel}, viteză ${unpairedVelocityPctPerHour.toFixed(1)}%/h${liqDistancePct !== null ? `, liq ${liqDistancePct}%` : ''}) — verifică urgent închiderea sau reducerea expunerii.`;
   } else if (resolvedAction === 'PREPARE MANUAL RECENTERING') {
     reason = pullbackReadyForRecenter
       ? `Unpaired PnL se deteriorează mai rapid decât Grid Profit (η=${netGridEfficiency.toFixed(2)}, ${unpairedVelocityPctPerHour.toFixed(1)}%/h) și apare micro-retragere — pregătește recentraj manual pe revenire.`
       : `Acumulare neîmperecheată disproporționată (IPI ${ipi}, η=${netGridEfficiency.toFixed(2)}, ${unpairedVelocityPctPerHour.toFixed(1)}%/h) — nu retrage profit și pregătește recentraj la primul pullback.`;
   } else if (resolvedAction === 'STOP TRAILING / REVIEW') {
     reason = bot.isCounterTrendShift
-      ? `Trailing contra-trend detectat cu inventar ${inferredInventorySide} (${inventorySaturationPct}% saturație) — dezactivează Trailing advers în OKX și revizuiește expunerea.`
+      ? `Trailing contra-trend detectat cu inventar ${inferredInventorySide} (${satLabel} saturație) — dezactivează Trailing advers în OKX și revizuiește expunerea.`
       : `Presiune direcțională adversă (${adverseDirectionalPressure}%, risc ${dominantRiskDriver}) — evită extinderea grilelor împotriva trendului.`;
   } else if (resolvedAction === 'WATCH INVENTORY') {
     reason = `Inventar ${inferredInventorySide} în monitorizare (IPI ${ipi}, viteză ${unpairedVelocityPctPerHour.toFixed(1)}%/h, η=${netGridEfficiency.toFixed(2)}) — păstrează Grid Profit ca tampon de marjă.`;
   } else {
-    reason = `Eficiență echilibrată (IPI ${ipi}, η=${netGridEfficiency.toFixed(2)}, saturație ${inventorySaturationPct}%) — botul operează normal.`;
+    reason = `Eficiență echilibrată (IPI ${ipi}, η=${netGridEfficiency.toFixed(2)}, saturație ${satLabel}) — botul operează normal.`;
   }
 
-  const shouldAlertTelegram = shouldDispatchInventoryRiskTelegram(prevState, resolvedAction, nowMs);
+  const shouldAlertTelegram = dataIncomplete
+    ? false
+    : shouldDispatchInventoryRiskTelegram(prevState, resolvedAction, nowMs);
 
   const advisory: XPerpInventoryAdvisory = {
     ipi,
+    rawIpi: rawIpiRounded,
     action: resolvedAction,
     dominantRiskDriver,
     inferredInventorySide,
@@ -568,9 +624,12 @@ export function evaluateNativeBotInventoryAdvisory(params: {
     isCounterTrendAccumulation,
     pullbackReadyForRecenter,
     estimationMode,
+    dataIncomplete,
+    nearSlTrigger,
+    marketContextInstId: market.contextInstId ?? null,
     reason,
     factorBreakdown: {
-      saturation: round1(sInv * 100),
+      saturation: sInv !== null ? round1(sInv * 100) : null,
       velocity: round1(vDecay * 100),
       adverseRegime: round1(aAdv * 100),
       erosion: round1(eErosion * 100),
@@ -586,7 +645,21 @@ export function evaluateNativeBotInventoryAdvisory(params: {
     lastAlertAction: shouldAlertTelegram ? resolvedAction : prevState?.lastAlertAction,
     lastAlertAt: shouldAlertTelegram ? nowMs : prevState?.lastAlertAt,
     lastIpi: ipi,
+    auditSnapshots: prevState?.auditSnapshots,
   };
 
-  return { advisory, nextState, shouldAlertTelegram };
+  return {
+    advisory,
+    nextState,
+    shouldAlertTelegram,
+    snapshotMetrics: {
+      rawIpi: rawIpiRounded,
+      nearSlTrigger,
+      nearLiq,
+      vDecay: round2(vDecay),
+      aAdv: round2(aAdv),
+      eErosion: round2(eErosion),
+      dataIncomplete,
+    },
+  };
 }

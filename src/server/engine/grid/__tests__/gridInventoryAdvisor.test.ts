@@ -602,6 +602,144 @@ test('EXACT_OKX_POSITIONS: prioritizes OKX grid/positions notional and exactPosC
   eq(res.advisory.inferredInventorySide, 'SHORT', 'preserves SHORT inferred side on neutral bot');
 });
 
+test('NES counterfactual: 480 NES SHORT, rho 14.47%, PnL -3.27%, SL 5%, INSIDE -> no CRITICAL', () => {
+  const nesBot = makeBot({
+    algoId: '4184838770501582848',
+    instId: 'NES-USD_UM_XPERP-310627',
+    direction: 'short',
+    currentPx: 0.1085,
+    openPx: 0.1073,
+    liqPx: 0.198,
+    minPx: 0.08,
+    maxPx: 0.12,
+    gridNum: 40,
+    lever: 8,
+    actualLever: 1.16,
+    investedMarginUSD: 45.07,
+    availEqUSD: 19.36,
+    ordFrozenUSD: 18.0,
+    exactPosContracts: -480,
+    exactNotionalUSD: 52.176,
+    gridProfitUSD: 1.6104,
+    floatProfitUSD: -3.1606,
+    totalPnlUSD: -1.474,
+    totalPnlPct: -3.27,
+    slMarginPct: 5,
+    tpMarginPct: 27,
+    limitStatus: 'INSIDE',
+    bandPositionPct: 71.3,
+  });
+
+  let state: XPerpInventoryAdvisoryState | undefined;
+  for (let i = 0; i < 3; i++) {
+    const ev = evaluateNativeBotInventoryAdvisory({
+      bot: nesBot,
+      market: { adx1h: 19.8, liveDirectionalBias: 1.5, orderBookImbalance: 0.1, atr1hPct: 1.2 },
+      prevState: state,
+      nowMs: 1_765_726_800_000 + i * 30_000,
+    });
+    state = ev.nextState;
+    ok(
+      (ev.advisory.inventorySaturationPct ?? 99) < 15,
+      `NES saturation stays ~14.47% (got ${ev.advisory.inventorySaturationPct}%)`
+    );
+    eq(ev.advisory.nearSlTrigger, false, 'SL 5% does not near-trigger at -3.27%');
+    ok(ev.advisory.ipi < 80, `NES max IPI cannot reach 80 critical (got ${ev.advisory.ipi})`);
+    ok(
+      ev.advisory.action !== 'CRITICAL — REVIEW EXIT',
+      `NES in-band bot must NEVER trigger CRITICAL — REVIEW EXIT (got ${ev.advisory.action})`
+    );
+  }
+});
+
+test('missing OKX position and actualLever yields DATA_UNAVAILABLE without artificial CRITICAL', () => {
+  const missingPosBot = makeBot({
+    algoId: 'MISSING_POS_1',
+    direction: 'short',
+    actualLever: undefined,
+    exactPosContracts: undefined,
+    exactNotionalUSD: undefined,
+    availEqUSD: undefined,
+    ordFrozenUSD: undefined,
+    floatProfitUSD: -3.5,
+    totalPnlUSD: -3.0,
+    totalPnlPct: -3.0,
+    slMarginPct: 5,
+    liqPx: undefined,
+  });
+
+  const res = evaluateNativeBotInventoryAdvisory({
+    bot: missingPosBot,
+    market: { adx1h: 35, liveDirectionalBias: 3.0, rapidRpiWithdrawal: true },
+    nowMs: 1_700_000_000_000,
+  });
+
+  eq(res.advisory.estimationMode, 'DATA_UNAVAILABLE', 'uses DATA_UNAVAILABLE when exactPos/actualLever missing');
+  eq(res.advisory.dataIncomplete, true, 'marks advisory dataIncomplete=true');
+  eq(res.advisory.inventorySaturationPct, null, 'saturation must be null, never 0 or heuristic');
+  eq(res.advisory.estimatedNotionalUSD, null, 'notional must be null when data unavailable');
+  eq(res.advisory.factorBreakdown.saturation, null, 'factorBreakdown.saturation must be null');
+  ok(res.advisory.action !== 'CRITICAL — REVIEW EXIT', 'DATA_UNAVAILABLE never triggers CRITICAL');
+  eq(res.shouldAlertTelegram, false, 'DATA_UNAVAILABLE suppresses inventory Telegram alerts');
+});
+
+test('missing slMarginPct removes 2.5% fallback and prevents false nearSlTrigger', () => {
+  const noSlBot = makeBot({
+    algoId: 'NO_SL_1',
+    direction: 'short',
+    investedMarginUSD: 100,
+    lever: 5,
+    actualLever: 0.75,
+    exactPosContracts: -1.5,
+    exactNotionalUSD: 75,
+    slMarginPct: undefined,
+    slRatio: undefined,
+    floatProfitUSD: -2.2,
+    totalPnlUSD: -2.2,
+    totalPnlPct: -2.2,
+    liqPx: 140000,
+  });
+
+  const res = evaluateNativeBotInventoryAdvisory({
+    bot: noSlBot,
+    market: { adx1h: 16, liveDirectionalBias: 0.2 },
+    nowMs: 1_700_000_000_000,
+  });
+
+  eq(res.advisory.nearSlTrigger, false, 'missing SL must NOT fall back to 2.5% nearSlTrigger');
+  ok(res.advisory.ipi < 80, `IPI stays below critical without false SL fallback (got ${res.advisory.ipi})`);
+  ok(res.advisory.action !== 'CRITICAL — REVIEW EXIT', 'no CRITICAL trigger without SL data');
+});
+
+test('evaluates LONG, SHORT, and NEUTRAL directions cleanly under valid telemetry', () => {
+  for (const dir of ['long', 'short', 'neutral'] as const) {
+    const bot = makeBot({
+      algoId: `DIR_${dir}`,
+      direction: dir,
+      exactPosContracts: dir === 'short' ? -2.0 : 2.0,
+      exactNotionalUSD: 200,
+      investedMarginUSD: 100,
+      lever: 5,
+      slMarginPct: 5,
+      totalPnlPct: -1.0,
+      floatProfitUSD: -1.2,
+      gridProfitUSD: 0.2,
+    });
+    const res = evaluateNativeBotInventoryAdvisory({
+      bot,
+      market: { adx1h: 20, liveDirectionalBias: dir === 'short' ? 1.0 : -1.0 },
+      nowMs: 1_700_000_000_000,
+    });
+    eq(res.advisory.estimationMode, 'EXACT_OKX_POSITIONS', `${dir}: EXACT_OKX_POSITIONS`);
+    eq(res.advisory.inventorySaturationPct, 40, `${dir}: computes 40% saturation`);
+    eq(
+      res.advisory.inferredInventorySide,
+      dir === 'short' ? 'SHORT' : 'LONG',
+      `${dir}: infers correct side`
+    );
+  }
+});
+
 const run = async (): Promise<void> => {
   let failed = 0;
   for (const t of tests) {

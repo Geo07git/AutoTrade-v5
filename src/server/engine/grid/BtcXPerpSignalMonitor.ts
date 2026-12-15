@@ -29,6 +29,7 @@ import {
   XPerpBotTypeRecommendation,
   XPerpDirectionOverrideMode,
   XPerpDirectionalGridCalculation,
+  XPerpIaAsgAuditSnapshot,
   XPerpInventoryAdvisoryState,
   XPerpLiveEligibilityStatus,
   XPerpPostMortemCheck,
@@ -3801,17 +3802,18 @@ export class BtcXPerpSignalMonitor {
         : null;
 
     const targetTpPct = tpMarginPct ?? BTC_TP_MARGIN_PCT;
-    const targetSlPct = slMarginPct ?? BTC_SL_MARGIN_PCT;
     const tpProgressPct =
       targetTpPct > 0
         ? parseFloat(Math.max(0, Math.min(100, (totalPnlPct / targetTpPct) * 100)).toFixed(1))
         : null;
     const slProgressPct =
-      targetSlPct > 0 && totalPnlPct < 0
-        ? parseFloat(
-            Math.max(0, Math.min(100, (Math.abs(totalPnlPct) / targetSlPct) * 100)).toFixed(1)
-          )
-        : 0;
+      slMarginPct && slMarginPct > 0
+        ? totalPnlPct < 0
+          ? parseFloat(
+              Math.max(0, Math.min(100, (Math.abs(totalPnlPct) / slMarginPct) * 100)).toFixed(1)
+            )
+          : 0
+        : null;
 
     const trailingState = this.state.botTrailingTpStates?.[algoId] || raw.trailingTp;
     const protectState = this.state.botAutoProtectStates?.[algoId] || raw.autoProtection;
@@ -3993,6 +3995,15 @@ export class BtcXPerpSignalMonitor {
 
     if (!bot.postMortem && archived?.postMortem) {
       bot.postMortem = { ...archived.postMortem };
+    }
+
+    if (!bot.iaAsgSnapshots || bot.iaAsgSnapshots.length === 0) {
+      const liveSnaps = this.state.inventoryAdvisoryStates?.[algoId]?.auditSnapshots;
+      if (Array.isArray(liveSnaps) && liveSnaps.length > 0) {
+        bot.iaAsgSnapshots = liveSnaps.slice(-10).map((s) => ({ ...s }));
+      } else if (Array.isArray(archived?.iaAsgSnapshots) && archived.iaAsgSnapshots.length > 0) {
+        bot.iaAsgSnapshots = archived.iaAsgSnapshots.slice(-10).map((s) => ({ ...s }));
+      }
     }
 
     if (!bot.unitEconomics) {
@@ -4233,18 +4244,26 @@ export class BtcXPerpSignalMonitor {
 
       const inventoryAlertsToSend: BtcMonitoredBot[] = [];
       for (const bot of activeBots) {
-        if (bot.state === 'running') {
+        const isFreshBot = freshTelemetryIds.has(bot.algoId);
+        if (bot.state === 'running' && isFreshBot) {
           await this.enrichBotExactOkxPositionsAndOrders(bot);
         }
         this.applyBotLimitAdvisory(bot);
         this.trackBotRangeShiftAndWithdraw(bot);
         this.enrichBotEconomicsAndContext(bot);
-        if (this.evaluateInventoryAdvisoryForBot(bot)) {
-          inventoryAlertsToSend.push(bot);
+        if (isFreshBot) {
+          if (this.evaluateInventoryAdvisoryForBot(bot)) {
+            inventoryAlertsToSend.push(bot);
+          }
+        } else {
+          const prevSnaps = this.state.inventoryAdvisoryStates?.[bot.algoId]?.auditSnapshots;
+          if (Array.isArray(prevSnaps) && prevSnaps.length > 0) {
+            bot.iaAsgSnapshots = prevSnaps.slice(-10).map((s) => ({ ...s }));
+          }
         }
         await this.autoAttachTrailingTpIfConfigured(bot);
-        await this.evaluateTrailingTpForBot(bot, freshTelemetryIds.has(bot.algoId));
-        await this.evaluateAutoProtectionForBot(bot, freshTelemetryIds.has(bot.algoId));
+        await this.evaluateTrailingTpForBot(bot, isFreshBot);
+        await this.evaluateAutoProtectionForBot(bot, isFreshBot, { allowEmergencyExit: true });
       }
 
       const mergedClosedBots = Array.from(closedMap.values())
@@ -4767,7 +4786,14 @@ export class BtcXPerpSignalMonitor {
       prevTrack.lastArbitrageAt = now;
     }
 
-    const funding8h = this.state.activeRecommendation?.indicators?.fundingRatePct ?? null;
+    const rec = this.state.activeRecommendation;
+    const fundingMatchesBot =
+      Boolean(bot.instId && rec?.instId) &&
+      (rec?.instId === bot.instId ||
+        (this.assetSpec.asset !== 'TOP_MOVER' &&
+          isXPerpInstrumentForAsset(this.assetSpec.asset, rec?.instId) &&
+          isXPerpInstrumentForAsset(this.assetSpec.asset, bot.instId)));
+    const funding8h = fundingMatchesBot ? rec?.indicators?.fundingRatePct ?? null : null;
     bot.unitEconomics = computeBotUnitEconomics({
       bot,
       stagnantSinceMs: this.state.botArbitrageTracking[bot.algoId]?.lastArbitrageAt,
@@ -4813,6 +4839,19 @@ export class BtcXPerpSignalMonitor {
       bot.postMortem = { ...postMortem };
     }
 
+    const liveSnaps = this.state.inventoryAdvisoryStates?.[bot.algoId]?.auditSnapshots;
+    const resolvedSnapshots: XPerpIaAsgAuditSnapshot[] | undefined =
+      Array.isArray(liveSnaps) && liveSnaps.length > 0
+        ? liveSnaps.slice(-10).map((s) => ({ ...s }))
+        : Array.isArray(bot.iaAsgSnapshots) && bot.iaAsgSnapshots.length > 0
+        ? bot.iaAsgSnapshots.slice(-10).map((s) => ({ ...s }))
+        : prevArchived?.iaAsgSnapshots && prevArchived.iaAsgSnapshots.length > 0
+        ? prevArchived.iaAsgSnapshots.slice(-10).map((s) => ({ ...s }))
+        : undefined;
+    if (resolvedSnapshots && (!bot.iaAsgSnapshots || bot.iaAsgSnapshots.length === 0)) {
+      bot.iaAsgSnapshots = resolvedSnapshots.map((s) => ({ ...s }));
+    }
+
     const holdHours = parseFloat(
       Math.max(0.01, ((bot.uTime || Date.now()) - (bot.cTime || bot.uTime || Date.now())) / 3_600_000).toFixed(2)
     );
@@ -4835,6 +4874,7 @@ export class BtcXPerpSignalMonitor {
       closeReasonLabel: bot.closeReasonLabel,
       entryContext: existingCtx,
       postMortem,
+      iaAsgSnapshots: resolvedSnapshots,
     };
 
     if (idx >= 0) {
@@ -4843,6 +4883,7 @@ export class BtcXPerpSignalMonitor {
         ...record,
         entryContext: this.state.attributionArchive[idx].entryContext || record.entryContext,
         postMortem: this.state.attributionArchive[idx].postMortem || record.postMortem,
+        iaAsgSnapshots: record.iaAsgSnapshots || this.state.attributionArchive[idx].iaAsgSnapshots,
       };
     } else {
       this.state.attributionArchive.push(record);
@@ -4969,12 +5010,42 @@ export class BtcXPerpSignalMonitor {
     }
   }
 
-  private buildInventoryMarketContext(): InventoryMarketContext {
+  private buildInventoryMarketContext(botInstId?: string): InventoryMarketContext {
+    const normalizedBotInst = String(botInstId || '').trim();
     const rec = this.state.activeRecommendation;
-    const ind = rec?.indicators;
+    const recInst = String(rec?.instId || '').trim();
+    const recMatchesBot = Boolean(
+      normalizedBotInst &&
+        recInst &&
+        (recInst === normalizedBotInst ||
+          (this.assetSpec.asset !== 'TOP_MOVER' &&
+            isXPerpInstrumentForAsset(this.assetSpec.asset, recInst) &&
+            isXPerpInstrumentForAsset(this.assetSpec.asset, normalizedBotInst)))
+    );
+
+    const lastRpi = this.state.lastRpiSnapshot;
+    const lastRpiInst = String(lastRpi?.instId || '').trim();
+    const rpiMatchesBot = Boolean(
+      normalizedBotInst &&
+        lastRpiInst &&
+        (lastRpiInst === normalizedBotInst ||
+          (this.assetSpec.asset !== 'TOP_MOVER' &&
+            isXPerpInstrumentForAsset(this.assetSpec.asset, lastRpiInst) &&
+            isXPerpInstrumentForAsset(this.assetSpec.asset, normalizedBotInst)))
+    );
+
+    const matchedRec = recMatchesBot ? rec : null;
+    const ind = matchedRec?.indicators;
+    const rapidRpiWithdrawal = rpiMatchesBot
+      ? Boolean(lastRpi?.rapidRpiWithdrawal)
+      : recMatchesBot
+      ? Boolean(matchedRec?.rpiSnapshot?.rapidRpiWithdrawal)
+      : false;
+
     return {
+      contextInstId: recMatchesBot ? recInst : null,
       adx1h: ind?.adx1h ?? null,
-      liveDirectionalBias: rec?.liveDirectionalBias ?? null,
+      liveDirectionalBias: matchedRec?.liveDirectionalBias ?? null,
       orderBookImbalance: ind?.orderBookImbalance ?? null,
       atr15mUSD: ind?.atr15mUSD ?? null,
       atr1hUSD: ind?.atr1hUSD ?? null,
@@ -4982,12 +5053,9 @@ export class BtcXPerpSignalMonitor {
       highVolAtrPct: this.assetSpec.highVolAtrPct,
       rsi15m: ind?.rsi15m ?? null,
       fundingRatePct: ind?.fundingRatePct ?? null,
-      rapidRpiWithdrawal: Boolean(
-        this.state.lastRpiSnapshot?.rapidRpiWithdrawal ??
-          rec?.rpiSnapshot?.rapidRpiWithdrawal
-      ),
-      marketRegime: rec?.marketRegime?.regime,
-      volatilityRegime: rec?.volatilityRegime?.regime,
+      rapidRpiWithdrawal,
+      marketRegime: matchedRec?.marketRegime?.regime,
+      volatilityRegime: matchedRec?.volatilityRegime?.regime,
     };
   }
 
@@ -4997,14 +5065,56 @@ export class BtcXPerpSignalMonitor {
     }
     if (bot.state !== 'running') return false;
     const prevState = this.state.inventoryAdvisoryStates[bot.algoId];
+    const marketCtx = this.buildInventoryMarketContext(bot.instId);
+    const nowMs = Date.now();
     const evalResult = evaluateNativeBotInventoryAdvisory({
       bot,
-      market: this.buildInventoryMarketContext(),
+      market: marketCtx,
       prevState,
-      nowMs: Date.now(),
+      nowMs,
     });
     bot.inventoryAdvisory = evalResult.advisory;
+
+    const currentConfirmations =
+      this.state.botAutoProtectStates?.[bot.algoId]?.criticalIpiConfirmations ??
+      bot.autoProtection?.criticalIpiConfirmations ??
+      0;
+    const snapshot: XPerpIaAsgAuditSnapshot = {
+      ts: nowMs,
+      instId: bot.instId,
+      totalPnlPct: bot.totalPnlPct,
+      rawIpi: evalResult.snapshotMetrics.rawIpi,
+      ipi: evalResult.advisory.ipi,
+      criticalIpiConfirmations: currentConfirmations,
+      inventorySaturationPct: evalResult.advisory.inventorySaturationPct,
+      estimatedNotionalUSD: evalResult.advisory.estimatedNotionalUSD,
+      slMarginPct:
+        bot.slMarginPct !== undefined && Number.isFinite(bot.slMarginPct) ? bot.slMarginPct : null,
+      nearSlTrigger: evalResult.snapshotMetrics.nearSlTrigger,
+      nearLiq: evalResult.snapshotMetrics.nearLiq,
+      vDecay: evalResult.snapshotMetrics.vDecay,
+      aAdv: evalResult.snapshotMetrics.aAdv,
+      eErosion: evalResult.snapshotMetrics.eErosion,
+      liqDistancePct: evalResult.advisory.liqDistancePct,
+      liqPx: bot.liqPx !== undefined && Number.isFinite(bot.liqPx) ? bot.liqPx : null,
+      availEqUSD:
+        bot.availEqUSD !== undefined && Number.isFinite(bot.availEqUSD) ? bot.availEqUSD : null,
+      exactPosContracts:
+        bot.exactPosContracts !== undefined && Number.isFinite(bot.exactPosContracts)
+          ? bot.exactPosContracts
+          : null,
+      estimationMode: evalResult.advisory.estimationMode,
+      marketContextInstId: marketCtx.contextInstId ?? null,
+      action: evalResult.advisory.action,
+      dataIncomplete: evalResult.snapshotMetrics.dataIncomplete,
+    };
+
+    const prevSnapshots = Array.isArray(prevState?.auditSnapshots) ? prevState.auditSnapshots : [];
+    const auditSnapshots = [...prevSnapshots, snapshot].slice(-10);
+    evalResult.nextState.auditSnapshots = auditSnapshots;
+
     this.state.inventoryAdvisoryStates[bot.algoId] = evalResult.nextState;
+    bot.iaAsgSnapshots = auditSnapshots.map((s) => ({ ...s }));
     return evalResult.shouldAlertTelegram;
   }
 
@@ -5014,7 +5124,7 @@ export class BtcXPerpSignalMonitor {
 
     for (const bot of botsToAlert) {
       const adv = bot.inventoryAdvisory;
-      if (!adv) continue;
+      if (!adv || adv.dataIncomplete || adv.estimationMode === 'DATA_UNAVAILABLE') continue;
       const pxDec = this.getPriceDecimals(bot.currentPx);
       const dispInst = this.getDisplayInstrument(bot.instId);
       const shortAsset = this.getShortAssetLabel(bot.instId);
@@ -5044,10 +5154,15 @@ export class BtcXPerpSignalMonitor {
           ? `⚠️ IA-ASG PREGĂTIRE RECENTRAJ — ${dispInst} (#${bot.algoId})`
           : `🛑 IA-ASG OPREȘTE TRAILING / REVIZUIRE — ${dispInst} (#${bot.algoId})`;
 
+      const satText =
+        adv.inventorySaturationPct !== null ? `${adv.inventorySaturationPct}% sat.` : 'DATA_UNAVAILABLE';
+      const notionalText =
+        adv.estimatedNotionalUSD !== null ? `~$${adv.estimatedNotionalUSD.toFixed(0)}` : 'N/A';
+
       const msg =
         `${header}\n` +
         `Bot: ${bot.direction.toUpperCase()} | Preț: $${bot.currentPx.toFixed(pxDec)} | IPI: ${adv.ipi}/100\n` +
-        `Inventar est.: ${adv.inferredInventorySide} (${adv.inventorySaturationPct}% sat. · ~$${adv.estimatedNotionalUSD.toFixed(0)})\n` +
+        `Inventar est.: ${adv.inferredInventorySide} (${satText} · ${notionalText})\n` +
         `Unpaired: ${bot.floatProfitUSD >= 0 ? '+' : ''}$${bot.floatProfitUSD.toFixed(2)} (${adv.unpairedVelocityPctPerHour >= 0 ? '+' : ''}${adv.unpairedVelocityPctPerHour.toFixed(1)}%/h) | Grid: ${bot.gridProfitUSD >= 0 ? '+' : ''}$${bot.gridProfitUSD.toFixed(2)} | η=${adv.netGridEfficiency.toFixed(2)}\n` +
         `Risc dominant: ${adv.dominantRiskDriver} · Acțiune: ${adv.action}\n` +
         `${adv.reason}`;
@@ -5182,10 +5297,55 @@ export class BtcXPerpSignalMonitor {
     }
   }
 
+  private async revalidateBotTelemetryDirectFromOkx(bot: BtcMonitoredBot): Promise<boolean> {
+    if (!bot?.algoId) return false;
+    try {
+      const details = await this.okxPort.getNativeContractGridDetails(bot.algoId, false).catch(() => null);
+      if (details) {
+        const remState = String(details.state || '').toLowerCase();
+        if (remState === 'stopped' || remState === 'no_close_position') {
+          bot.state = remState === 'no_close_position' ? 'no_close_position' : 'stopped';
+          return false;
+        }
+        const refreshed = this.mapRawBot(details, bot.currentPx || this.state.currentPrice);
+        bot.currentPx = refreshed.currentPx || bot.currentPx;
+        bot.liqPx = refreshed.liqPx ?? bot.liqPx;
+        bot.minPx = refreshed.minPx || bot.minPx;
+        bot.maxPx = refreshed.maxPx || bot.maxPx;
+        bot.actualLever = refreshed.actualLever ?? bot.actualLever;
+        bot.investedMarginUSD = refreshed.investedMarginUSD || bot.investedMarginUSD;
+        bot.availEqUSD = refreshed.availEqUSD ?? bot.availEqUSD;
+        bot.ordFrozenUSD = refreshed.ordFrozenUSD ?? bot.ordFrozenUSD;
+        bot.slRatio = refreshed.slRatio ?? bot.slRatio;
+        bot.slMarginPct = refreshed.slMarginPct ?? bot.slMarginPct;
+        bot.tpRatio = refreshed.tpRatio ?? bot.tpRatio;
+        bot.tpMarginPct = refreshed.tpMarginPct ?? bot.tpMarginPct;
+        bot.gridProfitUSD = refreshed.gridProfitUSD;
+        bot.floatProfitUSD = refreshed.floatProfitUSD;
+        bot.totalPnlUSD = refreshed.totalPnlUSD;
+        bot.totalPnlPct = refreshed.totalPnlPct;
+        bot.netRealizablePnlPct = refreshed.netRealizablePnlPct;
+        bot.slProgressPct = refreshed.slProgressPct;
+      }
+      await this.enrichBotExactOkxPositionsAndOrders(bot);
+      this.applyBotLimitAdvisory(bot);
+      this.evaluateInventoryAdvisoryForBot(bot);
+      return Boolean(
+        bot.inventoryAdvisory &&
+          !bot.inventoryAdvisory.dataIncomplete &&
+          bot.inventoryAdvisory.estimationMode === 'EXACT_OKX_POSITIONS'
+      );
+    } catch {
+      return false;
+    }
+  }
+
   private async evaluateAutoProtectionForBot(
     bot: BtcMonitoredBot,
-    freshTelemetry: boolean
+    freshTelemetry: boolean,
+    options: { allowEmergencyExit?: boolean } = {}
   ): Promise<void> {
+    const allowEmergencyExit = options.allowEmergencyExit !== false;
     const auto = sanitizeAutoManagementConfig(this.state.config.autoManagement);
     const protect = this.getOrInitAutoProtectState(bot.algoId);
     bot.autoProtection = { ...protect };
@@ -5237,7 +5397,11 @@ export class BtcXPerpSignalMonitor {
         protect.breakEvenPeakPct = nextPeak;
 
         const adverseOut = isAdverseOutOfBand(bot);
-        const curIpi = bot.inventoryAdvisory?.ipi ?? 0;
+        const curAdv = bot.inventoryAdvisory;
+        const curIpi =
+          curAdv && !curAdv.dataIncomplete && curAdv.estimationMode !== 'DATA_UNAVAILABLE'
+            ? curAdv.ipi
+            : 0;
         const isAcceleratedNow = adverseOut && curIpi >= 55;
         const trailingEnabled = Boolean(bot.trailingTp?.enabled && bot.trailingTp.status !== 'ERROR');
         const progressiveEnabled = auto.enableProgressiveProfitLock !== false;
@@ -5332,15 +5496,19 @@ export class BtcXPerpSignalMonitor {
     }
 
     const adv = bot.inventoryAdvisory;
+    const advHasValidData = Boolean(
+      adv && !adv.dataIncomplete && adv.estimationMode !== 'DATA_UNAVAILABLE'
+    );
 
-    // 2. Adaptive OKX SL Tightening on severe IA-ASG risk
+    // 2. Adaptive OKX SL Tightening on severe IA-ASG risk (requires complete advisory data)
     if (
       auto.autoTightenSlOnRisk &&
+      advHasValidData &&
       adv &&
       (adv.action === 'PREPARE MANUAL RECENTERING' || adv.action === 'CRITICAL — REVIEW EXIT') &&
       bot.totalPnlPct < 0 &&
       !protect.adaptiveSlTightened &&
-      (bot.slMarginPct ?? 99) > auto.adaptiveTightSlPct
+      (bot.slMarginPct === undefined || bot.slMarginPct > auto.adaptiveTightSlPct)
     ) {
       if (bot.totalPnlPct <= -auto.adaptiveTightSlPct) {
         const msgErr = `SL adaptiv (-${auto.adaptiveTightSlPct}%) neaplicat: pierderea curentă (${bot.totalPnlPct.toFixed(2)}%) depășește deja pragul.`;
@@ -5397,14 +5565,79 @@ export class BtcXPerpSignalMonitor {
       }
     }
 
-    // 3. Emergency Exit on persistent CRITICAL IA-ASG
-    if (auto.autoExitOnCriticalIpi && adv) {
-      if (adv.action === 'CRITICAL — REVIEW EXIT') {
+    // 3. Emergency Exit on persistent verified CRITICAL IA-ASG (never on 6s fast-check, incomplete data, or negative Unpaired PnL alone)
+    if (allowEmergencyExit && auto.autoExitOnCriticalIpi) {
+      const hasPotentialRisk = Boolean(
+        adv?.action === 'CRITICAL — REVIEW EXIT' ||
+          adv?.action === 'PREPARE MANUAL RECENTERING' ||
+          (adv?.ipi ?? 0) >= 72 ||
+          bot.totalPnlPct <= -auto.emergencyMinLossPct
+      );
+      const needsDirectRevalidation =
+        hasPotentialRisk &&
+        (!adv ||
+          adv.dataIncomplete ||
+          adv.estimationMode !== 'EXACT_OKX_POSITIONS' ||
+          bot.liqPx === undefined ||
+          bot.slMarginPct === undefined);
+      if (needsDirectRevalidation) {
+        await this.revalidateBotTelemetryDirectFromOkx(bot);
+      }
+
+      if (bot.state !== 'running') {
+        protect.criticalIpiConfirmations = 0;
+        bot.autoProtection = { ...protect };
+        return;
+      }
+
+      const latestAdv = bot.inventoryAdvisory;
+      const hasVerifiedExactPosition = Boolean(
+        latestAdv &&
+          !latestAdv.dataIncomplete &&
+          latestAdv.estimationMode === 'EXACT_OKX_POSITIONS' &&
+          latestAdv.inventorySaturationPct !== null &&
+          bot.exactNotionalUSD !== undefined &&
+          bot.investedMarginUSD > 0 &&
+          bot.lever > 0
+      );
+      const liqDist = latestAdv?.liqDistancePct ?? null;
+      const realLiqEmergency =
+        hasVerifiedExactPosition &&
+        Boolean(bot.liqPx && bot.liqPx > 0) &&
+        liqDist !== null &&
+        liqDist <= Math.max(8, Math.min(12, auto.liqGuardMinDistPct));
+      const slBreachImminent =
+        bot.slMarginPct !== undefined &&
+        Number.isFinite(bot.slMarginPct) &&
+        bot.slMarginPct > 0 &&
+        bot.totalPnlPct <= -0.9 * bot.slMarginPct;
+      const outOfBand = isAdverseOutOfBand(bot);
+      const extremeVerifiedInventoryEmergency =
+        hasVerifiedExactPosition &&
+        (latestAdv!.inventorySaturationPct as number) >= 45 &&
+        outOfBand &&
+        (slBreachImminent || (latestAdv!.inventorySaturationPct as number) >= 75);
+
+      const emergencyEligible =
+        latestAdv?.action === 'CRITICAL — REVIEW EXIT' &&
+        hasVerifiedExactPosition &&
+        (realLiqEmergency || extremeVerifiedInventoryEmergency);
+
+      if (emergencyEligible) {
         protect.criticalIpiConfirmations = (protect.criticalIpiConfirmations || 0) + 1;
       } else {
         protect.criticalIpiConfirmations = 0;
       }
+
+      const activeSnapshots = this.state.inventoryAdvisoryStates?.[bot.algoId]?.auditSnapshots;
+      if (Array.isArray(activeSnapshots) && activeSnapshots.length > 0) {
+        activeSnapshots[activeSnapshots.length - 1].criticalIpiConfirmations =
+          protect.criticalIpiConfirmations;
+        bot.iaAsgSnapshots = activeSnapshots.slice(-10).map((s) => ({ ...s }));
+      }
+
       if (
+        emergencyEligible &&
         protect.criticalIpiConfirmations >= auto.emergencyExitConfirmations &&
         bot.totalPnlPct <= -auto.emergencyMinLossPct
       ) {
@@ -5417,11 +5650,11 @@ export class BtcXPerpSignalMonitor {
           this.onAuditEvent?.(
             'GRID_RISK_TRIGGERED',
             `[Auto-Mgmt ${shortAsset}] Bot #${bot.algoId} oprit automat pe CRITICAL — REVIEW EXIT (${confCount} confirmări, PnL ${bot.totalPnlPct.toFixed(2)}%).`,
-            { algoId: bot.algoId, ipi: adv.ipi, totalPnlPct: bot.totalPnlPct }
+            { algoId: bot.algoId, ipi: latestAdv!.ipi, totalPnlPct: bot.totalPnlPct }
           );
           const msg =
             `🚨 AUTO-EXIT IA-ASG CRITIC — ${dispInst} (#${bot.algoId})\n` +
-            `IPI ${adv.ipi}/100 · PnL ${bot.totalPnlPct.toFixed(2)}% · Confirmări: ${confCount}`;
+            `IPI ${latestAdv!.ipi}/100 · PnL ${bot.totalPnlPct.toFixed(2)}% · Confirmări: ${confCount}`;
           await this.telegramPort.sendMessage(msg).catch(() => false);
           bot.autoProtection = { ...protect };
           return;
@@ -6120,7 +6353,7 @@ export class BtcXPerpSignalMonitor {
           sawClosure = true;
           continue;
         }
-        // Preserve exact OKX position & sub-order telemetry fetched during full sync
+        // Preserve exact OKX position & sub-order & IA-ASG telemetry fetched during full sync
         refreshed.exactPosContracts = cachedBot.exactPosContracts;
         refreshed.exactPosAvgPx = cachedBot.exactPosAvgPx;
         refreshed.exactNotionalUSD = cachedBot.exactNotionalUSD;
@@ -6129,13 +6362,14 @@ export class BtcXPerpSignalMonitor {
         refreshed.exactMmrUSD = cachedBot.exactMmrUSD;
         refreshed.liveGridOrderCount = cachedBot.liveGridOrderCount;
         refreshed.filledGridOrderCount = cachedBot.filledGridOrderCount;
+        refreshed.inventoryAdvisory = cachedBot.inventoryAdvisory;
+        refreshed.iaAsgSnapshots = cachedBot.iaAsgSnapshots;
 
         this.applyBotLimitAdvisory(refreshed);
         this.trackBotRangeShiftAndWithdraw(refreshed);
         this.enrichBotEconomicsAndContext(refreshed);
-        this.evaluateInventoryAdvisoryForBot(refreshed);
         await this.evaluateTrailingTpForBot(refreshed, true);
-        await this.evaluateAutoProtectionForBot(refreshed, true);
+        await this.evaluateAutoProtectionForBot(refreshed, true, { allowEmergencyExit: false });
 
         const idx = this.state.activeBots.findIndex((b) => b.algoId === refreshed.algoId);
         if (idx >= 0) {

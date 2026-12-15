@@ -2004,6 +2004,7 @@ export interface XPerpAttributionRecord {
   previousMaxPx?: number;
   entryContext?: XPerpBotEntryContext;
   postMortem?: XPerpPostMortemCheck;
+  iaAsgSnapshots?: XPerpIaAsgAuditSnapshot[];
 }
 
 export type XPerpPostMortemVerdict = 'SAVED_PROFIT' | 'EXITED_EARLY' | 'NEUTRAL';
@@ -2316,6 +2317,7 @@ export interface BtcMonitoredBot {
   unitEconomics?: XPerpBotUnitEconomics;
   entryContext?: XPerpBotEntryContext;
   postMortem?: XPerpPostMortemCheck;
+  iaAsgSnapshots?: XPerpIaAsgAuditSnapshot[];
   cTime: number;
   uTime: number;
   confirmedClosedAt?: number;
@@ -2387,6 +2389,31 @@ export interface XPerpBotTelemetrySample {
   availEqUSD?: number;
 }
 
+export interface XPerpIaAsgAuditSnapshot {
+  ts: number;
+  instId: string;
+  totalPnlPct: number;
+  rawIpi: number;
+  ipi: number;
+  criticalIpiConfirmations: number;
+  inventorySaturationPct: number | null;
+  estimatedNotionalUSD: number | null;
+  slMarginPct: number | null;
+  nearSlTrigger: boolean;
+  nearLiq: boolean;
+  vDecay: number;
+  aAdv: number;
+  eErosion: number;
+  liqDistancePct: number | null;
+  liqPx: number | null;
+  availEqUSD: number | null;
+  exactPosContracts: number | null;
+  estimationMode: XPerpInventoryAdvisory['estimationMode'];
+  marketContextInstId: string | null;
+  action: XPerpInventoryAction;
+  dataIncomplete: boolean;
+}
+
 export interface XPerpInventoryAdvisoryState {
   samples: XPerpBotTelemetrySample[];
   currentAction: XPerpInventoryAction;
@@ -2395,15 +2422,17 @@ export interface XPerpInventoryAdvisoryState {
   lastAlertAction?: XPerpInventoryAction;
   lastAlertAt?: number;
   lastIpi?: number;
+  auditSnapshots?: XPerpIaAsgAuditSnapshot[];
 }
 
 export interface XPerpInventoryAdvisory {
   ipi: number;
+  rawIpi?: number;
   action: XPerpInventoryAction;
   dominantRiskDriver: XPerpInventoryRiskDriver;
   inferredInventorySide: 'LONG' | 'SHORT' | 'FLAT';
-  inventorySaturationPct: number;
-  estimatedNotionalUSD: number;
+  inventorySaturationPct: number | null;
+  estimatedNotionalUSD: number | null;
   unpairedVelocityPctPerHour: number;
   netGridEfficiency: number;
   adverseDirectionalPressure: number;
@@ -2411,10 +2440,18 @@ export interface XPerpInventoryAdvisory {
   fundingDragPctOfGridProfit: number | null;
   isCounterTrendAccumulation: boolean;
   pullbackReadyForRecenter: boolean;
-  estimationMode: 'EXACT_OKX_POSITIONS' | 'LEVER_AND_MARGIN' | 'MARGIN_FALLBACK' | 'FLOAT_HEURISTIC';
+  estimationMode:
+    | 'EXACT_OKX_POSITIONS'
+    | 'LEVER_AND_MARGIN'
+    | 'DATA_UNAVAILABLE'
+    | 'MARGIN_FALLBACK'
+    | 'FLOAT_HEURISTIC';
+  dataIncomplete?: boolean;
+  nearSlTrigger?: boolean;
+  marketContextInstId?: string | null;
   reason: string;
   factorBreakdown: {
-    saturation: number;
+    saturation: number | null;
     velocity: number;
     adverseRegime: number;
     erosion: number;

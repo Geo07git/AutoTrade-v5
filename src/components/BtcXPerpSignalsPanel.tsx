@@ -2118,7 +2118,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                         </div>
                         <div className="text-[10px] flex justify-between text-rose-400">
                           <span>SL</span>
-                          <span>{bot.slProgressPct ?? 0}%</span>
+                          <span>{bot.slProgressPct !== null ? `${bot.slProgressPct}%` : '—'}</span>
                         </div>
                         <div className="w-full h-1.5 bg-zinc-900 rounded overflow-hidden">
                           <div
@@ -2691,8 +2691,10 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                                   <strong className="text-cyan-300">
                                     {bot.inventoryAdvisory.inferredInventorySide}
                                   </strong>{' '}
-                                  ({bot.inventoryAdvisory.inventorySaturationPct}% · ~$
-                                  {bot.inventoryAdvisory.estimatedNotionalUSD.toFixed(0)})
+                                  {bot.inventoryAdvisory.inventorySaturationPct !== null &&
+                                  bot.inventoryAdvisory.estimatedNotionalUSD !== null
+                                    ? `(${bot.inventoryAdvisory.inventorySaturationPct}% · ~$${bot.inventoryAdvisory.estimatedNotionalUSD.toFixed(0)})`
+                                    : '(Date indisponibile)'}
                                 </span>
                                 <span>
                                   Viteză Unpaired:{' '}
@@ -5643,7 +5645,11 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
             <div className="bg-black/60 border border-zinc-800 rounded p-3 space-y-2 font-mono">
               <div className="flex justify-between text-zinc-400 text-[11px]">
                 <span>Comisioane (Fees):</span>
-                <span className="text-rose-400">-${Number(selectedClosedBot.feeUSD || 0).toFixed(3)}</span>
+                <span className="text-rose-400">
+                  {Number(selectedClosedBot.feeUSD || 0) <= 0
+                    ? `-$${Math.abs(Number(selectedClosedBot.feeUSD || 0)).toFixed(3)}`
+                    : `+$${Number(selectedClosedBot.feeUSD || 0).toFixed(3)}`}
+                </span>
               </div>
               <div className="flex justify-between text-zinc-400 text-[11px]">
                 <span>Funding Fee:</span>

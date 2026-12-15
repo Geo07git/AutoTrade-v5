@@ -5347,6 +5347,250 @@ test('44. Automation preferredDirectionMode (AUTO/LONG/SHORT/INVERSE/NEUTRAL) & 
 });
 
 // ---------------------------------------------------------------------------
+// 27. IA-ASG Hardening Suite: NES Counterfactual, DATA_UNAVAILABLE, TOP_MOVER Isolation,
+//     Direct OKX Revalidation, Fast-Check Isolation, LONG/SHORT/NEUTRAL & 10-Snapshot Persistence
+// ---------------------------------------------------------------------------
+test('IA-ASG hardening: NES counterfactual never auto-exits; TOP_MOVER isolates foreign instId; missing pos -> DATA_UNAVAILABLE; real liq triggers exit + persists 10 snapshots', async () => {
+  const dir = makeTempDir();
+  try {
+    let scenario:
+      | 'NES_SAFE'
+      | 'MISSING_POS'
+      | 'INCOMPLETE_THEN_VALID'
+      | 'REAL_LIQ_REVALIDATE'
+      | 'CLOSED_NES' = 'NES_SAFE';
+    let posApiCalls = 0;
+    let detailsCalls = 0;
+    const stopCalls: Array<{ algoId: string; stopType: string }> = [];
+
+    const makeNesRaw = (overrides: Record<string, any> = {}) => ({
+      algoId: '4184838770501582848',
+      instId: 'NES-USD_UM_XPERP-310627',
+      direction: 'short',
+      state: scenario === 'CLOSED_NES' ? 'stopped' : 'running',
+      last: '0.1085',
+      openPx: '0.1073',
+      minPx: '0.0800',
+      maxPx: '0.1200',
+      gridNum: '40',
+      lever: '8',
+      actualLever: '1.16',
+      investment: '45.07',
+      availEq: '19.36',
+      ordFrozen: '18.00',
+      liqPx: '0.198',
+      tpRatio: '0.27',
+      slRatio: '0.05',
+      gridProfit: '1.6104',
+      floatProfit: '-3.1606',
+      totalPnl: '-1.474', // -3.27%
+      arbitrageNum: '42',
+      cTime: String(Date.now() - 9.8 * 3_600_000),
+      uTime: String(Date.now()),
+      ...overrides,
+    });
+
+    const getRawForScenario = () => {
+      if (scenario === 'MISSING_POS') {
+        return makeNesRaw({ actualLever: undefined, slRatio: undefined, liqPx: undefined });
+      }
+      if (scenario === 'INCOMPLETE_THEN_VALID') {
+        return makeNesRaw({ actualLever: undefined, slRatio: undefined, liqPx: undefined });
+      }
+      if (scenario === 'REAL_LIQ_REVALIDATE') {
+        // First poll without exact pos until revalidation or high liq risk
+        return makeNesRaw({
+          algoId: 'REAL_LIQ_BOT_1',
+          instId: 'NES-USD_UM_XPERP-310627',
+          direction: 'short',
+          last: '0.185',
+          liqPx: '0.195', // 5.4% liq distance -> real liquidation danger
+          maxPx: '0.1200',
+          minPx: '0.0800',
+          slRatio: '0.05',
+          totalPnl: '-4.2', // -9.3%
+          floatProfit: '-5.8',
+          actualLever: '7.2',
+        });
+      }
+      return makeNesRaw();
+    };
+
+    const okxPort: BtcReadOnlyOkxPort = {
+      hasCredentials: () => true,
+      isCredentialsPermanentlyFailed: () => false,
+      resolveLiveInstrumentId: async () => 'PONS-USD_UM_XPERP-310919',
+      getKlines: async () => [],
+      getTickerPrice: async (sym) => (sym.includes('NES') ? 0.1085 : 0.155),
+      fetchMarketIntelligenceExtras: async () => ({
+        openInterestUSD: 1_000_000,
+        fundingRatePct: -0.01,
+        nextFundingRatePct: -0.01,
+        orderBookImbalance: 0.1,
+        orderBookDepthUSD: 100_000,
+        spreadBps: 2,
+      }),
+      getNativeContractGridBots: async (mode) => {
+        if (scenario === 'CLOSED_NES') {
+          return mode === 'history' ? [getRawForScenario()] : [];
+        }
+        return mode === 'pending' ? [getRawForScenario()] : [];
+      },
+      getNativeContractGridDetails: async () => {
+        detailsCalls++;
+        if (scenario === 'INCOMPLETE_THEN_VALID' && detailsCalls === 1) {
+          throw new Error('timeout'); // incomplete/failed details poll
+        }
+        if (scenario === 'INCOMPLETE_THEN_VALID') {
+          return makeNesRaw();
+        }
+        return getRawForScenario();
+      },
+      getNativeContractGridPositions: async () => {
+        posApiCalls++;
+        if (scenario === 'MISSING_POS') return [];
+        if (scenario === 'INCOMPLETE_THEN_VALID' && detailsCalls === 1) return [];
+        if (scenario === 'REAL_LIQ_REVALIDATE') {
+          return [{ pos: '-3000', avgPx: '0.16', notionalUsd: '325', mgnRatio: '1.1', imr: '36', mmr: '5' }];
+        }
+        return [{ pos: '-480', avgPx: '0.1073', notionalUsd: '52.176', mgnRatio: '8.5', imr: '6.5', mmr: '0.8' }];
+      },
+      getNativeContractGridSubOrders: async () => [],
+    };
+
+    const controlPort: XPerpTrailingControlPort = {
+      amendNativeContractGrid: async () => true,
+      stopNativeContractGrid: async (p) => {
+        stopCalls.push({ algoId: p.algoId, stopType: p.stopType });
+        return true;
+      },
+      closeNativeContractGridPosition: async () => true,
+    };
+
+    const monitor = new BtcXPerpSignalMonitor(okxPort, {
+      asset: 'TOP_MOVER',
+      dataDir: dir,
+      telegramPort: {
+        isConfigured: () => false,
+        isNotificationsEnabled: () => false,
+        sendMessage: async () => false,
+      },
+      trailingControlPort: controlPort,
+    });
+    monitor.updateConfig({
+      autoManagement: {
+        ...monitor.getFullStatus().config.autoManagement!,
+        autoExitOnCriticalIpi: true,
+        emergencyExitConfirmations: 2,
+        emergencyMinLossPct: 1.5,
+      },
+    });
+
+    // Inject foreign activeRecommendation (PONS) & RPI rapid withdrawal for PONS while bot is NES
+    (monitor as any).state.activeRecommendation = {
+      id: 'rec_pons',
+      instId: 'PONS-USD_UM_XPERP-310919',
+      displayInstrument: 'PONS-USD UM X-PERP',
+      direction: 'LONG',
+      recommendedBotType: 'Long Grid',
+      currentPrice: 0.155,
+      minPx: 0.1445,
+      maxPx: 0.1665,
+      gridNum: 22,
+      gridStepUSD: 0.001,
+      tpMarginPct: 5,
+      slMarginPct: 2.5,
+      liveDirectionalBias: 3.0,
+      indicators: { adx1h: 35, orderBookImbalance: 0.45, atr1hPct: 2.0 },
+      rpiSnapshot: { rapidRpiWithdrawal: true },
+      issuedAt: Date.now(),
+      validUntil: Date.now() + 30 * 60_000,
+    };
+    (monitor as any).state.lastRpiSnapshot = {
+      instId: 'PONS-USD_UM_XPERP-310919',
+      rapidRpiWithdrawal: true,
+    };
+
+    // 1) NES Counterfactual + TOP_MOVER foreign context rejection
+    for (let i = 0; i < 3; i++) {
+      const s = await monitor.syncMonitoredBots();
+      const b = s.activeBots[0];
+      eq(b.inventoryAdvisory?.marketContextInstId, null, 'foreign TOP_MOVER PONS context rejected for NES bot');
+      ok((b.inventoryAdvisory?.inventorySaturationPct ?? 99) < 15, 'NES exact saturation stays ~14.47%');
+      ok(b.inventoryAdvisory?.action !== 'CRITICAL — REVIEW EXIT', 'NES inside band never reaches CRITICAL');
+      eq(b.autoProtection?.criticalIpiConfirmations ?? 0, 0, 'NES never increments criticalIpiConfirmations');
+    }
+    eq(stopCalls.length, 0, 'NES counterfactual produces 0 auto-exits');
+
+    // Verify 10-snapshot persistence when bot closes + after reload
+    for (let i = 0; i < 9; i++) {
+      await monitor.syncMonitoredBots(); // accumulates >10 -> caps at last 10
+    }
+    eq(monitor.getFullStatus().activeBots[0].iaAsgSnapshots?.length, 10, 'keeps rolling last 10 IA-ASG snapshots');
+
+    scenario = 'CLOSED_NES';
+    await monitor.syncMonitoredBots();
+    const closedArchive = (monitor as any).state.attributionArchive.find(
+      (r: any) => r.algoId === '4184838770501582848'
+    );
+    eq(closedArchive?.iaAsgSnapshots?.length, 10, 'archives last 10 IA-ASG snapshots on closed bot');
+
+    const reloaded = new BtcXPerpSignalMonitor(okxPort, { asset: 'TOP_MOVER', dataDir: dir });
+    const closedAfterReload = reloaded
+      .getFullStatus()
+      .recentClosedBots.find((b) => b.algoId === '4184838770501582848');
+    eq(closedAfterReload?.iaAsgSnapshots?.length, 10, 'restores last 10 IA-ASG snapshots after reload');
+
+    // 2) Missing positions API + missing SL -> DATA_UNAVAILABLE, no CRITICAL, no auto-exit
+    scenario = 'MISSING_POS';
+    const miss1 = await monitor.syncMonitoredBots();
+    const mBot = miss1.activeBots[0];
+    eq(mBot.inventoryAdvisory?.estimationMode, 'DATA_UNAVAILABLE', 'missing pos + actualLever -> DATA_UNAVAILABLE');
+    eq(mBot.inventoryAdvisory?.inventorySaturationPct, null, 'DATA_UNAVAILABLE keeps saturation null');
+    eq(mBot.slProgressPct, null, 'missing SL sets slProgressPct to null (no 2.5% fallback)');
+    eq(mBot.autoProtection?.criticalIpiConfirmations ?? 0, 0, 'DATA_UNAVAILABLE never counts toward emergency exit');
+    eq(stopCalls.length, 0, 'DATA_UNAVAILABLE produces 0 stops');
+
+    // 3) Incomplete poll followed by valid polls + 6s fast-check isolation
+    scenario = 'INCOMPLETE_THEN_VALID';
+    detailsCalls = 0;
+    const inc1 = await monitor.syncMonitoredBots();
+    ok(inc1.activeBots[0].inventoryAdvisory === undefined, 'incomplete initial details skips IA-ASG evaluation');
+    // Force break-even watch so runTrailingFastCheck inspects this bot
+    (monitor as any).state.botAutoProtectStates['4184838770501582848'] = {
+      algoId: '4184838770501582848',
+      breakEvenArmed: true,
+      breakEvenFloorPct: 0.5,
+      adaptiveSlTightened: false,
+      criticalIpiConfirmations: 0,
+      totalAddedMarginUSD: 0,
+    };
+    await (monitor as any).runTrailingFastCheck();
+    eq(
+      (monitor as any).state.botAutoProtectStates['4184838770501582848']?.criticalIpiConfirmations ?? 0,
+      0,
+      '6s runTrailingFastCheck never increments criticalIpiConfirmations'
+    );
+    const recValid = await monitor.syncMonitoredBots();
+    ok(
+      recValid.activeBots[0].inventoryAdvisory?.action !== 'CRITICAL — REVIEW EXIT',
+      'subsequent valid NES telemetry stays non-critical'
+    );
+
+    // 4) Real liquidation risk with EXACT_OKX_POSITIONS -> emergency auto-exit preserved
+    scenario = 'REAL_LIQ_REVALIDATE';
+    await monitor.syncMonitoredBots(); // conf 1
+    eq(stopCalls.length, 0, 'waits for 2nd emergency confirmation');
+    await monitor.syncMonitoredBots(); // conf 2 -> stop
+    eq(stopCalls.length, 1, 'real liquidation emergency triggers stopNativeContractGrid');
+    eq(stopCalls[0].algoId, 'REAL_LIQ_BOT_1', 'stops the exact bot under liquidation danger');
+    ok(posApiCalls > 0, 'queries OKX grid positions');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
 const run = async (): Promise<void> => {

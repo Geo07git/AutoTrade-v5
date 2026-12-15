@@ -85,7 +85,7 @@ function requireControlAuth(req: express.Request, res: express.Response, next: e
 
 async function startServer() {
   const app = express();
-  const PORT = 3000;
+  const PORT = Number(process.env.PORT) || 3000;
 
   app.use(cors());
   app.use(express.json());
@@ -2885,20 +2885,33 @@ async function startServer() {
   const server = http.createServer(app);
   let viteServer: { close: () => Promise<void> } | undefined;
 
-  // Vite middleware for development
+  // Vite middleware for development — initialize concurrently so port 3000 binds immediately
+  // while incoming non-API requests seamlessly wait for Vite readiness.
   if (process.env.NODE_ENV !== 'production') {
-    const { createServer: createViteServer } = await import('vite');
     const enableHmr = process.env.ENABLE_HMR === 'true' && process.env.DISABLE_HMR !== 'true';
-    const vite = await createViteServer({
-      server: {
-        middlewareMode: true,
-        hmr: enableHmr ? { server } : false,
-        ws: enableHmr ? undefined : false,
-      },
-      appType: 'spa',
+    const viteReadyPromise = (async () => {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: {
+          middlewareMode: true,
+          hmr: enableHmr ? { server } : false,
+          ws: enableHmr ? undefined : false,
+        },
+        appType: 'spa',
+      });
+      viteServer = vite;
+      return vite;
+    })();
+
+    viteReadyPromise.catch((err) => {
+      console.error('[Vite] Failed to initialize dev middleware:', err);
     });
-    viteServer = vite;
-    app.use(vite.middlewares);
+
+    app.use((req, res, next) => {
+      viteReadyPromise
+        .then((vite) => vite.middlewares(req, res, next))
+        .catch(next);
+    });
   } else {
     let distPath = process.env.STATIC_DIST_PATH || process.cwd();
     if (fs.existsSync(path.join(distPath, 'dist', 'index.html'))) {
