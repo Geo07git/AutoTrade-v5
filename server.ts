@@ -1996,6 +1996,16 @@ async function startServer() {
         }
         patch.preferredDirectionMode = modeUp;
       }
+      if (body.topMoverSelection !== undefined) {
+        const selUp = String(body.topMoverSelection ?? '').trim().toUpperCase();
+        if (selUp !== 'PRIMARY' && selUp !== 'BACKUP' && selUp !== 'TOP_LOSER') {
+          return res.status(400).json({
+            success: false,
+            error: 'topMoverSelection trebuie să fie PRIMARY, BACKUP sau TOP_LOSER.',
+          });
+        }
+        patch.topMoverSelection = selUp;
+      }
       if (body.trackedAlgoIds !== undefined) {
         if (!Array.isArray(body.trackedAlgoIds)) {
           return res.status(400).json({

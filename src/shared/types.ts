@@ -2151,6 +2151,7 @@ export interface BtcSignalRecommendation {
   instId: string;
   displayInstrument: string;
   priceChange24hPct?: number | null;
+  topMoverCandidateRole?: XPerpTopMoverCandidateRole;
   botType: 'OKX Native Futures Grid' | XPerpBotTypeRecommendation;
   recommendedBotType?: XPerpBotTypeRecommendation;
   recommendedBotTypeReason?: string;
@@ -2177,7 +2178,7 @@ export interface BtcSignalRecommendation {
   minMarginForFullGridsUSD?: number;
   sizingNote?: string;
   tpMarginPct: 5;
-  slMarginPct: 2.5;
+  slMarginPct: number;
   tpSlBasis: 'INVESTED_MARGIN';
   probabilityStatus: BtcProbabilityStatus;
   longProbabilityPct: number | null;
@@ -2477,6 +2478,22 @@ export interface BtcTelegramPreferences {
   onInventoryRiskAlert?: boolean;
 }
 
+export type XPerpTopMoverSelectionMode = 'PRIMARY' | 'BACKUP' | 'TOP_LOSER';
+
+export type XPerpTopMoverCandidateRole = 'TOP_GAINER' | 'BACKUP_GAINER' | 'TOP_LOSER';
+
+export interface XPerpTopMoverCandidate {
+  instId: string;
+  baseSymbol: string;
+  currentPrice: number;
+  priceChange24hPct: number;
+  turnover24hUSDT: number;
+  rank: number;
+  isBackup?: boolean;
+  candidateRole?: XPerpTopMoverCandidateRole;
+  preferredDirection?: BtcGridDirection;
+}
+
 export interface BtcSignalsConfig {
   enabled: boolean;
   analysisIntervalSec: number;
@@ -2485,6 +2502,7 @@ export interface BtcSignalsConfig {
   signalValidityMinutes: number;
   preferredGridNum?: number | null;
   preferredDirectionMode?: XPerpDirectionOverrideMode;
+  topMoverSelection?: XPerpTopMoverSelectionMode;
   trackedAlgoIds?: string[];
   telegramPreferences: BtcTelegramPreferences;
   rpi?: RpiConfig;
@@ -2525,6 +2543,9 @@ export interface BtcSignalsStatusSummary {
   displayInstrument?: string;
   priceChange24hPct?: number | null;
   dynamicMaxPriceUSDT?: number;
+  topMoverSelection?: XPerpTopMoverSelectionMode;
+  topMoverBackupCandidate?: XPerpTopMoverCandidate | null;
+  topMoverLoserCandidate?: XPerpTopMoverCandidate | null;
   enabled: boolean;
   instId: string;
   currentPrice: number;
@@ -2553,6 +2574,10 @@ export interface BtcSignalsFullStatus {
   displayInstrument?: string;
   priceChange24hPct?: number | null;
   dynamicMaxPriceUSDT?: number;
+  topMoverSelection?: XPerpTopMoverSelectionMode;
+  topMoverCandidates?: XPerpTopMoverCandidate[];
+  topMoverBackupCandidate?: XPerpTopMoverCandidate | null;
+  topMoverLoserCandidate?: XPerpTopMoverCandidate | null;
   config: BtcSignalsConfig;
   readOnlyGuaranteed: boolean;
   instId: string;

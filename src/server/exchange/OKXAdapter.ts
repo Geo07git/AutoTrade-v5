@@ -541,6 +541,17 @@ export class OKXAdapter implements IExecutionAdapter {
       currentPrice: number;
       priceChange24hPct: number;
       turnover24hUSDT: number;
+      backupCandidates?: Array<{
+        instId: string;
+        baseSymbol: string;
+        currentPrice: number;
+        priceChange24hPct: number;
+        turnover24hUSDT: number;
+        rank: number;
+        isBackup?: boolean;
+        candidateRole?: 'TOP_GAINER' | 'BACKUP_GAINER' | 'TOP_LOSER';
+        preferredDirection?: 'LONG' | 'SHORT';
+      }>;
     } | null;
   } | null = null;
 
@@ -2159,6 +2170,17 @@ export class OKXAdapter implements IExecutionAdapter {
     currentPrice: number;
     priceChange24hPct: number;
     turnover24hUSDT: number;
+    backupCandidates?: Array<{
+      instId: string;
+      baseSymbol: string;
+      currentPrice: number;
+      priceChange24hPct: number;
+      turnover24hUSDT: number;
+      rank: number;
+      isBackup?: boolean;
+      candidateRole?: 'TOP_GAINER' | 'BACKUP_GAINER' | 'TOP_LOSER';
+      preferredDirection?: 'LONG' | 'SHORT';
+    }>;
   } | null> {
     const maxPriceUSDT = Number.isFinite(options?.maxPriceUSDT) && (options?.maxPriceUSDT ?? 0) > 0
       ? Number(options!.maxPriceUSDT)
@@ -2266,6 +2288,13 @@ export class OKXAdapter implements IExecutionAdapter {
       return b.turnover24hUSDT - a.turnover24hUSDT;
     };
 
+    const sortByDropAsc = (a: CandidateRow, b: CandidateRow) => {
+      if (a.priceChange24hPct !== b.priceChange24hPct) {
+        return a.priceChange24hPct - b.priceChange24hPct;
+      }
+      return b.turnover24hUSDT - a.turnover24hUSDT;
+    };
+
     const primaryPool = allEligible.filter((c) => c.turnover24hUSDT >= minTurnover24hUSDT).sort(sortByGainDesc);
     const secondaryPool = allEligible
       .filter((c) => c.turnover24hUSDT >= Math.min(50_000, minTurnover24hUSDT) && c.turnover24hUSDT < minTurnover24hUSDT)
@@ -2280,42 +2309,55 @@ export class OKXAdapter implements IExecutionAdapter {
       return { candidate: c, cont };
     };
 
-    let winner: CandidateRow | null = null;
+    const positiveGainersCount = allEligible.filter((c) => c.priceChange24hPct >= 0).length;
+    const maxGainerSlots = positiveGainersCount >= 2 ? 2 : 1;
+
+    const gainerSelected: CandidateRow[] = [];
+    const selectedInstIds = new Set<string>();
+    const pushGainer = (c: CandidateRow): void => {
+      if (!c || selectedInstIds.has(c.instId) || gainerSelected.length >= maxGainerSlots) return;
+      gainerSelected.push(c);
+      selectedInstIds.add(c.instId);
+    };
     const nearPassTier1: Array<{ candidate: CandidateRow; zeroVolumeHours: number }> = [];
 
-    // Inspect top liquid candidates in gain order; pick first with zero dead 1H bars & healthy hourly volume
+    // Inspect top liquid gainers; collect primary #1 + backup gainer #2
+    // with zero dead 1H bars & healthy hourly volume.
     for (const c of primaryPool.slice(0, 12)) {
       const { cont } = await inspectContinuity(c);
       if (cont.passes) {
-        winner = c;
-        break;
+        pushGainer(c);
+        if (gainerSelected.length >= maxGainerSlots) break;
+      } else {
+        nearPassTier1.push({ candidate: c, zeroVolumeHours: cont.zeroVolumeHours });
       }
-      nearPassTier1.push({ candidate: c, zeroVolumeHours: cont.zeroVolumeHours });
     }
 
     // Tier 2 fallback: among >= minTurnover candidates, allow <= 1 zero-volume hour (fewest dead hours first)
-    if (!winner && nearPassTier1.length > 0) {
+    if (gainerSelected.length < maxGainerSlots && nearPassTier1.length > 0) {
       const oneDeadMax = nearPassTier1
         .filter((x) => x.zeroVolumeHours <= Math.max(1, maxZeroVolumeHours))
         .sort((a, b) => a.zeroVolumeHours - b.zeroVolumeHours || sortByGainDesc(a.candidate, b.candidate));
-      if (oneDeadMax.length > 0) {
-        winner = oneDeadMax[0].candidate;
+      for (const item of oneDeadMax) {
+        pushGainer(item.candidate);
+        if (gainerSelected.length >= maxGainerSlots) break;
       }
     }
 
     // Tier 3 fallback: >= $50k 24h turnover passing strict 0 zero-volume hours
-    if (!winner && secondaryPool.length > 0) {
+    if (gainerSelected.length < maxGainerSlots && secondaryPool.length > 0) {
       for (const c of secondaryPool.slice(0, 6)) {
+        if (selectedInstIds.has(c.instId)) continue;
         const { cont } = await inspectContinuity(c);
         if (cont.passes) {
-          winner = c;
-          break;
+          pushGainer(c);
+          if (gainerSelected.length >= maxGainerSlots) break;
         }
       }
     }
 
-    // Final graceful fallbacks if entire market is dead/unavailable
-    if (!winner) {
+    // Final graceful fallbacks if fewer than maxGainerSlots passed strict tiers
+    if (gainerSelected.length < maxGainerSlots) {
       const fallbackPool =
         primaryPool.length > 0
           ? primaryPool
@@ -2326,7 +2368,115 @@ export class OKXAdapter implements IExecutionAdapter {
         fallbackPool.length > 0
           ? fallbackPool
           : allEligible.filter((c) => c.vol24h > 0 || c.turnover24hUSDT > 0).sort(sortByGainDesc);
-      winner = (activePool.length > 0 ? activePool : allEligible.sort(sortByGainDesc))[0];
+      const finalPool = activePool.length > 0 ? activePool : [...allEligible].sort(sortByGainDesc);
+      for (const c of finalPool) {
+        pushGainer(c);
+        if (gainerSelected.length >= maxGainerSlots) break;
+      }
+    }
+
+    const winner = gainerSelected[0];
+    if (!winner) return null;
+
+    // Candidate #3: Top 24h biggest drop (TOP_LOSER) among remaining contracts, passing liquidity & continuity
+    let loserSelected: CandidateRow | null = null;
+    const remainingForLoser = allEligible.filter((c) => !selectedInstIds.has(c.instId));
+    if (remainingForLoser.length > 0) {
+      const negativeOnly = remainingForLoser.filter((c) => c.priceChange24hPct < 0);
+      const loserBasePool = negativeOnly.length > 0 ? negativeOnly : remainingForLoser;
+      const loserPrimaryPool = loserBasePool
+        .filter((c) => c.turnover24hUSDT >= minTurnover24hUSDT)
+        .sort(sortByDropAsc);
+      const loserSecondaryPool = loserBasePool
+        .filter((c) => c.turnover24hUSDT >= Math.min(50_000, minTurnover24hUSDT) && c.turnover24hUSDT < minTurnover24hUSDT)
+        .sort(sortByDropAsc);
+      const nearLoserTier1: Array<{ candidate: CandidateRow; zeroVolumeHours: number }> = [];
+
+      for (const c of loserPrimaryPool.slice(0, 12)) {
+        const { cont } = await inspectContinuity(c);
+        if (cont.passes) {
+          loserSelected = c;
+          break;
+        } else {
+          nearLoserTier1.push({ candidate: c, zeroVolumeHours: cont.zeroVolumeHours });
+        }
+      }
+
+      if (!loserSelected && nearLoserTier1.length > 0) {
+        const oneDeadMax = nearLoserTier1
+          .filter((x) => x.zeroVolumeHours <= Math.max(1, maxZeroVolumeHours))
+          .sort((a, b) => a.zeroVolumeHours - b.zeroVolumeHours || sortByDropAsc(a.candidate, b.candidate));
+        if (oneDeadMax.length > 0) {
+          loserSelected = oneDeadMax[0].candidate;
+        }
+      }
+
+      if (!loserSelected && loserSecondaryPool.length > 0) {
+        for (const c of loserSecondaryPool.slice(0, 6)) {
+          const { cont } = await inspectContinuity(c);
+          if (cont.passes) {
+            loserSelected = c;
+            break;
+          }
+        }
+      }
+
+      if (!loserSelected) {
+        const fallbackLoserPool =
+          loserPrimaryPool.length > 0
+            ? loserPrimaryPool
+            : loserSecondaryPool.length > 0
+            ? loserSecondaryPool
+            : loserBasePool.filter((c) => c.turnover24hUSDT >= 10_000).sort(sortByDropAsc);
+        const activeLoserPool =
+          fallbackLoserPool.length > 0
+            ? fallbackLoserPool
+            : loserBasePool.filter((c) => c.vol24h > 0 || c.turnover24hUSDT > 0).sort(sortByDropAsc);
+        const finalLoserPool = activeLoserPool.length > 0 ? activeLoserPool : [...loserBasePool].sort(sortByDropAsc);
+        loserSelected = finalLoserPool[0] ?? null;
+      }
+      if (loserSelected) {
+        selectedInstIds.add(loserSelected.instId);
+      }
+    }
+
+    const backupCandidates: Array<{
+      instId: string;
+      baseSymbol: string;
+      currentPrice: number;
+      priceChange24hPct: number;
+      turnover24hUSDT: number;
+      rank: number;
+      isBackup?: boolean;
+      candidateRole?: 'TOP_GAINER' | 'BACKUP_GAINER' | 'TOP_LOSER';
+      preferredDirection?: 'LONG' | 'SHORT';
+    }> = [];
+
+    if (gainerSelected[1]) {
+      const c = gainerSelected[1];
+      backupCandidates.push({
+        instId: c.instId,
+        baseSymbol: c.baseSymbol,
+        currentPrice: c.currentPrice,
+        priceChange24hPct: c.priceChange24hPct,
+        turnover24hUSDT: c.turnover24hUSDT,
+        rank: 2,
+        isBackup: true,
+        candidateRole: 'BACKUP_GAINER',
+      });
+    }
+    if (loserSelected) {
+      backupCandidates.push({
+        instId: loserSelected.instId,
+        baseSymbol: loserSelected.baseSymbol,
+        currentPrice: loserSelected.currentPrice,
+        priceChange24hPct: loserSelected.priceChange24hPct,
+        turnover24hUSDT: loserSelected.turnover24hUSDT,
+        rank: 3,
+        isBackup: true,
+        candidateRole: 'TOP_LOSER',
+        preferredDirection: 'LONG',
+      });
     }
 
     const result = {
@@ -2335,6 +2485,7 @@ export class OKXAdapter implements IExecutionAdapter {
       currentPrice: winner.currentPrice,
       priceChange24hPct: winner.priceChange24hPct,
       turnover24hUSDT: winner.turnover24hUSDT,
+      backupCandidates,
     };
     this.topGainerCache = { key: cacheKey, at: Date.now(), result };
     return result;

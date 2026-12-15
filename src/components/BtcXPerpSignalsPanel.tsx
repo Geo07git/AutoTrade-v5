@@ -21,6 +21,7 @@ import {
   XPerpPortfolioRiskSnapshot,
   XPerpPostMortemCheck,
   XPerpPostMortemVerdict,
+  XPerpTopMoverSelectionMode,
   XPerpVolatilityRegime,
 } from '../shared/types';
 import {
@@ -548,6 +549,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
     analysisIntervalSec?: number;
     preferredGridNum?: number | null;
     preferredDirectionMode?: XPerpDirectionOverrideMode;
+    topMoverSelection?: XPerpTopMoverSelectionMode;
     trackedAlgoIds?: string[];
     telegramPreferences?: Partial<BtcTelegramPreferences>;
     rpi?: Partial<RpiConfig>;
@@ -595,7 +597,15 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
             ? 'Neutral'
             : patch.preferredDirectionMode;
         const notifyMsg =
-          patch.preferredDirectionMode !== undefined
+          patch.topMoverSelection !== undefined
+            ? `TOP 24H comutat pe ${
+                patch.topMoverSelection === 'TOP_LOSER'
+                  ? 'Cădere 24h (#3 · LONG)'
+                  : patch.topMoverSelection === 'BACKUP'
+                  ? 'Varianta de Rezervă (#2)'
+                  : 'Varianta Principală (#1)'
+              }. Se recalculează semnalul...`
+            : patch.preferredDirectionMode !== undefined
             ? `Sens automatizare ${targetAsset} setat pe ${dirModeLabel}. Calculele, limitele și Trailing au fost actualizate.`
             : patch.preferredGridNum !== undefined
             ? patch.preferredGridNum === null
@@ -603,6 +613,26 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
               : `Număr de grile ${targetAsset} setat la ${patch.preferredGridNum}.`
             : `Preferințele ${targetAsset} / Automatizare au fost salvate.`;
         onNotify({ type: 'success', text: notifyMsg });
+        if (patch.topMoverSelection !== undefined && targetAsset === 'TOP_MOVER') {
+          setIsAnalyzingNow(true);
+          try {
+            const analyzeRes = await fetch('/api/bot/btc-signals/analyze', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'x-bot-token': controlToken,
+              },
+              body: JSON.stringify({ asset: 'TOP_MOVER' }),
+            });
+            const analyzeData = await analyzeRes.json();
+            applyServerOverview(analyzeData);
+            if (analyzeData?.success && analyzeData.status) {
+              setStatusByAsset((prev) => ({ ...prev, TOP_MOVER: analyzeData.status }));
+            }
+          } catch {} finally {
+            setIsAnalyzingNow(false);
+          }
+        }
         onRefreshParent?.();
       } else {
         onNotify({ type: 'error', text: data?.error || 'Eroare la salvarea configurației.' });
@@ -1544,10 +1574,11 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                   </div>
                   <div
                     className={`text-[10px] ${
-                      rec.slStressTest.slInside15mAtrNoise ? 'text-rose-300 font-bold' : 'text-zinc-400'
+                      rec.slStressTest.slInside15mAtrNoise ? 'text-amber-300 font-bold' : 'text-zinc-400'
                     }`}
                   >
-                    SL ATR rec: {rec.slStressTest.recommendedSlPct}% vs fix 2.5% (
+                    SL ATR activ: {rec.slStressTest.recommendedSlPct}% (
+                    {rec.slStressTest.recommendedSlTriggerMovePct}% preț) vs fix 2.5% (
                     {rec.slStressTest.fixedSl25MovePct}% preț)
                   </div>
                 </div>
@@ -2789,7 +2820,13 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
               const btnLabel =
                 assetKey === 'TOP_MOVER'
                   ? sum?.baseSymbol
-                    ? `${sum.baseSymbol}-USD · TOP 24H ≤$0.20`
+                    ? `${sum.baseSymbol}-USD · TOP 24H${
+                        sum.topMoverSelection === 'TOP_LOSER'
+                          ? ' (Cădere)'
+                          : sum.topMoverSelection === 'BACKUP'
+                          ? ' (Rez.)'
+                          : ' ≤$0.20'
+                      }`
                     : 'TOP 24H ≤$0.20'
                   : `${assetKey}-USD UM X-PERP`;
               return (
@@ -2799,7 +2836,15 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                   onClick={() => handleSelectAsset(assetKey)}
                   title={
                     assetKey === 'TOP_MOVER'
-                      ? 'Top gainer 24h ≤ $0.20 · Filtru lichiditate: Volum 24h ≥ $100k, spread < 2% și 0 ore cu volum zero pe ultimele 24H'
+                      ? `Top gainer 24h ≤ $0.20 · Filtru lichiditate: Volum 24h ≥ $100k, spread < 2% și 0 ore cu volum zero pe ultimele 24H${
+                          sum?.topMoverBackupCandidate
+                            ? ` · Rezervă #2: ${sum.topMoverBackupCandidate.baseSymbol} (${sum.topMoverBackupCandidate.priceChange24hPct >= 0 ? '+' : ''}${sum.topMoverBackupCandidate.priceChange24hPct.toFixed(1)}%)`
+                            : ''
+                        }${
+                          sum?.topMoverLoserCandidate
+                            ? ` · Cădere #3 (LONG): ${sum.topMoverLoserCandidate.baseSymbol} (${sum.topMoverLoserCandidate.priceChange24hPct >= 0 ? '+' : ''}${sum.topMoverLoserCandidate.priceChange24hPct.toFixed(1)}%)`
+                            : ''
+                        }`
                       : `${assetKey}-USD UM X-PERP`
                   }
                   className={`px-3.5 py-2 rounded text-xs font-bold flex items-center gap-2 cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
@@ -2924,6 +2969,64 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                 <span className="text-rose-400 font-bold">KILL SWITCH ACTIV</span>
               </>
             )}
+            {selectedAsset === 'TOP_MOVER' &&
+              status?.topMoverCandidates &&
+              status.topMoverCandidates.length > 0 && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <div
+                    role="group"
+                    aria-label="Selector TOP MOVER Principal, Rezervă sau Cădere 24h"
+                    className="inline-flex flex-wrap items-center gap-1 bg-black border border-zinc-800 rounded p-0.5"
+                  >
+                    {status.topMoverCandidates.slice(0, 3).map((cand, idx) => {
+                      const isLoserCand = cand.candidateRole === 'TOP_LOSER' || cand.rank === 3 || idx === 2;
+                      const mode: XPerpTopMoverSelectionMode = isLoserCand
+                        ? 'TOP_LOSER'
+                        : idx === 0
+                        ? 'PRIMARY'
+                        : 'BACKUP';
+                      const activeMode = status.topMoverSelection ?? 'PRIMARY';
+                      const isSelected = activeMode === mode;
+                      const candDec = computeAdaptivePriceDecimals(cand.currentPrice || 0, 'TOP_MOVER');
+                      const roleTitle = isLoserCand
+                        ? 'Top Cădere 24h (#3 · prioritar LONG)'
+                        : idx === 0
+                        ? 'Variantă Principală (#1)'
+                        : 'Variantă de Rezervă (#2)';
+                      const roleLabel = isLoserCand
+                        ? 'Cădere #3 (LONG)'
+                        : idx === 0
+                        ? 'Principal #1'
+                        : 'Rezervă #2';
+                      return (
+                        <button
+                          key={cand.instId}
+                          type="button"
+                          disabled={isSavingConfig || isAnalyzingNow}
+                          onClick={() => void handleUpdateConfig({ topMoverSelection: mode })}
+                          title={`${roleTitle}: ${cand.instId} · $${cand.currentPrice.toFixed(candDec)} · Vol 24h $${Math.round(cand.turnover24hUSDT).toLocaleString()}`}
+                          className={`px-2 py-0.5 rounded text-[11px] font-mono font-bold cursor-pointer disabled:opacity-50 transition-colors whitespace-nowrap ${
+                            isSelected
+                              ? isLoserCand
+                                ? 'bg-emerald-400 text-black'
+                                : idx === 0
+                                ? 'bg-amber-400 text-black'
+                                : 'bg-cyan-400 text-black'
+                              : isLoserCand
+                              ? 'text-emerald-300 hover:bg-zinc-800'
+                              : 'text-zinc-300 hover:bg-zinc-800'
+                          }`}
+                        >
+                          {roleLabel}: {cand.baseSymbol}{' '}
+                          {cand.priceChange24hPct >= 0 ? '+' : ''}
+                          {cand.priceChange24hPct.toFixed(1)}%
+                        </button>
+                      );
+                    })}
+                  </div>
+                </>
+              )}
           </div>
 
           <nav

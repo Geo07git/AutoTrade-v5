@@ -525,8 +525,12 @@ export function computeSlStressTest(params: {
   const fixedSl25MovePct = round2(2.5 / safeLev);
   const slInside15mAtrNoise = atr15mPct > 0 && fixedSl25MovePct < atr15mPct * 1.15;
 
-  // Recommended ATR-calibrated SL margin %: scales to survive ~0.9x 1H ATR * leverage inside reasonable [2.5% .. 8.0%] bounds
-  const rawAtrSl = Math.max(2.5, Math.min(8.0, atr1hPct * safeLev * 0.9));
+  // Recommended ATR-calibrated SL margin %: scales to survive ~0.9x 1H ATR * leverage
+  // and clear 15m ATR noise (1.2x atr15mPct * leverage) inside [2.5% .. 8.0%] bounds.
+  const rawAtrSl = Math.max(
+    2.5,
+    Math.min(8.0, Math.max(atr1hPct * safeLev * 0.9, atr15mPct * safeLev * 1.2))
+  );
   const recommendedSlPct = parseFloat((Math.ceil(rawAtrSl * 2) / 2).toFixed(1));
   const recommendedSlTriggerMovePct = round2(recommendedSlPct / safeLev);
 

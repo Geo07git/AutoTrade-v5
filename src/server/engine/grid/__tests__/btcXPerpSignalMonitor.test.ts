@@ -160,7 +160,12 @@ test('config & range: enforces exact $1,000 range, 10 grids, and TP 5% / SL 2.5%
     eq(rec.maxPx - rec.minPx, 1000, 'maxPx - minPx must equal exactly $1,000');
     ok(rec.minPx < currentPx && currentPx < rec.maxPx, 'current BTC price must sit inside recommended band');
     eq(rec.tpMarginPct, 5, 'TP must be 5% of invested margin');
-    eq(rec.slMarginPct, 2.5, 'SL must be 2.5% of invested margin');
+    ok(
+      rec.slMarginPct >= 2.5 &&
+        rec.slMarginPct <= 8.0 &&
+        rec.slMarginPct === rec.slStressTest?.recommendedSlPct,
+      `SL must be ATR/leverage-calibrated within [2.5%, 8.0%] (got ${rec.slMarginPct}%)`
+    );
     eq(rec.tpSlBasis, 'INVESTED_MARGIN', 'TP/SL basis must explicitly be INVESTED_MARGIN');
     eq(rec.probabilityStatus, 'CALIBRATED', 'must empirically calibrate when >=100 bars and >=8 samples exist');
     ok(
@@ -688,7 +693,12 @@ test('ZEC monitor: uses dynamic ATR range, isolated state file, and filters stri
     eq(rec.displayInstrument, 'ZEC-USD UM X-PERP', 'display instrument is ZEC-USD UM X-PERP');
     eq(rec.gridNum, 10, 'must recommend 10 grids for ZEC');
     eq(rec.tpMarginPct, 5, 'ZEC TP is 5% invested margin');
-    eq(rec.slMarginPct, 2.5, 'ZEC SL is 2.5% invested margin');
+    ok(
+      rec.slMarginPct >= 2.5 &&
+        rec.slMarginPct <= 8.0 &&
+        rec.slMarginPct === rec.slStressTest?.recommendedSlPct,
+      `ZEC SL is ATR/leverage-calibrated (got ${rec.slMarginPct}%)`
+    );
     ok(rec.rangeSpanUSD >= 20 && rec.rangeSpanUSD <= 150, `ZEC ATR span is realistic (${rec.rangeSpanUSD})`);
     ok(
       Math.abs((rec.maxPx - rec.minPx) - rec.rangeSpanUSD) < 1e-6,
@@ -3294,7 +3304,12 @@ test('TOP_MOVER dynamic slot: resolves top 24h <= $0.20 coin, computes adaptive 
       'TOP_MOVER sizing guarantees >= $5.50 notional per grid across all grids'
     );
     eq(rec.tpMarginPct, 5, 'preserves 5% TP on margin');
-    eq(rec.slMarginPct, 2.5, 'preserves 2.5% SL on margin');
+    ok(
+      rec.slMarginPct >= 2.5 &&
+        rec.slMarginPct <= 8.0 &&
+        rec.slMarginPct === rec.slStressTest?.recommendedSlPct,
+      `TOP_MOVER SL is ATR/leverage-calibrated (got ${rec.slMarginPct}%)`
+    );
     ok(rec.minPx > 0 && rec.minPx < currentPx && currentPx < rec.maxPx, 'sub-$0.20 range brackets current price without clamp loss');
     ok(rec.maxPx - rec.minPx > 0.001 && rec.maxPx - rec.minPx < 0.1, 'adaptive sub-$0.20 grid span scales proportionally to price/ATR');
     ok(registeredRpi.includes('ALLO-USD_UM_XPERP-310530'), 'registers resolved TOP_MOVER contract in RPI feed');
@@ -5585,6 +5600,468 @@ test('IA-ASG hardening: NES counterfactual never auto-exits; TOP_MOVER isolates 
     eq(stopCalls.length, 1, 'real liquidation emergency triggers stopNativeContractGrid');
     eq(stopCalls[0].algoId, 'REAL_LIQ_BOT_1', 'stops the exact bot under liquidation danger');
     ok(posApiCalls > 0, 'queries OKX grid positions');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 28. Volatility Leverage Cap (HIGH<=6x, EXTREME<=5x) & ATR/Leverage-Calibrated SL
+// ---------------------------------------------------------------------------
+test('volatility leverage cap & ATR SL calibration: caps HIGH<=6x / EXTREME<=5x on TOP_MOVER and replaces fixed 2.5% SL with recommendedSlPct', async () => {
+  // 1) Unit tests for computeOptimalXPerpSizing volatility leverage caps
+  const normalSizing = computeOptimalXPerpSizing({
+    asset: 'TOP_MOVER',
+    currentPrice: 0.14,
+    rangeSpanUSD: 0.02,
+    gridNum: 30,
+    gridStepUSD: 0.0007,
+    atr1hPct: 1.8,
+    volatilityRegime: 'NORMAL',
+    configMarginUSD: 25,
+    configLeverage: 3,
+  });
+  eq(normalSizing.recommendedLeverage, 10, 'NORMAL volatility keeps 10x when atr1hPct < 2.2%');
+
+  const highVolSizing = computeOptimalXPerpSizing({
+    asset: 'TOP_MOVER',
+    currentPrice: 0.14,
+    rangeSpanUSD: 0.02,
+    gridNum: 30,
+    gridStepUSD: 0.0007,
+    atr1hPct: 1.8, // previously got 10x unconditionally
+    volatilityRegime: 'HIGH',
+    configMarginUSD: 25,
+    configLeverage: 3,
+  });
+  eq(highVolSizing.recommendedLeverage, 6, 'HIGH volatility caps TOP_MOVER leverage at 6x');
+  ok(highVolSizing.sizingNote.includes('plafon vol. HIGH max 6x'), 'explains HIGH vol cap in sizingNote');
+
+  const extremeVolSizing = computeOptimalXPerpSizing({
+    asset: 'TOP_MOVER',
+    currentPrice: 0.14,
+    rangeSpanUSD: 0.02,
+    gridNum: 30,
+    gridStepUSD: 0.0007,
+    atr1hPct: 1.8,
+    volatilityRegime: 'EXTREME',
+    configMarginUSD: 25,
+    configLeverage: 3,
+  });
+  eq(extremeVolSizing.recommendedLeverage, 5, 'EXTREME volatility caps TOP_MOVER leverage at 5x');
+
+  const btcHighVolSizing = computeOptimalXPerpSizing({
+    asset: 'BTC',
+    currentPrice: 90000,
+    rangeSpanUSD: 1000,
+    gridNum: 10,
+    gridStepUSD: 100,
+    atr1hPct: 1.6,
+    volatilityRegime: 'HIGH',
+    configMarginUSD: 100,
+    configLeverage: 10,
+  });
+  eq(btcHighVolSizing.recommendedLeverage, 6, 'HIGH volatility caps non-TOP_MOVER leverage at 6x when configLeverage=10');
+
+  // 2) Full STRK-like TOP_MOVER monitor in HIGH volatility (atr1hPct ~ 1.6%, elevated recent 15m/session volatility)
+  const dir = makeTempDir();
+  try {
+    const startTs = Date.UTC(2026, 11, 15, 0, 0, 0);
+    const klines1h: Kline[] = [];
+    let px = 0.14;
+    for (let i = 0; i < 180; i++) {
+      const isRecentHighVol = i >= 165;
+      const amp = isRecentHighVol ? 0.0014 : 0.0004;
+      const open = px;
+      const close = parseFloat((px + (i % 2 === 0 ? amp * 0.6 : -amp * 0.5)).toFixed(5));
+      const high = parseFloat((Math.max(open, close) + amp).toFixed(5));
+      const low = parseFloat((Math.min(open, close) - amp).toFixed(5));
+      klines1h.push({
+        timestamp: startTs + i * 3600_000,
+        open,
+        high,
+        low,
+        close,
+        volume: 500_000,
+      });
+      px = close;
+    }
+    const klines15m: Kline[] = [];
+    let px15 = px;
+    for (let i = 0; i < 120; i++) {
+      const open = px15;
+      const close = parseFloat((px15 + (i % 2 === 0 ? 0.0005 : -0.0004)).toFixed(5));
+      const high = parseFloat((Math.max(open, close) + 0.0007).toFixed(5));
+      const low = parseFloat((Math.min(open, close) - 0.0007).toFixed(5));
+      klines15m.push({
+        timestamp: startTs + 180 * 3600_000 + i * 900_000,
+        open,
+        high,
+        low,
+        close,
+        volume: 150_000,
+      });
+      px15 = close;
+    }
+    const klines4h = makeOscillatingBtcKlines(80, 0.14).map((k) => ({
+      ...k,
+      open: Number((k.open / 600_000).toFixed(5)),
+      high: Number((k.high / 600_000).toFixed(5)),
+      low: Number((k.low / 600_000).toFixed(5)),
+      close: Number((k.close / 600_000).toFixed(5)),
+    }));
+    const currentPx = klines15m[klines15m.length - 1].close;
+
+    const okxPort: BtcReadOnlyOkxPort = {
+      hasCredentials: () => false,
+      isCredentialsPermanentlyFailed: () => false,
+      resolveLiveInstrumentId: async () => 'STRK-USD_UM_XPERP-310919',
+      findTopGainerXPerpCandidate: async () => ({
+        instId: 'STRK-USD_UM_XPERP-310919',
+        baseSymbol: 'STRK',
+        currentPrice: currentPx,
+        priceChange24hPct: 24.5,
+        turnover24hUSDT: 6_500_000,
+      }),
+      getKlines: async (_sym, interval) =>
+        interval === '15m' ? klines15m : interval === '4H' ? klines4h : klines1h,
+      getTickerPrice: async () => currentPx,
+      fetchMarketIntelligenceExtras: async () => ({
+        openInterestUSD: 4_000_000,
+        fundingRatePct: 0.01,
+        nextFundingRatePct: 0.01,
+        orderBookImbalance: -0.1,
+        orderBookDepthUSD: 250_000,
+        spreadBps: 3.0,
+      }),
+      getNativeContractGridBots: async () => [],
+      getNativeContractGridDetails: async () => null,
+    };
+
+    const monitor = new BtcXPerpSignalMonitor(okxPort, { asset: 'TOP_MOVER', dataDir: dir });
+    const rec = await monitor.runMarketAnalysis('MANUAL');
+    ok(
+      rec.volatilityRegime?.regime === 'HIGH' || rec.volatilityRegime?.regime === 'EXTREME',
+      `detects HIGH/EXTREME volatility (got ${rec.volatilityRegime?.regime})`
+    );
+    ok(
+      (rec.recommendedLeverage ?? 99) <= 6,
+      `caps TOP_MOVER recommendedLeverage <= 6x in HIGH/EXTREME vol (got ${rec.recommendedLeverage}x)`
+    );
+    ok(
+      rec.slMarginPct > 2.5 && rec.slMarginPct <= 8.0,
+      `uses ATR/leverage-calibrated SL above 2.5% (got ${rec.slMarginPct}%)`
+    );
+    eq(rec.slMarginPct, rec.slStressTest!.recommendedSlPct, 'rec.slMarginPct matches slStressTest.recommendedSlPct');
+    eq(
+      rec.directionalCalculation?.slMarginPct,
+      rec.slMarginPct,
+      'directionalCalculation reflects calibrated SL'
+    );
+
+    // Updating liveLeverage to 10 still enforces volatility cap on simulated leverage & keeps SL calibrated
+    monitor.updateConfig({ rpi: { ...monitor.getFullStatus().config.rpi!, liveLeverage: 10 } });
+    const updatedRec = monitor.getFullStatus().activeRecommendation!;
+    ok(
+      (updatedRec.slStressTest?.simulatedLeverage ?? 99) <= 6,
+      `recomputed slStressTest respects HIGH/EXTREME volatility cap (got ${updatedRec.slStressTest?.simulatedLeverage}x)`
+    );
+    eq(
+      updatedRec.slMarginPct,
+      updatedRec.slStressTest!.recommendedSlPct,
+      'recomputed slMarginPct stays synced with recommendedSlPct'
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 29. TOP_MOVER Backup Candidate (Varianta de rezerva #2), Switching & Auto-Failover
+// ---------------------------------------------------------------------------
+test('TOP_MOVER backup variant: returns backupCandidates in OKXAdapter, switches PRIMARY<->BACKUP, persists selection, and auto-fails over on data error', async () => {
+  // 1) OKXAdapter returns primary + backupCandidates
+  const adapter = new OKXAdapter('', '', '', false, 'EEA');
+  (adapter as any).lastBulkInstrumentsLoadTime = Date.now();
+  (adapter as any).instrumentFilters = new Map([
+    ['APE-USD_UM_XPERP-310919', { ctVal: 10 }],
+    ['STRK-USD_UM_XPERP-310919', { ctVal: 10 }],
+    ['ALLO-USD_UM_XPERP-310919', { ctVal: 10 }],
+  ]);
+  (adapter as any).instrumentCatalogMeta = new Map([
+    ['APE-USD_UM_XPERP-310919', { state: 'live', instCategory: '1' }],
+    ['STRK-USD_UM_XPERP-310919', { state: 'live', instCategory: '1' }],
+    ['ALLO-USD_UM_XPERP-310919', { state: 'live', instCategory: '1' }],
+  ]);
+  (adapter as any).getCachedFuturesTickers = async () => [
+    { instId: 'STRK-USD_UM_XPERP-310919', last: '0.14', open24h: '0.10', bidPx: '0.1399', askPx: '0.1401', vol24h: '500000' },
+    { instId: 'ALLO-USD_UM_XPERP-310919', last: '0.11', open24h: '0.09', bidPx: '0.1099', askPx: '0.1101', vol24h: '400000' },
+    { instId: 'APE-USD_UM_XPERP-310919', last: '0.08', open24h: '0.07', bidPx: '0.0799', askPx: '0.0801', vol24h: '300000' },
+  ];
+  const continuousBars: Kline[] = Array.from({ length: 24 }, (_, idx) => ({
+    timestamp: Date.now() - (24 - idx) * 3600_000,
+    open: 0.1,
+    high: 0.11,
+    low: 0.09,
+    close: 0.1,
+    volume: 50000,
+  }));
+  (adapter as any).getKlines = async () => continuousBars;
+
+  const topRes = await adapter.findTopGainerXPerpCandidate({
+    maxPriceUSDT: 0.2,
+    excludeBaseAssets: ['BTC', 'ETH', 'ZEC'],
+  });
+  eq(topRes?.baseSymbol, 'STRK', 'primary TOP_MOVER is top gainer STRK');
+  ok((topRes?.backupCandidates?.length ?? 0) >= 2, 'returns at least 2 backupCandidates alongside primary');
+  eq(topRes?.backupCandidates?.[0]?.baseSymbol, 'ALLO', 'first backup candidate is #2 ALLO');
+  eq(topRes?.backupCandidates?.[0]?.rank, 2, 'backup rank is 2');
+  eq(topRes?.backupCandidates?.[0]?.isBackup, true, 'backup flag set');
+  eq(topRes?.backupCandidates?.[1]?.baseSymbol, 'APE', 'second backup candidate is #3 APE');
+
+  // 2) Monitor selection switching PRIMARY <-> BACKUP, RPI pre-registration, persistence & auto-failover
+  const dir = makeTempDir();
+  try {
+    const mkSubKlines = (base: number): Kline[] =>
+      makeOscillatingBtcKlines(180, 90000).map((k) => ({
+        ...k,
+        open: Number(((k.open / 90000) * base).toFixed(5)),
+        high: Number(((k.high / 90000) * base).toFixed(5)),
+        low: Number(((k.low / 90000) * base).toFixed(5)),
+        close: Number(((k.close / 90000) * base).toFixed(5)),
+      }));
+
+    let failStrkKlines = false;
+    const registeredRpi: string[] = [];
+    const okxPort: BtcReadOnlyOkxPort = {
+      hasCredentials: () => false,
+      isCredentialsPermanentlyFailed: () => false,
+      resolveLiveInstrumentId: async (id) => id || 'STRK-USD_UM_XPERP-310919',
+      registerRpiSymbols: (syms) => {
+        for (const s of syms) if (!registeredRpi.includes(s)) registeredRpi.push(s);
+      },
+      findTopGainerXPerpCandidate: async () => ({
+        instId: 'STRK-USD_UM_XPERP-310919',
+        baseSymbol: 'STRK',
+        currentPrice: 0.14,
+        priceChange24hPct: 40.0,
+        turnover24hUSDT: 700_000,
+        backupCandidates: [
+          {
+            instId: 'ALLO-USD_UM_XPERP-310919',
+            baseSymbol: 'ALLO',
+            currentPrice: 0.11,
+            priceChange24hPct: 22.2,
+            turnover24hUSDT: 440_000,
+            rank: 2,
+            isBackup: true,
+          },
+        ],
+      }),
+      getKlines: async (sym) => {
+        if (failStrkKlines && sym.startsWith('STRK')) {
+          throw new Error('STRK klines unavailable');
+        }
+        return mkSubKlines(sym.startsWith('ALLO') ? 0.11 : 0.14);
+      },
+      getTickerPrice: async (sym) => (sym.startsWith('ALLO') ? 0.11 : 0.14),
+      fetchMarketIntelligenceExtras: async () => ({
+        openInterestUSD: 3_000_000,
+        fundingRatePct: 0.01,
+        nextFundingRatePct: 0.01,
+        orderBookImbalance: 0.1,
+        orderBookDepthUSD: 200_000,
+        spreadBps: 3.0,
+      }),
+      getNativeContractGridBots: async () => [],
+      getNativeContractGridDetails: async () => null,
+    };
+
+    const monitor = new BtcXPerpSignalMonitor(okxPort, { asset: 'TOP_MOVER', dataDir: dir });
+    const recPrimary = await monitor.runMarketAnalysis('MANUAL');
+    eq(recPrimary.baseSymbol, 'STRK', 'default PRIMARY mode analyzes STRK');
+    ok(registeredRpi.includes('STRK-USD_UM_XPERP-310919'), 'registers primary RPI symbol');
+    ok(registeredRpi.includes('ALLO-USD_UM_XPERP-310919'), 'pre-registers backup RPI symbol');
+
+    const statusPrimary = monitor.getFullStatus();
+    eq(statusPrimary.topMoverSelection, 'PRIMARY', 'status reports PRIMARY selection');
+    eq(statusPrimary.topMoverCandidates?.length, 2, 'exposes primary + backup candidates');
+    eq(statusPrimary.topMoverBackupCandidate?.baseSymbol, 'ALLO', 'exposes ALLO as backup candidate');
+
+    // Switch to BACKUP (#2 ALLO)
+    monitor.updateConfig({ topMoverSelection: 'BACKUP' });
+    const recBackup = await monitor.runMarketAnalysis('MANUAL');
+    eq(recBackup.baseSymbol, 'ALLO', 'BACKUP mode analyzes #2 ALLO');
+    eq(recBackup.instId, 'ALLO-USD_UM_XPERP-310919', 'recommendation targets backup instId');
+    eq(monitor.getStatusSummary().topMoverSelection, 'BACKUP', 'summary preserves BACKUP selection');
+
+    // Reload from disk preserves BACKUP selection and candidates
+    const reloaded = new BtcXPerpSignalMonitor(okxPort, { asset: 'TOP_MOVER', dataDir: dir });
+    eq(reloaded.getConfig().topMoverSelection, 'BACKUP', 'topMoverSelection persists across reload');
+    eq(reloaded.getFullStatus().topMoverBackupCandidate?.baseSymbol, 'ALLO', 'backup candidate persists across reload');
+
+    // Switch back to PRIMARY and simulate STRK klines outage -> auto-failover to backup ALLO
+    reloaded.updateConfig({ topMoverSelection: 'PRIMARY' });
+    failStrkKlines = true;
+    const recFailover = await reloaded.runMarketAnalysis('MANUAL');
+    eq(recFailover.baseSymbol, 'ALLO', 'auto-fails over to backup ALLO when primary klines fetch fails');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 30. TOP_MOVER #3 Candidate: Top 24h Drop (TOP_LOSER) & Predominant LONG Bias
+// ---------------------------------------------------------------------------
+test('TOP_MOVER #3 TOP_LOSER: selects biggest 24h drop in OKXAdapter, defaults to LONG (Long Grid) in AUTO even on bearish tape, persists, and respects manual overrides', async () => {
+  // 1) OKXAdapter selects #1 top gainer, #2 backup gainer, #3 top biggest 24h drop
+  const adapter = new OKXAdapter('', '', '', false, 'EEA');
+  (adapter as any).lastBulkInstrumentsLoadTime = Date.now();
+  (adapter as any).instrumentFilters = new Map([
+    ['STRK-USD_UM_XPERP-310919', { ctVal: 10 }],
+    ['ALLO-USD_UM_XPERP-310919', { ctVal: 10 }],
+    ['PEPE-USD_UM_XPERP-310919', { ctVal: 10 }],
+    ['DOGE-USD_UM_XPERP-310919', { ctVal: 10 }],
+  ]);
+  (adapter as any).instrumentCatalogMeta = new Map([
+    ['STRK-USD_UM_XPERP-310919', { state: 'live', instCategory: '1' }],
+    ['ALLO-USD_UM_XPERP-310919', { state: 'live', instCategory: '1' }],
+    ['PEPE-USD_UM_XPERP-310919', { state: 'live', instCategory: '1' }],
+    ['DOGE-USD_UM_XPERP-310919', { state: 'live', instCategory: '1' }],
+  ]);
+  (adapter as any).getCachedFuturesTickers = async () => [
+    { instId: 'STRK-USD_UM_XPERP-310919', last: '0.14', open24h: '0.10', bidPx: '0.1399', askPx: '0.1401', vol24h: '500000' }, // +40%
+    { instId: 'ALLO-USD_UM_XPERP-310919', last: '0.11', open24h: '0.09', bidPx: '0.1099', askPx: '0.1101', vol24h: '400000' }, // +22.2%
+    { instId: 'PEPE-USD_UM_XPERP-310919', last: '0.088', open24h: '0.10', bidPx: '0.0879', askPx: '0.0881', vol24h: '350000' }, // -12%
+    { instId: 'DOGE-USD_UM_XPERP-310919', last: '0.072', open24h: '0.10', bidPx: '0.0719', askPx: '0.0721', vol24h: '450000' }, // -28%
+  ];
+  const continuousBars: Kline[] = Array.from({ length: 24 }, (_, idx) => ({
+    timestamp: Date.now() - (24 - idx) * 3600_000,
+    open: 0.1,
+    high: 0.11,
+    low: 0.09,
+    close: 0.1,
+    volume: 50000,
+  }));
+  (adapter as any).getKlines = async () => continuousBars;
+
+  const topRes = await adapter.findTopGainerXPerpCandidate({
+    maxPriceUSDT: 0.2,
+    excludeBaseAssets: ['BTC', 'ETH', 'ZEC'],
+  });
+  eq(topRes?.baseSymbol, 'STRK', '#1 is top gainer STRK');
+  eq(topRes?.backupCandidates?.length, 2, 'returns #2 backup gainer + #3 top loser');
+  eq(topRes?.backupCandidates?.[0]?.baseSymbol, 'ALLO', '#2 is backup gainer ALLO');
+  eq(topRes?.backupCandidates?.[0]?.candidateRole, 'BACKUP_GAINER', '#2 role is BACKUP_GAINER');
+  eq(topRes?.backupCandidates?.[1]?.baseSymbol, 'DOGE', '#3 is biggest 24h drop DOGE (-28%)');
+  eq(topRes?.backupCandidates?.[1]?.rank, 3, '#3 rank is 3');
+  eq(topRes?.backupCandidates?.[1]?.candidateRole, 'TOP_LOSER', '#3 role is TOP_LOSER');
+  eq(topRes?.backupCandidates?.[1]?.preferredDirection, 'LONG', '#3 preferredDirection is LONG');
+  ok((topRes?.backupCandidates?.[1]?.priceChange24hPct ?? 0) < -20, '#3 has negative 24h change');
+
+  // 2) Monitor selection TOP_LOSER runs predominantly LONG (Long Grid) in AUTO even with downtrend klines
+  const dir = makeTempDir();
+  try {
+    const mkDowntrendSubKlines = (base: number): Kline[] => {
+      const startTs = Date.UTC(2026, 10, 1, 0, 0, 0);
+      const out: Kline[] = [];
+      let prev = base * 1.4;
+      for (let i = 0; i < 180; i++) {
+        const target = base * (1.4 - (0.4 * i) / 179) + Math.sin(i / 4) * (base * 0.015);
+        const close = Number(Math.max(base * 0.5, target).toFixed(5));
+        const open = Number(prev.toFixed(5));
+        const high = Number((Math.max(open, close) * 1.008).toFixed(5));
+        const low = Number((Math.min(open, close) * 0.992).toFixed(5));
+        out.push({
+          timestamp: startTs + i * 3600_000,
+          open,
+          high,
+          low,
+          close,
+          volume: 40000 + (i % 7) * 5000,
+        });
+        prev = close;
+      }
+      return out;
+    };
+
+    const registeredRpi: string[] = [];
+    const okxPort: BtcReadOnlyOkxPort = {
+      hasCredentials: () => false,
+      isCredentialsPermanentlyFailed: () => false,
+      resolveLiveInstrumentId: async (id) => id || 'STRK-USD_UM_XPERP-310919',
+      registerRpiSymbols: (syms) => {
+        for (const s of syms) if (!registeredRpi.includes(s)) registeredRpi.push(s);
+      },
+      findTopGainerXPerpCandidate: async () => ({
+        instId: 'STRK-USD_UM_XPERP-310919',
+        baseSymbol: 'STRK',
+        currentPrice: 0.14,
+        priceChange24hPct: 40.0,
+        turnover24hUSDT: 700_000,
+        backupCandidates: [
+          {
+            instId: 'ALLO-USD_UM_XPERP-310919',
+            baseSymbol: 'ALLO',
+            currentPrice: 0.11,
+            priceChange24hPct: 22.2,
+            turnover24hUSDT: 440_000,
+            rank: 2,
+            isBackup: true,
+            candidateRole: 'BACKUP_GAINER',
+          },
+          {
+            instId: 'DOGE-USD_UM_XPERP-310919',
+            baseSymbol: 'DOGE',
+            currentPrice: 0.072,
+            priceChange24hPct: -28.0,
+            turnover24hUSDT: 324_000,
+            rank: 3,
+            isBackup: true,
+            candidateRole: 'TOP_LOSER',
+            preferredDirection: 'LONG',
+          },
+        ],
+      }),
+      getKlines: async (sym) =>
+        mkDowntrendSubKlines(sym.startsWith('DOGE') ? 0.072 : sym.startsWith('ALLO') ? 0.11 : 0.14),
+      getTickerPrice: async (sym) =>
+        sym.startsWith('DOGE') ? 0.072 : sym.startsWith('ALLO') ? 0.11 : 0.14,
+      fetchMarketIntelligenceExtras: async () => ({
+        openInterestUSD: 3_000_000,
+        fundingRatePct: -0.02,
+        nextFundingRatePct: -0.01,
+        orderBookImbalance: -0.2,
+        orderBookDepthUSD: 200_000,
+        spreadBps: 3.0,
+      }),
+      getNativeContractGridBots: async () => [],
+      getNativeContractGridDetails: async () => null,
+    };
+
+    const monitor = new BtcXPerpSignalMonitor(okxPort, { asset: 'TOP_MOVER', dataDir: dir });
+    await monitor.runMarketAnalysis('MANUAL');
+    ok(registeredRpi.includes('DOGE-USD_UM_XPERP-310919'), 'pre-registers #3 TOP_LOSER RPI symbol');
+    eq(monitor.getStatusSummary().topMoverLoserCandidate?.baseSymbol, 'DOGE', 'exposes topMoverLoserCandidate in summary');
+
+    // Switch to #3 TOP_LOSER in AUTO mode
+    monitor.updateConfig({ topMoverSelection: 'TOP_LOSER', preferredDirectionMode: 'AUTO' });
+    const recLoser = await monitor.runMarketAnalysis('MANUAL');
+    eq(recLoser.baseSymbol, 'DOGE', 'TOP_LOSER mode analyzes DOGE');
+    eq(recLoser.topMoverCandidateRole, 'TOP_LOSER', 'recommendation carries TOP_LOSER role');
+    eq(recLoser.direction, 'LONG', 'TOP_LOSER defaults predominantly to LONG even on bearish 1H indicators');
+    eq(recLoser.recommendedBotType, 'Long Grid', 'TOP_LOSER uses Long Grid strategy in AUTO mode');
+
+    // Persistence across reload
+    const reloaded = new BtcXPerpSignalMonitor(okxPort, { asset: 'TOP_MOVER', dataDir: dir });
+    eq(reloaded.getConfig().topMoverSelection, 'TOP_LOSER', 'TOP_LOSER selection persists across reload');
+    eq(reloaded.getFullStatus().topMoverLoserCandidate?.baseSymbol, 'DOGE', 'loser candidate persists across reload');
+
+    // Explicit user overrides (e.g. SHORT or NEUTRAL) remain respected on TOP_LOSER
+    reloaded.updateConfig({ preferredDirectionMode: 'SHORT' });
+    eq(reloaded.getFullStatus().activeRecommendation?.direction, 'SHORT', 'explicit SHORT override respected on TOP_LOSER');
+    reloaded.updateConfig({ preferredDirectionMode: 'AUTO' });
+    eq(reloaded.getFullStatus().activeRecommendation?.direction, 'LONG', 'returning to AUTO restores LONG on TOP_LOSER');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

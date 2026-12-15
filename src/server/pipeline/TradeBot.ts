@@ -47,6 +47,7 @@ import {
   BtcXPerpSignalMonitor,
   evaluateLiveEligibility,
   evaluateRpiFactor,
+  getVolatilityLeverageCap,
   rankXPerpCandidates,
   sanitizeAutoManagementConfig,
   sanitizePreferredDirectionMode,
@@ -57,6 +58,7 @@ import {
 import {
   computeAttributionSummary,
   computePortfolioCorrelationAndExposure,
+  computeSlStressTest,
 } from '../engine/grid/xPerpAnalytics';
 import { extractBaseSymbolFromXPerp, formatXPerpDisplayInstrument } from '../../shared/xPerpFormat';
 import { NeutralGridAnalyzer } from '../engine/grid/NeutralGridAnalyzer';
@@ -2992,6 +2994,11 @@ export class TradeBot {
       if (topMover?.instId && !resolved.includes(topMover.instId)) {
         resolved.push(topMover.instId);
       }
+      for (const b of topMover?.backupCandidates || []) {
+        if (b?.instId && !resolved.includes(b.instId)) {
+          resolved.push(b.instId);
+        }
+      }
     } catch {}
     this.okxAdapter.registerRpiSymbols(resolved);
   }
@@ -3604,6 +3611,8 @@ export class TradeBot {
         invalidatedAt: rec.invalidatedAt,
         finalScore: freshFinalScore,
         directionOverrideMode: rec.directionOverrideMode,
+        direction: rec.direction,
+        topMoverCandidateRole: rec.topMoverCandidateRole,
       },
       minProbabilityEdgePct: monitor.getConfig().minProbabilityEdgePct,
       rpiEval: freshRpiEval,
@@ -3624,14 +3633,15 @@ export class TradeBot {
       return { success: false, avoided: true, error: reason, decision };
     }
 
+    const volLevCap = getVolatilityLeverageCap(rec.volatilityRegime?.regime);
     const defaultMargin =
       targetAsset === 'TOP_MOVER' && rec.recommendedMarginUSD
         ? Math.max(rpiCfg.liveMarginUSDT, rec.recommendedMarginUSD)
         : rpiCfg.liveMarginUSDT;
     const defaultLev =
       targetAsset === 'TOP_MOVER' && rec.recommendedLeverage
-        ? Math.max(rpiCfg.liveLeverage, rec.recommendedLeverage)
-        : rpiCfg.liveLeverage;
+        ? Math.min(volLevCap, Math.max(rpiCfg.liveLeverage, rec.recommendedLeverage))
+        : Math.min(volLevCap, rpiCfg.liveLeverage);
     const marginUSDT = Math.max(5, Number(options?.marginUSDT ?? defaultMargin) || 25);
     const leverage = Math.max(1, Math.min(20, Math.round(Number(options?.leverage ?? defaultLev) || 3)));
     const totalNotionalUSD = marginUSDT * leverage;
@@ -3656,6 +3666,27 @@ export class TradeBot {
         ? 'short'
         : 'neutral';
 
+    let calibratedStopLossPct = rec.slMarginPct || rec.slStressTest?.recommendedSlPct || 2.5;
+    if (
+      rec.indicators?.atr1hPct !== undefined &&
+      (rec.slStressTest?.simulatedLeverage !== leverage || !rec.slMarginPct)
+    ) {
+      const liveSlStress = computeSlStressTest({
+        asset: targetAsset,
+        currentPrice: livePriceNow || rec.currentPrice,
+        minPx: rec.minPx,
+        maxPx: rec.maxPx,
+        gridNum: effectiveGridNum,
+        botType: chosenBotType,
+        openPositionOnCreation: Boolean(rec.openPositionOnCreation),
+        marginUSD: marginUSDT,
+        leverage,
+        atr1hPct: rec.indicators.atr1hPct,
+        atr15mPct: rec.indicators.atr15mPct ?? rec.indicators.atr1hPct * 0.45,
+      });
+      calibratedStopLossPct = liveSlStress.recommendedSlPct || calibratedStopLossPct;
+    }
+
     const createRes = await this.createNativeGridBot({
       instId: rec.instId,
       minPx: rec.minPx,
@@ -3664,7 +3695,7 @@ export class TradeBot {
       runType: '1',
       lever: leverage,
       sz: marginUSDT,
-      stopLossPct: rec.slMarginPct,
+      stopLossPct: calibratedStopLossPct,
       takeProfitPct: rec.tpMarginPct,
       stopOnRangeBreakout: true,
       botDirection,
