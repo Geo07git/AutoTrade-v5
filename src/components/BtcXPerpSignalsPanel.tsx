@@ -2098,7 +2098,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                           {bot.totalPnlUSD.toFixed(2)} ({bot.totalPnlPct >= 0 ? '+' : ''}
                           {bot.totalPnlPct.toFixed(2)}%)
                         </div>
-                        <div className="text-[10px] text-zinc-400">
+                        <div className="text-[12px] font-bold text-[#040404] bg-[#f5f50d] underline">
                           G:{bot.gridProfitUSD >= 0 ? '+' : ''}
                           {bot.gridProfitUSD.toFixed(2)} · U:{bot.floatProfitUSD >= 0 ? '+' : ''}
                           {bot.floatProfitUSD.toFixed(2)} · {bot.arbitrageNum}arb
