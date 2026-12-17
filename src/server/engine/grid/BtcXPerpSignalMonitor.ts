@@ -27,12 +27,15 @@ import {
   XPerpBotEntryContext,
   XPerpBotLimitStatus,
   XPerpBotTypeRecommendation,
+  XPerpCemSnapshot,
+  XPerpCemState,
   XPerpDirectionOverrideMode,
   XPerpDirectionalGridCalculation,
   XPerpIaAsgAuditSnapshot,
   XPerpInventoryAdvisoryState,
   XPerpLiveEligibilityStatus,
   XPerpPostMortemCheck,
+  XPerpPostMortemExitType,
   XPerpPostMortemVerdict,
   XPerpTopMoverCandidate,
   XPerpTopMoverCandidateRole,
@@ -69,6 +72,10 @@ import {
   evaluateNativeBotInventoryAdvisory,
   InventoryMarketContext,
 } from './GridInventoryAdvisor';
+import {
+  evaluateCemRetrospectiveQuality,
+  evaluatePortfolioCapitalEfficiency,
+} from './CapitalEfficiencyMonitor';
 import {
   computeAdaptiveAtrDecimals,
   computeAdaptiveGridDecimals,
@@ -413,13 +420,34 @@ export function computeProgressiveBreakEvenFloorPct(params: {
 
 export function detectPostMortemExitType(
   closeReasonLabel?: string
-): XPerpPostMortemCheck['exitType'] | null {
+): 'TRAILING_TP' | 'PROFIT_LOCK' | 'BREAK_EVEN' | 'EMERGENCY_EXIT' | null {
   if (!closeReasonLabel) return null;
   if (closeReasonLabel.includes('Trailing TP declanșat')) return 'TRAILING_TP';
   if (closeReasonLabel.includes('Profit-Lock')) return 'PROFIT_LOCK';
   if (closeReasonLabel.includes('Break-Even declanșat')) return 'BREAK_EVEN';
   if (closeReasonLabel.includes('Ieșire de urgență')) return 'EMERGENCY_EXIT';
   return null;
+}
+
+export function classifyPostMortemCloseType(
+  closeReasonLabel?: string,
+  cancelType?: string,
+  state?: string
+): XPerpPostMortemExitType {
+  const autoExit = detectPostMortemExitType(closeReasonLabel);
+  if (autoExit) return autoExit;
+  const label = String(closeReasonLabel || '').toLowerCase();
+  const ct = String(cancelType || '').toLowerCase();
+  if (label.includes('take profit') || ct === '2' || ct.includes('tp')) return 'TP';
+  if (label.includes('stop loss') || ct === '3' || ct.includes('sl')) return 'SL';
+  if (
+    label.includes('manual') ||
+    ct === '1' ||
+    state === 'no_close_position'
+  ) {
+    return 'MANUAL';
+  }
+  return 'OTHER';
 }
 
 export function classifyPostMortemMove(params: {
@@ -729,6 +757,7 @@ interface PersistedBtcSignalsState {
   botArbitrageTracking?: Record<string, { lastArbitrageNum: number; lastArbitrageAt: number }>;
   botEntryContexts?: Record<string, XPerpBotEntryContext>;
   inventoryAdvisoryStates?: Record<string, XPerpInventoryAdvisoryState>;
+  cemStates?: Record<string, XPerpCemState>;
   attributionArchive?: XPerpAttributionRecord[];
 }
 
@@ -2828,6 +2857,7 @@ export class BtcXPerpSignalMonitor {
       botArbitrageTracking: {},
       botEntryContexts: {},
       inventoryAdvisoryStates: {},
+      cemStates: {},
       attributionArchive: [],
     };
 
@@ -2942,6 +2972,10 @@ export class BtcXPerpSignalMonitor {
         inventoryAdvisoryStates:
           parsed.inventoryAdvisoryStates && typeof parsed.inventoryAdvisoryStates === 'object'
             ? parsed.inventoryAdvisoryStates
+            : {},
+        cemStates:
+          parsed.cemStates && typeof parsed.cemStates === 'object'
+            ? parsed.cemStates
             : {},
         attributionArchive: Array.isArray(parsed.attributionArchive)
           ? parsed.attributionArchive
@@ -4227,6 +4261,15 @@ export class BtcXPerpSignalMonitor {
       }
     }
 
+    if (!bot.cemSnapshots || bot.cemSnapshots.length === 0) {
+      const liveCem = this.state.cemStates?.[algoId]?.snapshots;
+      if (Array.isArray(liveCem) && liveCem.length > 0) {
+        bot.cemSnapshots = liveCem.slice(-10).map((s) => ({ ...s }));
+      } else if (Array.isArray(archived?.cemSnapshots) && archived.cemSnapshots.length > 0) {
+        bot.cemSnapshots = archived.cemSnapshots.slice(-10).map((s) => ({ ...s }));
+      }
+    }
+
     if (!bot.unitEconomics) {
       bot.unitEconomics = computeBotUnitEconomics({ bot, nowMs: bot.uTime || Date.now() });
     }
@@ -4260,6 +4303,7 @@ export class BtcXPerpSignalMonitor {
       if (!this.okxPort.hasCredentials()) {
         this.lastBotSyncError =
           'Cheile API OKX nu sunt configurate. Configurează API Key, Secret și Passphrase în tabul [5: CONEXIUNE OKX EEA].';
+        await this.evaluateClosedBotsPostMortem(new Map());
         const cap = await this.checkCapitalAvailability(false);
         await this.checkAndHandleSignalInvalidation(this.hasActiveRunningBot(), cap.hasFreeCapital);
         this.state.lastBotSyncAt = Date.now();
@@ -4486,6 +4530,9 @@ export class BtcXPerpSignalMonitor {
         await this.evaluateTrailingTpForBot(bot, isFreshBot);
         await this.evaluateAutoProtectionForBot(bot, isFreshBot, { allowEmergencyExit: true });
       }
+
+      // Independent, strictly READ-ONLY Capital Efficiency Monitor (CEM) evaluation across active bots
+      this.evaluateCapitalEfficiencyForActiveBots(activeBots, freshTelemetryIds);
 
       const mergedClosedBots = Array.from(closedMap.values())
         .map((cb) => this.enrichClosedBotMetadata(cb))
@@ -5023,6 +5070,36 @@ export class BtcXPerpSignalMonitor {
     });
   }
 
+  private evaluateCapitalEfficiencyForActiveBots(
+    activeBots: BtcMonitoredBot[],
+    freshTelemetryIds: Set<string>,
+    nowMs = Date.now()
+  ): void {
+    if (!this.state.cemStates || typeof this.state.cemStates !== 'object') {
+      this.state.cemStates = {};
+    }
+    const stagnantByAlgo: Record<string, number | undefined> = {};
+    for (const bot of activeBots) {
+      stagnantByAlgo[bot.algoId] = this.state.botArbitrageTracking?.[bot.algoId]?.lastArbitrageAt;
+    }
+    const cemResult = evaluatePortfolioCapitalEfficiency({
+      bots: activeBots,
+      cemStates: this.state.cemStates,
+      stagnantSinceByAlgoId: stagnantByAlgo,
+      freshTelemetryIds,
+      nowMs,
+    });
+    for (const bot of activeBots) {
+      const assess = cemResult.assessmentsByAlgoId[bot.algoId];
+      const nextSt = cemResult.nextStates[bot.algoId];
+      if (assess && nextSt) {
+        bot.capitalEfficiency = assess;
+        bot.cemSnapshots = nextSt.snapshots.map((s) => ({ ...s }));
+        this.state.cemStates[bot.algoId] = nextSt;
+      }
+    }
+  }
+
   private recordClosedBotAttribution(bot: BtcMonitoredBot): void {
     if (!Array.isArray(this.state.attributionArchive)) {
       this.state.attributionArchive = [];
@@ -5038,23 +5115,34 @@ export class BtcXPerpSignalMonitor {
     const idx = this.state.attributionArchive.findIndex((r) => r.algoId === bot.algoId);
     const prevArchived = idx >= 0 ? this.state.attributionArchive[idx] : undefined;
     let postMortem: XPerpPostMortemCheck | undefined =
-      prevArchived?.postMortem || bot.postMortem;
+      prevArchived?.postMortem ? { ...prevArchived.postMortem } : bot.postMortem ? { ...bot.postMortem } : undefined;
     if (!postMortem) {
-      const exitType = detectPostMortemExitType(bot.closeReasonLabel);
+      const exitType = classifyPostMortemCloseType(
+        bot.closeReasonLabel,
+        bot.cancelType,
+        bot.state
+      );
       const exitPrice =
         bot.currentPx > 0
           ? bot.currentPx
+          : bot.openPx && bot.openPx > 0
+          ? bot.openPx
           : this.state.currentPrice > 0
           ? this.state.currentPrice
           : 0;
-      if (exitType && exitPrice > 0) {
+      if (exitPrice > 0) {
         postMortem = {
           exitPrice,
           exitTime: bot.uTime || Date.now(),
           exitType,
+          closeReasonLabel: bot.closeReasonLabel,
+          eval15mStatus: 'PENDING',
+          eval1hStatus: 'PENDING',
           updatedAt: Date.now(),
         };
       }
+    } else if (!postMortem.closeReasonLabel && bot.closeReasonLabel) {
+      postMortem.closeReasonLabel = bot.closeReasonLabel;
     }
     if (postMortem && !bot.postMortem) {
       bot.postMortem = { ...postMortem };
@@ -5072,6 +5160,36 @@ export class BtcXPerpSignalMonitor {
     if (resolvedSnapshots && (!bot.iaAsgSnapshots || bot.iaAsgSnapshots.length === 0)) {
       bot.iaAsgSnapshots = resolvedSnapshots.map((s) => ({ ...s }));
     }
+
+    const liveCemState = this.state.cemStates?.[bot.algoId];
+    const resolvedCemSnapshots: XPerpCemSnapshot[] | undefined =
+      Array.isArray(liveCemState?.snapshots) && liveCemState.snapshots.length > 0
+        ? liveCemState.snapshots.slice(-10).map((s) => ({ ...s }))
+        : Array.isArray(bot.cemSnapshots) && bot.cemSnapshots.length > 0
+        ? bot.cemSnapshots.slice(-10).map((s) => ({ ...s }))
+        : prevArchived?.cemSnapshots && prevArchived.cemSnapshots.length > 0
+        ? prevArchived.cemSnapshots.slice(-10).map((s) => ({ ...s }))
+        : undefined;
+    if (resolvedCemSnapshots && (!bot.cemSnapshots || bot.cemSnapshots.length === 0)) {
+      bot.cemSnapshots = resolvedCemSnapshots.map((s) => ({ ...s }));
+    }
+
+    const lastCemSnap =
+      resolvedCemSnapshots && resolvedCemSnapshots.length > 0
+        ? resolvedCemSnapshots[resolvedCemSnapshots.length - 1]
+        : undefined;
+    const cemPreCloseRecommendation =
+      prevArchived?.cemPreCloseRecommendation ??
+      liveCemState?.lastAssessment?.recommendation ??
+      bot.capitalEfficiency?.recommendation ??
+      lastCemSnap?.recommendation ??
+      null;
+    const cemPreCloseScore =
+      prevArchived?.cemPreCloseScore ??
+      liveCemState?.lastAssessment?.efficiencyScore ??
+      bot.capitalEfficiency?.efficiencyScore ??
+      lastCemSnap?.efficiencyScore ??
+      null;
 
     const holdHours = parseFloat(
       Math.max(0.01, ((bot.uTime || Date.now()) - (bot.cTime || bot.uTime || Date.now())) / 3_600_000).toFixed(2)
@@ -5096,16 +5214,36 @@ export class BtcXPerpSignalMonitor {
       entryContext: existingCtx,
       postMortem,
       iaAsgSnapshots: resolvedSnapshots,
+      cemSnapshots: resolvedCemSnapshots,
+      cemPreCloseRecommendation,
+      cemPreCloseScore,
     };
+    record.cemRetrospective = evaluateCemRetrospectiveQuality(record);
 
     if (idx >= 0) {
-      this.state.attributionArchive[idx] = {
+      const mergedRecord: XPerpAttributionRecord = {
         ...this.state.attributionArchive[idx],
         ...record,
         entryContext: this.state.attributionArchive[idx].entryContext || record.entryContext,
         postMortem: this.state.attributionArchive[idx].postMortem || record.postMortem,
-        iaAsgSnapshots: record.iaAsgSnapshots || this.state.attributionArchive[idx].iaAsgSnapshots,
+        iaAsgSnapshots:
+          this.state.attributionArchive[idx].iaAsgSnapshots &&
+          this.state.attributionArchive[idx].iaAsgSnapshots!.length > 0
+            ? this.state.attributionArchive[idx].iaAsgSnapshots
+            : record.iaAsgSnapshots,
+        cemSnapshots:
+          this.state.attributionArchive[idx].cemSnapshots &&
+          this.state.attributionArchive[idx].cemSnapshots!.length > 0
+            ? this.state.attributionArchive[idx].cemSnapshots
+            : record.cemSnapshots,
+        cemPreCloseRecommendation:
+          this.state.attributionArchive[idx].cemPreCloseRecommendation ??
+          record.cemPreCloseRecommendation,
+        cemPreCloseScore:
+          this.state.attributionArchive[idx].cemPreCloseScore ?? record.cemPreCloseScore,
       };
+      mergedRecord.cemRetrospective = evaluateCemRetrospectiveQuality(mergedRecord);
+      this.state.attributionArchive[idx] = mergedRecord;
     } else {
       this.state.attributionArchive.push(record);
     }
@@ -5124,49 +5262,179 @@ export class BtcXPerpSignalMonitor {
       return;
     }
 
+    const klineCache = new Map<string, Kline[]>();
+    const fetchHistoricalPriceAtTarget = async (
+      instId: string,
+      targetTs: number,
+      timeframe: '15m' | '1H',
+      maxToleranceMs: number
+    ): Promise<{ price: number | null; queried: boolean }> => {
+      const cacheKey = `${instId}:${timeframe}`;
+      let klines = klineCache.get(cacheKey);
+      if (klines === undefined) {
+        let fetchedOk = true;
+        const fetched = await this.okxPort
+          .getKlines(instId, timeframe, timeframe === '15m' ? 120 : 72)
+          .catch(() => {
+            fetchedOk = false;
+            return [] as Kline[];
+          });
+        if (!fetchedOk) {
+          return { price: null, queried: false };
+        }
+        klines = Array.isArray(fetched) ? fetched : [];
+        klineCache.set(cacheKey, klines);
+      }
+      if (!klines || klines.length === 0) {
+        return { price: null, queried: true };
+      }
+      let bestClose: number | null = null;
+      let bestDist = Infinity;
+      for (const k of klines) {
+        if (!(k.timestamp > 0) || !(k.close > 0)) continue;
+        const dist = Math.abs(k.timestamp - targetTs);
+        if (dist <= maxToleranceMs && dist < bestDist) {
+          bestDist = dist;
+          bestClose = k.close;
+        }
+      }
+      return { price: bestClose, queried: true };
+    };
+
+    const resolveLiveTickerPrice = async (instId: string): Promise<number> => {
+      let mktPx = priceCache.get(instId) ?? 0;
+      if (!(mktPx > 0) && instId === this.state.instId && this.state.currentPrice > 0) {
+        mktPx = this.state.currentPrice;
+      }
+      if (!(mktPx > 0)) {
+        const fetched = await this.okxPort.getTickerPrice(instId).catch(() => null);
+        if (fetched && fetched > 0) {
+          mktPx = fetched;
+          priceCache.set(instId, fetched);
+        }
+      }
+      return mktPx > 0 ? mktPx : 0;
+    };
+
     const archiveById = new Map<string, XPerpAttributionRecord>();
     for (const rec of this.state.attributionArchive) {
       archiveById.set(rec.algoId, rec);
       const pm = rec.postMortem;
       if (!pm || !(pm.exitPrice > 0)) continue;
-      if (pm.eval15mVerdict && pm.eval1hVerdict) continue;
+
+      // Normalize legacy status without overwriting existing completed outcomes
+      if (pm.eval15mVerdict && !pm.eval15mStatus) pm.eval15mStatus = 'COMPLETED';
+      if (pm.eval1hVerdict && !pm.eval1hStatus) pm.eval1hStatus = 'COMPLETED';
+
+      const status15m = pm.eval15mStatus ?? 'PENDING';
+      const status1h = pm.eval1hStatus ?? 'PENDING';
+      const is15mTerminal = status15m === 'COMPLETED' || status15m === 'DATA_UNAVAILABLE';
+      const is1hTerminal = status1h === 'COMPLETED' || status1h === 'DATA_UNAVAILABLE';
+      if (is15mTerminal && is1hTerminal) continue;
 
       const elapsed = nowMs - pm.exitTime;
-      if (elapsed > 24 * 3_600_000) continue;
-
-      const need15m = !pm.eval15mVerdict && elapsed >= 15 * 60_000;
-      const need1h = !pm.eval1hVerdict && elapsed >= 60 * 60_000;
+      const need15m = !is15mTerminal && elapsed >= 15 * 60_000;
+      const need1h = !is1hTerminal && elapsed >= 60 * 60_000;
       if (!need15m && !need1h) continue;
 
-      let mktPx = priceCache.get(rec.instId) ?? 0;
-      if (!(mktPx > 0) && rec.instId === this.state.instId && this.state.currentPrice > 0) {
-        mktPx = this.state.currentPrice;
-      }
-      if (!(mktPx > 0)) {
-        const fetched = await this.okxPort.getTickerPrice(rec.instId).catch(() => null);
-        if (fetched && fetched > 0) {
-          mktPx = fetched;
-          priceCache.set(rec.instId, fetched);
+      let changed = false;
+
+      if (need15m) {
+        const target15mTs = pm.exitTime + 15 * 60_000;
+        let resolvedPx = 0;
+        let source: 'LIVE_TICKER' | 'HISTORICAL_KLINE' = 'LIVE_TICKER';
+        let histQueried = false;
+
+        if (elapsed <= 35 * 60_000) {
+          resolvedPx = await resolveLiveTickerPrice(rec.instId);
+          source = 'LIVE_TICKER';
+        } else {
+          const hist = await fetchHistoricalPriceAtTarget(
+            rec.instId,
+            target15mTs,
+            '15m',
+            45 * 60_000
+          );
+          histQueried = hist.queried;
+          if (hist.price && hist.price > 0) {
+            resolvedPx = hist.price;
+            source = 'HISTORICAL_KLINE';
+          } else if (elapsed <= 2 * 3_600_000) {
+            resolvedPx = await resolveLiveTickerPrice(rec.instId);
+            source = 'LIVE_TICKER';
+          }
+        }
+
+        if (resolvedPx > 0) {
+          const { movePct, verdict } = classifyPostMortemMove({
+            direction: rec.direction,
+            exitPrice: pm.exitPrice,
+            marketPrice: resolvedPx,
+          });
+          pm.eval15mPrice = resolvedPx;
+          pm.eval15mMovePct = movePct;
+          pm.eval15mVerdict = verdict;
+          pm.eval15mStatus = 'COMPLETED';
+          pm.eval15mSource = source;
+          pm.eval15mCheckedAt = nowMs;
+          changed = true;
+        } else if (elapsed > 2 * 3_600_000 && (histQueried || elapsed > 24 * 3_600_000)) {
+          pm.eval15mStatus = 'DATA_UNAVAILABLE';
+          pm.eval15mCheckedAt = nowMs;
+          changed = true;
         }
       }
-      if (!(mktPx > 0)) continue;
 
-      const { movePct, verdict } = classifyPostMortemMove({
-        direction: rec.direction,
-        exitPrice: pm.exitPrice,
-        marketPrice: mktPx,
-      });
-      if (need15m) {
-        pm.eval15mPrice = mktPx;
-        pm.eval15mMovePct = movePct;
-        pm.eval15mVerdict = verdict;
-      }
       if (need1h) {
-        pm.eval1hPrice = mktPx;
-        pm.eval1hMovePct = movePct;
-        pm.eval1hVerdict = verdict;
+        const target1hTs = pm.exitTime + 60 * 60_000;
+        let resolvedPx = 0;
+        let source: 'LIVE_TICKER' | 'HISTORICAL_KLINE' = 'LIVE_TICKER';
+        let histQueried = false;
+
+        if (elapsed <= 105 * 60_000) {
+          resolvedPx = await resolveLiveTickerPrice(rec.instId);
+          source = 'LIVE_TICKER';
+        } else {
+          const hist = await fetchHistoricalPriceAtTarget(
+            rec.instId,
+            target1hTs,
+            '1H',
+            90 * 60_000
+          );
+          histQueried = hist.queried;
+          if (hist.price && hist.price > 0) {
+            resolvedPx = hist.price;
+            source = 'HISTORICAL_KLINE';
+          } else if (elapsed <= 2 * 3_600_000) {
+            resolvedPx = await resolveLiveTickerPrice(rec.instId);
+            source = 'LIVE_TICKER';
+          }
+        }
+
+        if (resolvedPx > 0) {
+          const { movePct, verdict } = classifyPostMortemMove({
+            direction: rec.direction,
+            exitPrice: pm.exitPrice,
+            marketPrice: resolvedPx,
+          });
+          pm.eval1hPrice = resolvedPx;
+          pm.eval1hMovePct = movePct;
+          pm.eval1hVerdict = verdict;
+          pm.eval1hStatus = 'COMPLETED';
+          pm.eval1hSource = source;
+          pm.eval1hCheckedAt = nowMs;
+          changed = true;
+        } else if (elapsed > 2 * 3_600_000 && (histQueried || elapsed > 24 * 3_600_000)) {
+          pm.eval1hStatus = 'DATA_UNAVAILABLE';
+          pm.eval1hCheckedAt = nowMs;
+          changed = true;
+        }
       }
-      pm.updatedAt = nowMs;
+
+      if (changed) {
+        pm.updatedAt = nowMs;
+        rec.cemRetrospective = evaluateCemRetrospectiveQuality(rec);
+      }
     }
 
     if (Array.isArray(this.state.recentClosedBots)) {
@@ -5174,6 +5442,9 @@ export class BtcXPerpSignalMonitor {
         const arch = archiveById.get(cb.algoId);
         if (arch?.postMortem) {
           cb.postMortem = { ...arch.postMortem };
+        }
+        if (arch?.cemSnapshots && (!cb.cemSnapshots || cb.cemSnapshots.length === 0)) {
+          cb.cemSnapshots = arch.cemSnapshots.map((s) => ({ ...s }));
         }
       }
     }
@@ -5217,6 +5488,11 @@ export class BtcXPerpSignalMonitor {
     if (this.state.inventoryAdvisoryStates) {
       for (const id of Object.keys(this.state.inventoryAdvisoryStates)) {
         if (!activeIds.has(id)) delete this.state.inventoryAdvisoryStates[id];
+      }
+    }
+    if (this.state.cemStates) {
+      for (const id of Object.keys(this.state.cemStates)) {
+        if (!activeIds.has(id)) delete this.state.cemStates[id];
       }
     }
     if (this.state.botAutoProtectStates) {

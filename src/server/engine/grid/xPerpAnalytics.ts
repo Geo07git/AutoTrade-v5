@@ -9,6 +9,9 @@ import {
   XPerpAttributionSummary,
   XPerpBotTypeRecommendation,
   XPerpBotUnitEconomics,
+  XPerpCemQualityBucket,
+  XPerpCemQualitySummary,
+  XPerpCemRecommendation,
   XPerpCorrelationPair,
   XPerpDirectionalFadeCalculation,
   XPerpDirectionalGridCalculation,
@@ -17,6 +20,7 @@ import {
   XPerpPortfolioRiskSnapshot,
   XPerpPostMortemCheck,
   XPerpPostMortemExitBucket,
+  XPerpPostMortemExitType,
   XPerpPostMortemSummary,
   XPerpPreTradeUnitEconomics,
   XPerpSessionLabel,
@@ -31,6 +35,7 @@ import {
   extractBaseSymbolFromXPerp,
 } from '../../../shared/xPerpFormat';
 import { wilderAdx } from './gridRegime';
+import { evaluateCemRetrospectiveQuality } from './CapitalEfficiencyMonitor';
 
 export interface MarketRegimeHysteresisState {
   regime: XPerpMarketRegime;
@@ -1504,8 +1509,9 @@ export function computeAttributionSummary(
   const trackedPm = records.filter((r) => Boolean(r.postMortem));
   let postMortemStats: XPerpPostMortemSummary | undefined;
   if (trackedPm.length > 0) {
-    const bucketMap = new Map<XPerpPostMortemCheck['exitType'], XPerpAttributionRecord[]>();
+    const bucketMap = new Map<XPerpPostMortemExitType, XPerpAttributionRecord[]>();
     let totalEvaluated = 0;
+    let pendingCount = 0;
     let savedProfitCount = 0;
     let exitedEarlyCount = 0;
     let neutralCount = 0;
@@ -1522,14 +1528,24 @@ export function computeAttributionSummary(
         if (finalVerdict === 'SAVED_PROFIT') savedProfitCount++;
         else if (finalVerdict === 'EXITED_EARLY') exitedEarlyCount++;
         else neutralCount++;
+      } else {
+        const bothUnavailable =
+          pm.eval15mStatus === 'DATA_UNAVAILABLE' && pm.eval1hStatus === 'DATA_UNAVAILABLE';
+        if (!bothUnavailable) {
+          pendingCount++;
+        }
       }
     }
 
-    const exitTypesOrder: XPerpPostMortemCheck['exitType'][] = [
+    const exitTypesOrder: XPerpPostMortemExitType[] = [
       'TRAILING_TP',
       'PROFIT_LOCK',
       'BREAK_EVEN',
       'EMERGENCY_EXIT',
+      'TP',
+      'SL',
+      'MANUAL',
+      'OTHER',
     ];
     const byExitType: XPerpPostMortemExitBucket[] = [];
     for (const exitType of exitTypesOrder) {
@@ -1576,11 +1592,15 @@ export function computeAttributionSummary(
       });
     }
 
-    const exitLabels: Record<XPerpPostMortemCheck['exitType'], string> = {
+    const exitLabels: Record<XPerpPostMortemExitType, string> = {
       TRAILING_TP: 'Trailing TP',
       PROFIT_LOCK: 'Profit-Lock',
       BREAK_EVEN: 'Break-Even',
       EMERGENCY_EXIT: 'Ieșire Urgență',
+      TP: 'Take Profit',
+      SL: 'Stop Loss',
+      MANUAL: 'Manual',
+      OTHER: 'Alt motiv',
     };
     for (const b of byExitType) {
       if (b.evaluatedCount >= 3 && b.exitedEarlyPct >= 55) {
@@ -1597,7 +1617,7 @@ export function computeAttributionSummary(
     postMortemStats = {
       totalTracked: trackedPm.length,
       totalEvaluated,
-      pendingCount: Math.max(0, trackedPm.length - totalEvaluated),
+      pendingCount,
       savedProfitCount,
       exitedEarlyCount,
       neutralCount,
@@ -1607,6 +1627,95 @@ export function computeAttributionSummary(
         totalEvaluated > 0 ? round2((exitedEarlyCount / totalEvaluated) * 100) : 0,
       byExitType,
     };
+  }
+
+  // Retrospective CEM quality summary (strictly pairs pre-close CEM decisions vs post-close outcomes)
+  const cemRecords = records.filter(
+    (r) =>
+      Boolean(r.cemPreCloseRecommendation) ||
+      (Array.isArray(r.cemSnapshots) && r.cemSnapshots.length > 0)
+  );
+  let cemQualityStats: XPerpCemQualitySummary | undefined;
+  if (cemRecords.length > 0) {
+    let totalEvaluated = 0;
+    let confirmedExitCount = 0;
+    let missedContinuationCount = 0;
+    let goodHoldCount = 0;
+    let lateToFlagCount = 0;
+    const cemBucketMap = new Map<XPerpCemRecommendation, XPerpAttributionRecord[]>();
+
+    for (const rec of cemRecords) {
+      const retro = rec.cemRetrospective ?? evaluateCemRetrospectiveQuality(rec);
+      const preRec = retro.preCloseRecommendation;
+      if (!preRec) continue;
+
+      const list = cemBucketMap.get(preRec) || [];
+      list.push(rec);
+      cemBucketMap.set(preRec, list);
+
+      if (retro.postCloseVerdict) {
+        totalEvaluated++;
+        if (retro.alignment === 'CONFIRMED_EXIT') confirmedExitCount++;
+        else if (retro.alignment === 'MISSED_CONTINUATION') missedContinuationCount++;
+        else if (retro.alignment === 'GOOD_HOLD') goodHoldCount++;
+        else if (retro.alignment === 'LATE_TO_FLAG') lateToFlagCount++;
+      }
+    }
+
+    const recOrder: XPerpCemRecommendation[] = [
+      'CONTINUE',
+      'REVIEW',
+      'CLOSE CANDIDATE',
+      'EMERGENCY',
+      'DATA_UNAVAILABLE',
+    ];
+    const byRecommendation: XPerpCemQualityBucket[] = [];
+    for (const recKey of recOrder) {
+      const items = cemBucketMap.get(recKey);
+      if (!items || items.length === 0) continue;
+      let evalCnt = 0;
+      let savedCnt = 0;
+      let earlyCnt = 0;
+      let neuCnt = 0;
+      const scores: number[] = [];
+      for (const r of items) {
+        const retro = r.cemRetrospective ?? evaluateCemRetrospectiveQuality(r);
+        if (typeof retro.preCloseScore === 'number') scores.push(retro.preCloseScore);
+        if (retro.postCloseVerdict) {
+          evalCnt++;
+          if (retro.postCloseVerdict === 'SAVED_PROFIT') savedCnt++;
+          else if (retro.postCloseVerdict === 'EXITED_EARLY') earlyCnt++;
+          else neuCnt++;
+        }
+      }
+      byRecommendation.push({
+        recommendation: recKey,
+        count: items.length,
+        evaluatedCount: evalCnt,
+        savedProfitCount: savedCnt,
+        exitedEarlyCount: earlyCnt,
+        neutralCount: neuCnt,
+        avgScore:
+          scores.length > 0
+            ? round2(scores.reduce((s, x) => s + x, 0) / scores.length)
+            : null,
+        avgFinalPnlPct: round2(
+          items.reduce((s, x) => s + (x.totalPnlPct || 0), 0) / items.length
+        ),
+      });
+    }
+
+    if (byRecommendation.length > 0) {
+      cemQualityStats = {
+        totalTracked: cemRecords.length,
+        totalEvaluated,
+        confirmedExitCount,
+        missedContinuationCount,
+        goodHoldCount,
+        lateToFlagCount,
+        byRecommendation,
+      };
+    }
   }
 
   return {
@@ -1628,5 +1737,6 @@ export function computeAttributionSummary(
     byVolatilityRegime,
     insights,
     postMortemStats,
+    cemQualityStats,
   };
 }

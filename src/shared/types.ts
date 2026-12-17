@@ -2005,17 +2005,40 @@ export interface XPerpAttributionRecord {
   entryContext?: XPerpBotEntryContext;
   postMortem?: XPerpPostMortemCheck;
   iaAsgSnapshots?: XPerpIaAsgAuditSnapshot[];
+  cemSnapshots?: XPerpCemSnapshot[];
+  cemPreCloseRecommendation?: XPerpCemRecommendation | null;
+  cemPreCloseScore?: number | null;
+  cemRetrospective?: XPerpCemRetrospectiveQuality;
 }
 
 export type XPerpPostMortemVerdict = 'SAVED_PROFIT' | 'EXITED_EARLY' | 'NEUTRAL';
 
+export type XPerpPostMortemExitType =
+  | 'TRAILING_TP'
+  | 'PROFIT_LOCK'
+  | 'BREAK_EVEN'
+  | 'EMERGENCY_EXIT'
+  | 'TP'
+  | 'SL'
+  | 'MANUAL'
+  | 'OTHER';
+
+export type XPerpPostMortemWindowStatus = 'PENDING' | 'COMPLETED' | 'DATA_UNAVAILABLE';
+
 export interface XPerpPostMortemCheck {
   exitPrice: number;
   exitTime: number;
-  exitType: 'TRAILING_TP' | 'PROFIT_LOCK' | 'BREAK_EVEN' | 'EMERGENCY_EXIT';
+  exitType: XPerpPostMortemExitType;
+  closeReasonLabel?: string;
+  eval15mStatus?: XPerpPostMortemWindowStatus;
+  eval15mCheckedAt?: number;
+  eval15mSource?: 'LIVE_TICKER' | 'HISTORICAL_KLINE' | 'PERSISTED';
   eval15mPrice?: number;
   eval15mMovePct?: number;
   eval15mVerdict?: XPerpPostMortemVerdict;
+  eval1hStatus?: XPerpPostMortemWindowStatus;
+  eval1hCheckedAt?: number;
+  eval1hSource?: 'LIVE_TICKER' | 'HISTORICAL_KLINE' | 'PERSISTED';
   eval1hPrice?: number;
   eval1hMovePct?: number;
   eval1hVerdict?: XPerpPostMortemVerdict;
@@ -2078,6 +2101,7 @@ export interface XPerpAttributionSummary {
   byVolatilityRegime: XPerpAttributionBucketStats[];
   insights: string[];
   postMortemStats?: XPerpPostMortemSummary;
+  cemQualityStats?: XPerpCemQualitySummary;
 }
 
 export interface RpiAssetRankingEntry {
@@ -2319,6 +2343,8 @@ export interface BtcMonitoredBot {
   entryContext?: XPerpBotEntryContext;
   postMortem?: XPerpPostMortemCheck;
   iaAsgSnapshots?: XPerpIaAsgAuditSnapshot[];
+  capitalEfficiency?: XPerpCemAssessment;
+  cemSnapshots?: XPerpCemSnapshot[];
   cTime: number;
   uTime: number;
   confirmedClosedAt?: number;
@@ -2458,6 +2484,157 @@ export interface XPerpInventoryAdvisory {
     erosion: number;
   };
   updatedAt: number;
+}
+
+export type XPerpCemRecommendation =
+  | 'CONTINUE'
+  | 'REVIEW'
+  | 'CLOSE CANDIDATE'
+  | 'EMERGENCY'
+  | 'DATA_UNAVAILABLE';
+
+export type XPerpCemGridTrend = 'IMPROVING' | 'STABLE' | 'DECLINING' | 'DATA_UNAVAILABLE';
+
+export type XPerpCemUnpairedTrend = 'RECOVERING' | 'STABLE' | 'DETERIORATING' | 'DATA_UNAVAILABLE';
+
+export type XPerpCemPeerComparison =
+  | 'ABOVE_PEER'
+  | 'AVERAGE'
+  | 'UNDERPERFORMER'
+  | 'SOLO'
+  | 'DATA_UNAVAILABLE';
+
+export interface XPerpCemBotSample {
+  ts: number;
+  arbitrageNum: number;
+  gridProfitUSD: number;
+  floatProfitUSD: number;
+  netRealizablePnlPct: number;
+  availEqUSD?: number;
+  ordFrozenUSD?: number;
+}
+
+export interface XPerpCemSnapshot {
+  ts: number;
+  instId: string;
+  recommendation: XPerpCemRecommendation;
+  efficiencyScore: number | null;
+  netRealizablePnlUSD: number | null;
+  netRealizablePnlPct: number | null;
+  gridProfitUSD: number | null;
+  floatProfitUSD: number | null;
+  feeUSD: number | null;
+  fundingFeeUSD: number | null;
+  investedMarginUSD: number;
+  blockedCapitalUSD: number | null;
+  availEqUSD: number | null;
+  ordFrozenUSD: number | null;
+  arbitrageNum: number;
+  arbitragesPerHour: number | null;
+  recentArbitragesPerHour: number | null;
+  roiPerHourPct: number | null;
+  roiPerDayPct: number | null;
+  netYieldPerHourUSD: number | null;
+  gridProductivityTrend: XPerpCemGridTrend;
+  unpairedTrend: XPerpCemUnpairedTrend;
+  ipi: number | null;
+  inventorySaturationPct: number | null;
+  unpairedVelocityPctPerHour: number | null;
+  netGridEfficiency: number | null;
+  liqDistancePct: number | null;
+  peerRank: number | null;
+  peerCount: number;
+  reason: string;
+}
+
+export interface XPerpCemAssessment {
+  recommendation: XPerpCemRecommendation;
+  efficiencyScore: number | null;
+  readOnlyNotice: string;
+  reason: string;
+  dataUnavailableReasons: string[];
+  evaluatedAt: number;
+  nextEvaluationAt: number;
+  evaluationIntervalMs: number;
+  msUntilNextEvaluation: number;
+  holdHours: number;
+  stagnantMinutes: number;
+  netRealizablePnlUSD: number | null;
+  netRealizablePnlPct: number | null;
+  estimatedRemainingExitCostUSD: number | null;
+  investedMarginUSD: number;
+  blockedCapitalUSD: number | null;
+  blockedCapitalPct: number | null;
+  capitalBaseNote: string;
+  netYieldPerHourUSD: number | null;
+  roiPerHourPct: number | null;
+  roiPerDayPct: number | null;
+  arbitrageNum: number;
+  arbitragesPerHour: number | null;
+  recentArbitragesPerHour: number | null;
+  gridProductivityTrend: XPerpCemGridTrend;
+  unpairedTrend: XPerpCemUnpairedTrend;
+  peerComparison: XPerpCemPeerComparison;
+  peerRank: number | null;
+  peerCount: number;
+  portfolioAvgRoiPerDayPct: number | null;
+  componentBreakdown: {
+    netYieldScore: number | null;
+    gridProductivityScore: number | null;
+    inventoryEfficiencyScore: number | null;
+    capitalUtilizationScore: number | null;
+    peerRelativeScore: number | null;
+  };
+}
+
+export interface XPerpCemState {
+  algoId: string;
+  instId: string;
+  samples: XPerpCemBotSample[];
+  snapshots: XPerpCemSnapshot[];
+  lastEvaluatedAt: number;
+  nextEvaluationAt: number;
+  consecutiveCloseCandidateCount: number;
+  lastAssessment?: XPerpCemAssessment;
+}
+
+export type XPerpCemRetrospectiveAlignment =
+  | 'CONFIRMED_EXIT'
+  | 'MISSED_CONTINUATION'
+  | 'GOOD_HOLD'
+  | 'LATE_TO_FLAG'
+  | 'NEUTRAL'
+  | 'PENDING_POST_MORTEM'
+  | 'NO_PRE_CLOSE_CEM';
+
+export interface XPerpCemRetrospectiveQuality {
+  preCloseRecommendation: XPerpCemRecommendation | null;
+  preCloseScore: number | null;
+  preCloseAt: number | null;
+  postCloseVerdict: XPerpPostMortemVerdict | null;
+  alignment: XPerpCemRetrospectiveAlignment;
+  note: string;
+}
+
+export interface XPerpCemQualityBucket {
+  recommendation: XPerpCemRecommendation;
+  count: number;
+  evaluatedCount: number;
+  savedProfitCount: number;
+  exitedEarlyCount: number;
+  neutralCount: number;
+  avgScore: number | null;
+  avgFinalPnlPct: number;
+}
+
+export interface XPerpCemQualitySummary {
+  totalTracked: number;
+  totalEvaluated: number;
+  confirmedExitCount: number;
+  missedContinuationCount: number;
+  goodHoldCount: number;
+  lateToFlagCount: number;
+  byRecommendation: XPerpCemQualityBucket[];
 }
 
 export interface XPerpActiveBotEntry extends BtcMonitoredBot {

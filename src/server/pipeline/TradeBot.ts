@@ -60,6 +60,7 @@ import {
   computePortfolioCorrelationAndExposure,
   computeSlStressTest,
 } from '../engine/grid/xPerpAnalytics';
+import { applyPortfolioPeerComparison } from '../engine/grid/CapitalEfficiencyMonitor';
 import { extractBaseSymbolFromXPerp, formatXPerpDisplayInstrument } from '../../shared/xPerpFormat';
 import { NeutralGridAnalyzer } from '../engine/grid/NeutralGridAnalyzer';
 import { GridOptimizer } from '../engine/grid/GridOptimizer';
@@ -3170,7 +3171,7 @@ export class TradeBot {
         });
       }
     }
-    return out;
+    return applyPortfolioPeerComparison(out);
   }
 
   public getXPerpRankingOverview(): {

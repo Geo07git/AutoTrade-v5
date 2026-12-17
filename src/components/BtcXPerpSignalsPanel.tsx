@@ -14,6 +14,9 @@ import {
   XPerpAttributionRecord,
   XPerpAttributionSummary,
   XPerpAutoManagementConfig,
+  XPerpCemGridTrend,
+  XPerpCemRecommendation,
+  XPerpCemUnpairedTrend,
   XPerpDirectionOverrideMode,
   XPerpInventoryAction,
   XPerpLiveExecutionRecord,
@@ -189,6 +192,37 @@ const corrCellClass = (corr: number | null): string => {
   if (corr >= 0.8) return 'text-rose-400 font-bold';
   if (corr >= 0.55) return 'text-amber-300 font-semibold';
   return 'text-emerald-400 font-semibold';
+};
+
+const cemBadgeClass = (rec: XPerpCemRecommendation): string => {
+  if (rec === 'EMERGENCY') return 'bg-rose-500/20 text-rose-300 border-rose-500/60';
+  if (rec === 'CLOSE CANDIDATE') return 'bg-orange-500/20 text-orange-300 border-orange-500/50';
+  if (rec === 'REVIEW') return 'bg-amber-500/15 text-amber-300 border-amber-500/40';
+  if (rec === 'DATA_UNAVAILABLE') return 'bg-zinc-900 text-zinc-400 border-zinc-700';
+  return 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40';
+};
+
+const cemGridTrendLabel = (trend: XPerpCemGridTrend): { text: string; cls: string } => {
+  if (trend === 'IMPROVING') return { text: 'În creștere', cls: 'text-emerald-400' };
+  if (trend === 'DECLINING') return { text: 'În scădere', cls: 'text-rose-400' };
+  if (trend === 'STABLE') return { text: 'Stabilă', cls: 'text-cyan-300' };
+  return { text: 'Date indisponibile', cls: 'text-zinc-500' };
+};
+
+const cemUnpairedTrendLabel = (trend: XPerpCemUnpairedTrend): { text: string; cls: string } => {
+  if (trend === 'RECOVERING') return { text: 'În recuperare', cls: 'text-emerald-400' };
+  if (trend === 'DETERIORATING') return { text: 'În deteriorare', cls: 'text-rose-400' };
+  if (trend === 'STABLE') return { text: 'Stabil', cls: 'text-cyan-300' };
+  return { text: 'Date indisponibile', cls: 'text-zinc-500' };
+};
+
+const formatCemCountdown = (ms?: number | null): string => {
+  if (ms === undefined || ms === null || !Number.isFinite(ms)) return '—';
+  const clamped = Math.max(0, Math.round(ms / 1000));
+  if (clamped === 0) return 'acum (la sync)';
+  const mins = Math.floor(clamped / 60);
+  const secs = clamped % 60;
+  return mins > 0 ? `${mins}m ${secs.toString().padStart(2, '0')}s` : `${secs}s`;
 };
 
 export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
@@ -2134,6 +2168,29 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                             </span>
                           </div>
                         )}
+                        {bot.capitalEfficiency && (
+                          <div className="mt-1 flex justify-end">
+                            <span
+                              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-bold ${cemBadgeClass(
+                                bot.capitalEfficiency.recommendation
+                              )}`}
+                              title={`${bot.capitalEfficiency.reason} (${bot.capitalEfficiency.readOnlyNotice})`}
+                            >
+                              <span>CEM {bot.capitalEfficiency.recommendation}</span>
+                              <span>·</span>
+                              <span>
+                                {bot.capitalEfficiency.efficiencyScore !== null
+                                  ? `${bot.capitalEfficiency.efficiencyScore}/100`
+                                  : 'N/A'}
+                              </span>
+                              {bot.capitalEfficiency.peerCount >= 2 && bot.capitalEfficiency.peerRank !== null && (
+                                <span className="opacity-80">
+                                  #{bot.capitalEfficiency.peerRank}/{bot.capitalEfficiency.peerCount}
+                                </span>
+                              )}
+                            </span>
+                          </div>
+                        )}
                       </td>
 
                       <td className="py-2.5 px-2 align-top min-w-[110px]">
@@ -2767,6 +2824,154 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                               <div className="text-zinc-400">{bot.inventoryAdvisory.reason}</div>
                             </div>
                           )}
+                          {bot.capitalEfficiency && (() => {
+                            const ce = bot.capitalEfficiency;
+                            const gridTrend = cemGridTrendLabel(ce.gridProductivityTrend);
+                            const unpTrend = cemUnpairedTrendLabel(ce.unpairedTrend);
+                            const liveCountdownMs = Math.max(0, ce.nextEvaluationAt - Date.now());
+                            const cemSnaps = Array.isArray(bot.cemSnapshots) ? [...bot.cemSnapshots].reverse() : [];
+                            return (
+                              <div className="mt-2 pt-2 border-t border-zinc-800/80 space-y-1.5 bg-zinc-950/70 rounded p-2">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span
+                                      className={`px-1.5 py-0.5 rounded border text-[10px] font-black ${cemBadgeClass(
+                                        ce.recommendation
+                                      )}`}
+                                    >
+                                      CEM (Read-Only): {ce.recommendation}
+                                    </span>
+                                    <span>
+                                      Scor Eficiență:{' '}
+                                      <strong className="text-white">
+                                        {ce.efficiencyScore !== null ? `${ce.efficiencyScore}/100` : 'DATA_UNAVAILABLE'}
+                                      </strong>
+                                    </span>
+                                    {ce.peerCount >= 2 && ce.peerRank !== null && (
+                                      <span className="text-zinc-400">
+                                        Portofoliu:{' '}
+                                        <strong className="text-cyan-300">
+                                          #{ce.peerRank}/{ce.peerCount} ({ce.peerComparison})
+                                        </strong>
+                                        {ce.portfolioAvgRoiPerDayPct !== null
+                                          ? ` · Medie ${ce.portfolioAvgRoiPerDayPct >= 0 ? '+' : ''}${ce.portfolioAvgRoiPerDayPct.toFixed(1)}%/zi`
+                                          : ''}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <span className="text-[10px] text-zinc-400">
+                                    Următoarea reevaluare:{' '}
+                                    <strong className="text-cyan-300">{formatCemCountdown(liveCountdownMs)}</strong>
+                                  </span>
+                                </div>
+
+                                <div className="text-zinc-300">{ce.reason}</div>
+
+                                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[10px]">
+                                  <div className="bg-black/50 border border-zinc-800 rounded px-2 py-1">
+                                    <div className="text-zinc-500">Randament Net Realizabil / h</div>
+                                    <div
+                                      className={`font-bold ${
+                                        (ce.netYieldPerHourUSD ?? 0) >= 0 ? 'text-emerald-300' : 'text-rose-300'
+                                      }`}
+                                    >
+                                      {ce.netYieldPerHourUSD !== null
+                                        ? `${ce.netYieldPerHourUSD >= 0 ? '+' : ''}$${ce.netYieldPerHourUSD.toFixed(3)}/h`
+                                        : 'DATA_UNAVAILABLE'}
+                                      {ce.roiPerDayPct !== null
+                                        ? ` (${ce.roiPerDayPct >= 0 ? '+' : ''}${ce.roiPerDayPct.toFixed(1)}%/zi)`
+                                        : ''}
+                                    </div>
+                                    <div className="text-zinc-500">
+                                      Realizabil:{' '}
+                                      {ce.netRealizablePnlUSD !== null
+                                        ? `${ce.netRealizablePnlUSD >= 0 ? '+' : ''}$${ce.netRealizablePnlUSD.toFixed(2)} (${ce.netRealizablePnlPct?.toFixed(2)}%)`
+                                        : '—'}
+                                    </div>
+                                  </div>
+                                  <div className="bg-black/50 border border-zinc-800 rounded px-2 py-1">
+                                    <div className="text-zinc-500">Capital Blocat (Marjă)</div>
+                                    <div className="font-bold text-amber-300">
+                                      {ce.blockedCapitalUSD !== null
+                                        ? `$${ce.blockedCapitalUSD.toFixed(2)} (${ce.blockedCapitalPct?.toFixed(0)}%)`
+                                        : 'DATA_UNAVAILABLE'}
+                                    </div>
+                                    <div className="text-zinc-500">
+                                      Bază: ${ce.investedMarginUSD.toFixed(2)}
+                                    </div>
+                                  </div>
+                                  <div className="bg-black/50 border border-zinc-800 rounded px-2 py-1">
+                                    <div className="text-zinc-500">Productivitate Grilă</div>
+                                    <div className={`font-bold ${gridTrend.cls}`}>{gridTrend.text}</div>
+                                    <div className="text-zinc-400">
+                                      {ce.arbitragesPerHour !== null ? `${ce.arbitragesPerHour.toFixed(2)} arb/h` : '—'}
+                                      {ce.recentArbitragesPerHour !== null
+                                        ? ` (rec: ${ce.recentArbitragesPerHour.toFixed(2)}/h)`
+                                        : ''}
+                                      {ce.stagnantMinutes > 0 ? ` · stag ${ce.stagnantMinutes}m` : ''}
+                                    </div>
+                                  </div>
+                                  <div className="bg-black/50 border border-zinc-800 rounded px-2 py-1">
+                                    <div className="text-zinc-500">Tendință Unpaired PnL</div>
+                                    <div className={`font-bold ${unpTrend.cls}`}>{unpTrend.text}</div>
+                                    <div className="text-zinc-500">{ce.readOnlyNotice}</div>
+                                  </div>
+                                </div>
+
+                                {cemSnaps.length > 0 && (
+                                  <div className="pt-1">
+                                    <div className="text-[10px] text-zinc-400 font-bold mb-1">
+                                      Istoric CEM (ultimele {cemSnaps.length}/10 evaluări)
+                                    </div>
+                                    <div className="overflow-x-auto max-h-32 overflow-y-auto border border-zinc-800/80 rounded">
+                                      <table className="w-full text-left text-[10px] font-mono">
+                                        <thead className="bg-black/80 text-zinc-500 sticky top-0">
+                                          <tr>
+                                            <th className="py-1 px-1.5">Ora</th>
+                                            <th className="py-1 px-1.5">Recomandare</th>
+                                            <th className="py-1 px-1.5 text-right">Scor</th>
+                                            <th className="py-1 px-1.5 text-right">Net%</th>
+                                            <th className="py-1 px-1.5 text-right">Arb/h</th>
+                                            <th className="py-1 px-1.5">Grilă / Unpaired</th>
+                                          </tr>
+                                        </thead>
+                                        <tbody className="divide-y divide-zinc-900">
+                                          {cemSnaps.map((snap, idx) => (
+                                            <tr key={`${snap.ts}-${idx}`} className="hover:bg-zinc-900/50">
+                                              <td className="py-0.5 px-1.5 text-zinc-400 whitespace-nowrap">
+                                                {formatRoTime(snap.ts)}
+                                              </td>
+                                              <td className="py-0.5 px-1.5 font-bold text-zinc-200 whitespace-nowrap">
+                                                {snap.recommendation}
+                                              </td>
+                                              <td className="py-0.5 px-1.5 text-right text-white">
+                                                {snap.efficiencyScore !== null ? snap.efficiencyScore : '—'}
+                                              </td>
+                                              <td
+                                                className={`py-0.5 px-1.5 text-right ${
+                                                  (snap.netRealizablePnlPct ?? 0) >= 0 ? 'text-emerald-300' : 'text-rose-300'
+                                                }`}
+                                              >
+                                                {snap.netRealizablePnlPct !== null
+                                                  ? `${snap.netRealizablePnlPct >= 0 ? '+' : ''}${snap.netRealizablePnlPct.toFixed(2)}%`
+                                                  : '—'}
+                                              </td>
+                                              <td className="py-0.5 px-1.5 text-right text-zinc-300">
+                                                {snap.arbitragesPerHour !== null ? snap.arbitragesPerHour.toFixed(2) : '—'}
+                                              </td>
+                                              <td className="py-0.5 px-1.5 text-zinc-400 whitespace-nowrap">
+                                                {snap.gridProductivityTrend} / {snap.unpairedTrend}
+                                              </td>
+                                            </tr>
+                                          ))}
+                                        </tbody>
+                                      </table>
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })()}
                         </td>
                       </tr>
                     )}
@@ -4712,6 +4917,10 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                                 PROFIT_LOCK: 'Profit-Lock',
                                 BREAK_EVEN: 'Break-Even',
                                 EMERGENCY_EXIT: 'Ieșire Urgență',
+                                TP: 'Take Profit',
+                                SL: 'Stop Loss',
+                                MANUAL: 'Manual',
+                                OTHER: 'Alt motiv',
                               };
                               return (
                                 <tr key={pmB.exitType}>
@@ -4743,6 +4952,47 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                             })}
                           </tbody>
                         </table>
+                      </div>
+                    </div>
+                  )}
+
+                  {summary.cemQualityStats && summary.cemQualityStats.totalTracked > 0 && (
+                    <div className="bg-black/50 border border-zinc-800 rounded p-2.5 space-y-1.5 text-[11px] font-mono">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-bold text-cyan-300">
+                          Audit Retrospectiv CEM (Pre-Exit vs Post-Mortem)
+                        </span>
+                        <div className="flex flex-wrap items-center gap-3 text-[10px]">
+                          <span className="text-zinc-400">
+                            Urmăriți: <strong className="text-white">{summary.cemQualityStats.totalEvaluated}/{summary.cemQualityStats.totalTracked}</strong>
+                          </span>
+                          <span className="text-emerald-400">
+                            Ieșiri confirmate: <strong>{summary.cemQualityStats.confirmedExitCount}</strong>
+                          </span>
+                          <span className="text-cyan-300">
+                            Continuare confirmată: <strong>{summary.cemQualityStats.goodHoldCount}</strong>
+                          </span>
+                          <span className="text-amber-300">
+                            Conservator: <strong>{summary.cemQualityStats.missedContinuationCount}</strong>
+                          </span>
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap gap-2 text-[10px]">
+                        {summary.cemQualityStats.byRecommendation.map((cb) => (
+                          <div
+                            key={cb.recommendation}
+                            className="bg-zinc-950 border border-zinc-800 rounded px-2 py-1"
+                          >
+                            <span className="font-bold text-zinc-200">{cb.recommendation}</span>:{' '}
+                            <span className="text-zinc-400">{cb.count} boți</span>
+                            {cb.avgScore !== null && <span className="text-cyan-300"> · scor med {cb.avgScore}</span>}
+                            {cb.evaluatedCount > 0 && (
+                              <span className="text-emerald-400">
+                                {' '}· salvat {cb.savedProfitCount}/{cb.evaluatedCount}
+                              </span>
+                            )}
+                          </div>
+                        ))}
                       </div>
                     </div>
                   )}
@@ -4779,6 +5029,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                                   previousMaxPx: found.previousMaxPx ?? r.previousMaxPx,
                                   entryContext: found.entryContext || r.entryContext,
                                   postMortem: found.postMortem || r.postMortem,
+                                  cemSnapshots: found.cemSnapshots || r.cemSnapshots,
                                 });
                               } else {
                                 setSelectedClosedBot({
@@ -4808,6 +5059,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                                   previousMaxPx: r.previousMaxPx,
                                   entryContext: r.entryContext,
                                   postMortem: r.postMortem,
+                                  cemSnapshots: r.cemSnapshots,
                                 } as any);
                               }
                             }}
@@ -4849,7 +5101,12 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                                 const v: XPerpPostMortemVerdict | undefined = pm.eval1hVerdict || pm.eval15mVerdict;
                                 const m = pm.eval1hMovePct ?? pm.eval15mMovePct;
                                 const tag = pm.eval1hVerdict ? '1h' : pm.eval15mVerdict ? '15m' : '…';
-                                if (!v) return <span className="text-zinc-400">În așteptare</span>;
+                                if (!v) {
+                                  if (pm.eval15mStatus === 'DATA_UNAVAILABLE' && pm.eval1hStatus === 'DATA_UNAVAILABLE') {
+                                    return <span className="text-zinc-500">DATA_UNAVAILABLE</span>;
+                                  }
+                                  return <span className="text-zinc-400">În așteptare</span>;
+                                }
                                 const cls =
                                   v === 'SAVED_PROFIT'
                                     ? 'text-emerald-400 font-bold'
@@ -5663,14 +5920,19 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
               {selectedClosedBot.postMortem && (
                 <div className="bg-zinc-900/70 border border-zinc-700/60 rounded p-2.5 space-y-1.5 text-[11px]">
                   <div className="flex items-center justify-between text-cyan-300 font-bold">
-                    <span>Verificare Post-Mortem Preț (+15m / +1h)</span>
+                    <span>Verificare Post-Mortem Preț (+15m / +1h) · {selectedClosedBot.postMortem.exitType}</span>
                     <span className="text-[10px] text-zinc-400 font-normal">
                       Preț ieșire: ${selectedClosedBot.postMortem.exitPrice}
                     </span>
                   </div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[10px]">
                     <div className="bg-black/50 border border-zinc-800 rounded p-2">
-                      <div className="text-zinc-500">După +15 min</div>
+                      <div className="text-zinc-500 flex items-center justify-between">
+                        <span>După +15 min</span>
+                        <span className="text-[9px] text-zinc-500">
+                          {selectedClosedBot.postMortem.eval15mStatus || (selectedClosedBot.postMortem.eval15mVerdict ? 'COMPLETED' : 'PENDING')}
+                        </span>
+                      </div>
                       {selectedClosedBot.postMortem.eval15mVerdict ? (
                         <div
                           className={`font-bold ${
@@ -5690,12 +5952,19 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                             ? 'Ieșit devreme'
                             : 'Neutru'}
                         </div>
+                      ) : selectedClosedBot.postMortem.eval15mStatus === 'DATA_UNAVAILABLE' ? (
+                        <div className="text-zinc-500">DATA_UNAVAILABLE</div>
                       ) : (
                         <div className="text-zinc-500">În așteptare...</div>
                       )}
                     </div>
                     <div className="bg-black/50 border border-zinc-800 rounded p-2">
-                      <div className="text-zinc-500">După +1 oră</div>
+                      <div className="text-zinc-500 flex items-center justify-between">
+                        <span>După +1 oră</span>
+                        <span className="text-[9px] text-zinc-500">
+                          {selectedClosedBot.postMortem.eval1hStatus || (selectedClosedBot.postMortem.eval1hVerdict ? 'COMPLETED' : 'PENDING')}
+                        </span>
+                      </div>
                       {selectedClosedBot.postMortem.eval1hVerdict ? (
                         <div
                           className={`font-bold ${
@@ -5715,10 +5984,50 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                             ? 'Ieșit devreme'
                             : 'Neutru'}
                         </div>
+                      ) : selectedClosedBot.postMortem.eval1hStatus === 'DATA_UNAVAILABLE' ? (
+                        <div className="text-zinc-500">DATA_UNAVAILABLE</div>
                       ) : (
                         <div className="text-zinc-500">În așteptare...</div>
                       )}
                     </div>
+                  </div>
+                </div>
+              )}
+
+              {Array.isArray(selectedClosedBot.cemSnapshots) && selectedClosedBot.cemSnapshots.length > 0 && (
+                <div className="bg-zinc-900/70 border border-zinc-700/60 rounded p-2.5 space-y-1.5 text-[11px]">
+                  <div className="flex items-center justify-between text-cyan-300 font-bold">
+                    <span>Istoric CEM Pre-Închidere ({selectedClosedBot.cemSnapshots.length} evaluări)</span>
+                    <span className="text-[10px] text-zinc-400 font-normal">
+                      Ultim status: {selectedClosedBot.cemSnapshots[selectedClosedBot.cemSnapshots.length - 1].recommendation} (
+                      {selectedClosedBot.cemSnapshots[selectedClosedBot.cemSnapshots.length - 1].efficiencyScore ?? '—'}/100)
+                    </span>
+                  </div>
+                  <div className="overflow-x-auto max-h-28 overflow-y-auto">
+                    <table className="w-full text-left text-[10px] font-mono">
+                      <thead className="text-zinc-500 border-b border-zinc-800">
+                        <tr>
+                          <th className="py-0.5 pr-2">Ora</th>
+                          <th className="py-0.5 pr-2">Recomandare</th>
+                          <th className="py-0.5 pr-2 text-right">Scor</th>
+                          <th className="py-0.5 pr-2 text-right">Net%</th>
+                          <th className="py-0.5 text-right">Arb/h</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-zinc-800/60">
+                        {[...selectedClosedBot.cemSnapshots].reverse().map((s, i) => (
+                          <tr key={`${s.ts}-${i}`}>
+                            <td className="py-0.5 pr-2 text-zinc-400">{formatRoTime(s.ts)}</td>
+                            <td className="py-0.5 pr-2 font-bold text-zinc-200">{s.recommendation}</td>
+                            <td className="py-0.5 pr-2 text-right text-white">{s.efficiencyScore ?? '—'}</td>
+                            <td className={`py-0.5 pr-2 text-right ${(s.netRealizablePnlPct ?? 0) >= 0 ? 'text-emerald-300' : 'text-rose-300'}`}>
+                              {s.netRealizablePnlPct !== null ? `${s.netRealizablePnlPct >= 0 ? '+' : ''}${s.netRealizablePnlPct.toFixed(2)}%` : '—'}
+                            </td>
+                            <td className="py-0.5 text-right text-zinc-300">{s.arbitragesPerHour !== null ? s.arbitragesPerHour.toFixed(2) : '—'}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
                   </div>
                 </div>
               )}
