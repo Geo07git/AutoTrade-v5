@@ -2867,6 +2867,32 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
 
                                 <div className="text-zinc-300">{ce.reason}</div>
 
+                                {ce.actionPlaybook && (
+                                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-[10px]">
+                                    <div className="bg-emerald-950/25 border border-emerald-800/40 rounded px-2 py-1.5 space-y-0.5">
+                                      <div className="flex items-center justify-between gap-2">
+                                        <span className="font-bold text-emerald-300">
+                                          Plan A · Scenariul bun
+                                        </span>
+                                        <span className="text-[9px] text-emerald-200/80 font-semibold">
+                                          {ce.actionPlaybook.stance}
+                                        </span>
+                                      </div>
+                                      <div className="text-zinc-200 leading-snug">
+                                        {ce.actionPlaybook.goodScenario}
+                                      </div>
+                                    </div>
+                                    <div className="bg-rose-950/25 border border-rose-800/40 rounded px-2 py-1.5 space-y-0.5">
+                                      <div className="font-bold text-rose-300">
+                                        Plan B · Când închizi manual
+                                      </div>
+                                      <div className="text-zinc-200 leading-snug">
+                                        {ce.actionPlaybook.badScenario}
+                                      </div>
+                                    </div>
+                                  </div>
+                                )}
+
                                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[10px]">
                                   <div className="bg-black/50 border border-zinc-800 rounded px-2 py-1">
                                     <div className="text-zinc-500">Randament Net Realizabil / h</div>

@@ -2547,11 +2547,18 @@ export interface XPerpCemSnapshot {
   reason: string;
 }
 
+export interface XPerpCemActionPlaybook {
+  stance: string;
+  goodScenario: string;
+  badScenario: string;
+}
+
 export interface XPerpCemAssessment {
   recommendation: XPerpCemRecommendation;
   efficiencyScore: number | null;
   readOnlyNotice: string;
   reason: string;
+  actionPlaybook?: XPerpCemActionPlaybook;
   dataUnavailableReasons: string[];
   evaluatedAt: number;
   nextEvaluationAt: number;

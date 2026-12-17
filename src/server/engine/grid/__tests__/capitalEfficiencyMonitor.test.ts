@@ -130,6 +130,8 @@ test('CEM-1: Productive bot returns CONTINUE with score >= 60 and non-double-cou
   eq(res.assessment.recommendation, 'CONTINUE', 'productive bot receives CONTINUE');
   ok((res.assessment.efficiencyScore ?? 0) >= 60, `score >= 60 (got ${res.assessment.efficiencyScore})`);
   ok(res.assessment.readOnlyNotice.includes('READ-ONLY'), 'explicit read-only notice present');
+  ok(res.assessment.actionPlaybook?.goodScenario.includes('Pullback'), 'CONTINUE SHORT includes Plan A good scenario');
+  ok(res.assessment.actionPlaybook?.badScenario.includes('>85%'), 'CONTINUE SHORT includes Plan B manual close band criteria');
   eq(res.recordedNewSnapshot, true, 'initial evaluation stores CEM snapshot');
   eq(res.nextState.snapshots.length, 1, '1 snapshot recorded');
 });
@@ -144,6 +146,7 @@ test('CEM-2: Stagnant / declining productivity bot triggers REVIEW, not prematur
     totalPnlUSD: 0.05,
     totalPnlPct: 0.05,
     netRealizablePnlPct: -0.2,
+    slMarginPct: 8,
     availEqUSD: 20,
     ordFrozenUSD: 10,
   });
@@ -182,6 +185,8 @@ test('CEM-2: Stagnant / declining productivity bot triggers REVIEW, not prematur
 
   eq(res.assessment.recommendation, 'REVIEW', 'stagnant bot emits REVIEW rather than premature CLOSE CANDIDATE');
   eq(res.assessment.gridProductivityTrend, 'DECLINING', 'detects DECLINING grid productivity trend');
+  eq(res.assessment.actionPlaybook?.stance, 'HOLD / MONITORIZARE ATENTĂ', 'REVIEW provides clear HOLD / monitor stance');
+  ok(res.assessment.actionPlaybook?.badScenario.includes('SL -8.0%'), 'REVIEW Plan B references bot SL threshold');
 });
 
 test('CEM-3: Deteriorated productivity + negative realizable yield + high blocked capital triggers CLOSE CANDIDATE (READ-ONLY)', () => {

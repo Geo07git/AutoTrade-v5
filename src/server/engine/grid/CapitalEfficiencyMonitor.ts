@@ -1,6 +1,7 @@
 import {
   BtcMonitoredBot,
   XPerpAttributionRecord,
+  XPerpCemActionPlaybook,
   XPerpCemAssessment,
   XPerpCemBotSample,
   XPerpCemGridTrend,
@@ -54,6 +55,161 @@ function round4(n: number): number {
 
 function clamp(n: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, n));
+}
+
+function formatCemPx(px: number): string {
+  if (!Number.isFinite(px) || px <= 0) return '—';
+  if (px >= 1000) return `$${px.toFixed(1)}`;
+  if (px >= 20) return `$${px.toFixed(2)}`;
+  if (px >= 1) return `$${px.toFixed(3)}`;
+  return `$${px.toFixed(4)}`;
+}
+
+export function buildCemActionPlaybook(params: {
+  bot: BtcMonitoredBot;
+  recommendation: XPerpCemRecommendation;
+  netRealizablePnlPct: number | null;
+  arbitragesPerHour: number | null;
+  gridProductivityTrend: XPerpCemGridTrend;
+  unpairedTrend: XPerpCemUnpairedTrend;
+}): XPerpCemActionPlaybook {
+  const {
+    bot,
+    recommendation,
+    netRealizablePnlPct,
+    arbitragesPerHour,
+    gridProductivityTrend,
+    unpairedTrend,
+  } = params;
+
+  const hasRange =
+    typeof bot.minPx === 'number' &&
+    typeof bot.maxPx === 'number' &&
+    Number.isFinite(bot.minPx) &&
+    Number.isFinite(bot.maxPx) &&
+    bot.maxPx > bot.minPx &&
+    bot.minPx > 0;
+  const currentPx =
+    typeof bot.currentPx === 'number' && Number.isFinite(bot.currentPx) && bot.currentPx > 0
+      ? bot.currentPx
+      : 0;
+  const avgPx =
+    typeof bot.exactPosAvgPx === 'number' && Number.isFinite(bot.exactPosAvgPx) && bot.exactPosAvgPx > 0
+      ? bot.exactPosAvgPx
+      : 0;
+  const slText =
+    typeof bot.slMarginPct === 'number' && Number.isFinite(bot.slMarginPct) && bot.slMarginPct > 0
+      ? ` (ieșire controlată înainte de SL -${bot.slMarginPct.toFixed(1)}%)`
+      : '';
+  const tpText =
+    typeof bot.tpMarginPct === 'number' && Number.isFinite(bot.tpMarginPct) && bot.tpMarginPct > 0
+      ? ` sau TP +${bot.tpMarginPct.toFixed(1)}%`
+      : '';
+  const beTrigger =
+    bot.trailingTp?.enabled && typeof bot.trailingTp.initialTpPct === 'number'
+      ? `până la activarea Break-Even/Trailing (+${bot.trailingTp.initialTpPct.toFixed(1)}%)`
+      : bot.autoProtection?.breakEvenArmed
+      ? 'cu Break-Even deja armat'
+      : 'cu profitul din grilă păstrat ca tampon';
+  const netPct = netRealizablePnlPct ?? 0;
+  const arbFloor = Math.max(
+    0.35,
+    round2((arbitragesPerHour !== null && arbitragesPerHour > 0 ? arbitragesPerHour : 1.0) * 0.5)
+  );
+  const badNetRange =
+    netPct > 0 ? '-0.5% .. -1.5%' : `sub ${Math.min(-1.0, round2(netPct - 0.5)).toFixed(1)}%`;
+
+  if (recommendation === 'DATA_UNAVAILABLE') {
+    return {
+      stance: 'AȘTEAPTĂ TELEMETRIE VALIDĂ',
+      goodScenario:
+        'La următoarea sincronizare completă cu OKX (poziție, marjă și preț verificate), CEM recalculează automat scorul fără presupuneri.',
+      badScenario:
+        'Nu lua decizii de închidere pe date lipsă; verifică direct în OKX poziția, marja disponibilă și distanța până la lichidare dacă întârzierea persistă >10 min.',
+    };
+  }
+
+  const adv = bot.inventoryAdvisory;
+  if (recommendation === 'EMERGENCY') {
+    const liqTxt =
+      adv?.liqDistancePct !== null && adv?.liqDistancePct !== undefined
+        ? `${adv.liqDistancePct.toFixed(1)}%`
+        : 'critică';
+    return {
+      stance: 'URGENȚĂ — VERIFICARE OKX',
+      goodScenario:
+        `Doar o revenire rapidă spre zona sigură a benzii${hasRange ? ` (${formatCemPx(bot.minPx)} – ${formatCemPx(bot.maxPx)})` : ''} cu scăderea IPI sub 60 elimină presiunea imediată.`,
+      badScenario:
+        `Risc verificat IA-ASG (${adv?.action ?? 'CRITICAL'}, distanță lichidare ${liqTxt}${avgPx > 0 ? `, preț mediu ${formatCemPx(avgPx)}` : ''}). Verifică imediat poziția în OKX și închide manual sau adaugă marjă acum.`,
+    };
+  }
+
+  const rangeSpan = hasRange ? bot.maxPx - bot.minPx : 0;
+
+  let stance = 'HOLD / MONITORIZARE ATENTĂ';
+  if (recommendation === 'CONTINUE') stance = 'MENȚINE ACTIV (HOLD)';
+  else if (recommendation === 'CLOSE CANDIDATE') stance = 'PREGĂTEȘTE ÎNCHIDERE MANUALĂ';
+
+  if (bot.direction === 'short') {
+    const recoveryPx =
+      avgPx > 0 && (currentPx === 0 || avgPx < currentPx)
+        ? avgPx
+        : hasRange
+        ? bot.minPx + rangeSpan * 0.45
+        : currentPx * 0.99;
+    const warnLowPx = hasRange ? bot.minPx + rangeSpan * 0.85 : currentPx * 1.04;
+    const warnHighPx = hasRange ? bot.maxPx : currentPx * 1.07;
+
+    const goodScenario =
+      recommendation === 'CLOSE CANDIDATE'
+        ? `Doar dacă face pullback rapid sub ${formatCemPx(recoveryPx)} și Unpaired trece în RECOVERING cu creșterea arb/h în următorul ciclu (5 min), merită reevaluat menținerea.`
+        : `Pullback sub ${formatCemPx(recoveryPx)}: Unpaired trece pe pozitiv/RECOVERING, scorul CEM revine în CONTINUE, iar grila continuă să acumuleze ${beTrigger}${tpText}.`;
+
+    const badScenario =
+      recommendation === 'CLOSE CANDIDATE'
+        ? `Condițiile de închidere sunt deja întrunite (net ${netPct >= 0 ? '+' : ''}${netPct.toFixed(2)}%, ${gridProductivityTrend}/${unpairedTrend}). Dacă la următorul ciclu nu revine sub ${formatCemPx(recoveryPx)}, închide manual în OKX${slText}.`
+        : `Închide manual controlat doar dacă în următoarele 2–3 cicluri CEM prețul urcă spre ${formatCemPx(warnLowPx)} – ${formatCemPx(warnHighPx)} (>85% din bandă), Net realizabil trece pe minus (${badNetRange}), arb/h scade sub ${arbFloor.toFixed(2)}/h și Unpaired rămâne DETERIORATING${slText}.`;
+
+    return { stance, goodScenario, badScenario };
+  }
+
+  if (bot.direction === 'long') {
+    const recoveryPx =
+      avgPx > 0 && (currentPx === 0 || avgPx > currentPx)
+        ? avgPx
+        : hasRange
+        ? bot.minPx + rangeSpan * 0.55
+        : currentPx * 1.01;
+    const warnLowPx = hasRange ? bot.minPx : currentPx * 0.93;
+    const warnHighPx = hasRange ? bot.minPx + rangeSpan * 0.15 : currentPx * 0.96;
+
+    const goodScenario =
+      recommendation === 'CLOSE CANDIDATE'
+        ? `Doar dacă revine rapid peste ${formatCemPx(recoveryPx)} cu Unpaired în RECOVERING și arb/h în creștere în următorul ciclu (5 min), merită amânată închiderea.`
+        : `Revenire peste ${formatCemPx(recoveryPx)}: Unpaired își revine spre pozitiv, scorul CEM urcă în CONTINUE, iar grila produce ${beTrigger}${tpText}.`;
+
+    const badScenario =
+      recommendation === 'CLOSE CANDIDATE'
+        ? `Condițiile de închidere sunt deja întrunite (net ${netPct >= 0 ? '+' : ''}${netPct.toFixed(2)}%, ${gridProductivityTrend}/${unpairedTrend}). Dacă nu revine peste ${formatCemPx(recoveryPx)} la următorul ciclu, închide manual în OKX${slText}.`
+        : `Închide manual controlat doar dacă în următoarele 2–3 cicluri CEM prețul coboară spre ${formatCemPx(warnLowPx)} – ${formatCemPx(warnHighPx)} (<15% din bandă), Net realizabil trece pe minus (${badNetRange}), arb/h scade sub ${arbFloor.toFixed(2)}/h și Unpaired rămâne DETERIORATING${slText}.`;
+
+    return { stance, goodScenario, badScenario };
+  }
+
+  // NEUTRAL
+  const centerLowPx = hasRange ? bot.minPx + rangeSpan * 0.25 : currentPx * 0.97;
+  const centerHighPx = hasRange ? bot.minPx + rangeSpan * 0.75 : currentPx * 1.03;
+  const lowEdgePx = hasRange ? bot.minPx + rangeSpan * 0.10 : currentPx * 0.94;
+  const highEdgePx = hasRange ? bot.minPx + rangeSpan * 0.90 : currentPx * 1.06;
+
+  return {
+    stance,
+    goodScenario: `Menținere în zona centrală ${formatCemPx(centerLowPx)} – ${formatCemPx(centerHighPx)}: grila captează arbitraje bidirecționale, Unpaired se echilibrează ${beTrigger}${tpText}.`,
+    badScenario:
+      recommendation === 'CLOSE CANDIDATE'
+        ? `Randament/inventar deteriorat (${netPct >= 0 ? '+' : ''}${netPct.toFixed(2)}%, ${gridProductivityTrend}/${unpairedTrend}). Dacă nu revine în miezul benzii la următorul ciclu, închide manual în OKX${slText}.`
+        : `Închide manual controlat doar dacă în 2–3 cicluri prețul forțează capetele benzii (<${formatCemPx(lowEdgePx)} sau >${formatCemPx(highEdgePx)}), Net realizabil scade pe minus (${badNetRange}), arb/h cade sub ${arbFloor.toFixed(2)}/h și Unpaired rămâne DETERIORATING${slText}.`,
+  };
 }
 
 function findReferenceSample(
@@ -648,11 +804,21 @@ export function evaluateBotCapitalEfficiency(params: {
     snapshots = [...snapshots, snap].slice(-CEM_MAX_SNAPSHOTS);
   }
 
+  const actionPlaybook = buildCemActionPlaybook({
+    bot,
+    recommendation,
+    netRealizablePnlPct: basis.netRealizablePnlPct,
+    arbitragesPerHour: basis.arbitragesPerHour,
+    gridProductivityTrend,
+    unpairedTrend,
+  });
+
   const assessment: XPerpCemAssessment = {
     recommendation,
     efficiencyScore,
     readOnlyNotice: CEM_READ_ONLY_NOTICE,
     reason,
+    actionPlaybook,
     dataUnavailableReasons: unavailableReasons,
     evaluatedAt,
     nextEvaluationAt,
