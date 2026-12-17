@@ -908,6 +908,371 @@ test('PM-5: Directional LONG vs SHORT evaluation & zero side effects on native O
   }
 });
 
+// ============================================================================
+// 10 CEM HYSTERESIS SCENARIOS (CONTINUE <-> REVIEW)
+// ============================================================================
+
+function makeHealthyContinueBot(now: number, overrides: Partial<BtcMonitoredBot> = {}): BtcMonitoredBot {
+  return makeBot({
+    algoId: 'HYS_BOT',
+    instId: 'GRVT-USD_UM_XPERP-310801',
+    direction: 'short',
+    cTime: now - 4 * 3_600_000,
+    arbitrageNum: 16,
+    gridProfitUSD: 3.5,
+    floatProfitUSD: -0.1,
+    totalPnlUSD: 3.2,
+    totalPnlPct: 3.2,
+    netRealizablePnlPct: 2.95,
+    availEqUSD: 55,
+    ordFrozenUSD: 30,
+    inventoryAdvisory: {
+      ...makeBot().inventoryAdvisory!,
+      ipi: 28,
+      action: 'KEEP RUNNING',
+      inventorySaturationPct: 20,
+      unpairedVelocityPctPerHour: 0.1,
+      netGridEfficiency: 1.25,
+      liqDistancePct: 40,
+    },
+    ...overrides,
+  });
+}
+
+function makeMildReviewBot(now: number, overrides: Partial<BtcMonitoredBot> = {}): BtcMonitoredBot {
+  // Same productive grid, temporary unpaired deterioration dip -> raw REVIEW while grid stays stable
+  return makeHealthyContinueBot(now, {
+    floatProfitUSD: -1.26,
+    totalPnlUSD: 0.6,
+    totalPnlPct: 0.6,
+    netRealizablePnlPct: 0.4,
+    inventoryAdvisory: {
+      ...makeHealthyContinueBot(now).inventoryAdvisory!,
+      ipi: 42,
+      action: 'WATCH INVENTORY',
+      unpairedVelocityPctPerHour: -1.2, // triggers REVIEW (DETERIORATING) even with good score
+      netGridEfficiency: 0.65,
+    },
+    ...overrides,
+  });
+}
+
+test('HYS-1 & HYS-5: Single REVIEW followed by CONTINUE keeps CONTINUE and resets confirmations', () => {
+  const t0 = 1_770_000_000_000;
+  const s1 = evaluateBotCapitalEfficiency({ bot: makeHealthyContinueBot(t0), nowMs: t0 });
+  eq(s1.assessment.recommendation, 'CONTINUE', 'initial state CONTINUE');
+  eq(s1.assessment.rawRecommendation, 'CONTINUE', 'initial raw recommendation CONTINUE');
+
+  // 1st raw REVIEW excursion (like 19:02)
+  const s2 = evaluateBotCapitalEfficiency({
+    bot: makeMildReviewBot(t0 + 2 * 60_000),
+    prevState: s1.nextState,
+    nowMs: t0 + 2 * 60_000,
+  });
+  eq(s2.assessment.rawRecommendation, 'REVIEW', 'raw triggers REVIEW');
+  eq(s2.assessment.recommendation, 'CONTINUE', 'stabilized stays CONTINUE on 1/2');
+  eq(s2.assessment.transitionStatus, 'PENDING', 'status is PENDING on 1/2');
+  eq(s2.assessment.transitionLabel, 'REVIEW pending: 1/2 confirmations', 'pending label matches spec');
+  eq(s2.nextState.pendingTransitionCount, 1, 'pending count is 1');
+
+  // Back to raw CONTINUE (like 19:03) -> resets confirmations to 0
+  const s3 = evaluateBotCapitalEfficiency({
+    bot: makeHealthyContinueBot(t0 + 3 * 60_000),
+    prevState: s2.nextState,
+    nowMs: t0 + 3 * 60_000,
+  });
+  eq(s3.assessment.recommendation, 'CONTINUE', 'remains CONTINUE after recovery');
+  eq(s3.assessment.transitionStatus, 'STABLE', 'status resets to STABLE');
+  eq(s3.nextState.pendingTransitionCount, 0, 'resets pending confirmation count');
+  eq(s3.nextState.pendingTransitionTarget, null, 'resets pending target to null');
+
+  // Subsequent single REVIEW excursion MUST start again at 1/2, not jump to REVIEW
+  const s4 = evaluateBotCapitalEfficiency({
+    bot: makeMildReviewBot(t0 + 4 * 60_000),
+    prevState: s3.nextState,
+    nowMs: t0 + 4 * 60_000,
+  });
+  eq(s4.assessment.recommendation, 'CONTINUE', 'new 1/2 excursion stays CONTINUE after reset');
+  eq(s4.assessment.transitionLabel, 'REVIEW pending: 1/2 confirmations', 'new excursion restarts at 1/2');
+});
+
+test('HYS-2: Two consecutive REVIEW evaluations confirm CONTINUE -> REVIEW transition', () => {
+  const t0 = 1_770_000_000_000;
+  const s1 = evaluateBotCapitalEfficiency({ bot: makeHealthyContinueBot(t0), nowMs: t0 });
+  eq(s1.assessment.recommendation, 'CONTINUE', 'starts in CONTINUE');
+
+  const s2 = evaluateBotCapitalEfficiency({
+    bot: makeMildReviewBot(t0 + 2 * 60_000),
+    prevState: s1.nextState,
+    nowMs: t0 + 2 * 60_000,
+  });
+  eq(s2.assessment.recommendation, 'CONTINUE', '1/2 keeps CONTINUE');
+  eq(s2.assessment.transitionLabel, 'REVIEW pending: 1/2 confirmations', 'shows 1/2 REVIEW pending');
+
+  const s3 = evaluateBotCapitalEfficiency({
+    bot: makeMildReviewBot(t0 + 5 * 60_000),
+    prevState: s2.nextState,
+    nowMs: t0 + 5 * 60_000,
+  });
+  eq(s3.assessment.rawRecommendation, 'REVIEW', 'raw recommendation is REVIEW');
+  eq(s3.assessment.recommendation, 'REVIEW', '2/2 confirms transition to REVIEW');
+  eq(s3.assessment.transitionStatus, 'CONFIRMED', 'status is CONFIRMED');
+  eq(s3.assessment.transitionLabel, 'Transition confirmed', 'shows Transition confirmed label');
+  eq(s3.nextState.pendingTransitionCount, 0, 'clears pending count after confirmation');
+  ok(s3.recordedNewSnapshot, 'confirmed transition records snapshot');
+});
+
+test('HYS-3 & HYS-4: Single CONTINUE keeps REVIEW; two consecutive CONTINUE confirm REVIEW -> CONTINUE', () => {
+  const t0 = 1_770_000_000_000;
+  const r0 = evaluateBotCapitalEfficiency({ bot: makeMildReviewBot(t0), nowMs: t0 });
+  eq(r0.assessment.recommendation, 'REVIEW', 'starts in REVIEW');
+
+  // 1st CONTINUE -> stays REVIEW (pending 1/2)
+  const r1 = evaluateBotCapitalEfficiency({
+    bot: makeHealthyContinueBot(t0 + 2 * 60_000),
+    prevState: r0.nextState,
+    nowMs: t0 + 2 * 60_000,
+  });
+  eq(r1.assessment.rawRecommendation, 'CONTINUE', 'raw evaluates CONTINUE');
+  eq(r1.assessment.recommendation, 'REVIEW', '1/2 CONTINUE keeps REVIEW');
+  eq(r1.assessment.transitionLabel, 'CONTINUE pending: 1/2 confirmations', 'shows CONTINUE pending 1/2');
+
+  // Interrupted by REVIEW -> resets back to 0/2 and stays REVIEW
+  const r2 = evaluateBotCapitalEfficiency({
+    bot: makeMildReviewBot(t0 + 3 * 60_000),
+    prevState: r1.nextState,
+    nowMs: t0 + 3 * 60_000,
+  });
+  eq(r2.assessment.recommendation, 'REVIEW', 'remains REVIEW on interruption');
+  eq(r2.nextState.pendingTransitionCount, 0, 'interrupted CONTINUE streak resets');
+
+  // Two consecutive CONTINUE evaluations -> confirms REVIEW -> CONTINUE
+  const r3 = evaluateBotCapitalEfficiency({
+    bot: makeHealthyContinueBot(t0 + 5 * 60_000),
+    prevState: r2.nextState,
+    nowMs: t0 + 5 * 60_000,
+  });
+  eq(r3.assessment.recommendation, 'REVIEW', 'first of 2/2 keeps REVIEW');
+  eq(r3.assessment.transitionLabel, 'CONTINUE pending: 1/2 confirmations', 'first CONTINUE shows 1/2 pending');
+
+  const r4 = evaluateBotCapitalEfficiency({
+    bot: makeHealthyContinueBot(t0 + 10 * 60_000),
+    prevState: r3.nextState,
+    nowMs: t0 + 10 * 60_000,
+  });
+  eq(r4.assessment.recommendation, 'CONTINUE', 'second consecutive CONTINUE confirms REVIEW -> CONTINUE');
+  eq(r4.assessment.transitionStatus, 'CONFIRMED', 'status CONFIRMED');
+  eq(r4.assessment.transitionLabel, 'Transition confirmed', 'label Transition confirmed');
+});
+
+test('HYS-6: CLOSE CANDIDATE preserves strict multi-factor guardrails (no score-only bypass or hysteresis delay)', () => {
+  const t0 = 1_770_000_000_000;
+  // Young bot (<3h, 0 prev snapshots) even with weak metrics must NOT trigger CLOSE CANDIDATE on score alone
+  const youngWeakBot = makeBot({
+    algoId: 'HYS_CLOSE_GUARD',
+    cTime: t0 - 1.0 * 3_600_000,
+    arbitrageNum: 0,
+    gridProfitUSD: 0,
+    floatProfitUSD: -2.0,
+    totalPnlUSD: -2.1,
+    totalPnlPct: -2.1,
+    netRealizablePnlPct: -2.35,
+    availEqUSD: 15,
+    inventoryAdvisory: {
+      ...makeBot().inventoryAdvisory!,
+      ipi: 68,
+      inventorySaturationPct: 72,
+      unpairedVelocityPctPerHour: -0.9,
+      netGridEfficiency: 0.2,
+    },
+  });
+  const youngRes = evaluateBotCapitalEfficiency({
+    bot: youngWeakBot,
+    stagnantSinceMs: t0 - 60 * 60_000,
+    nowMs: t0,
+  });
+  ok(youngRes.assessment.recommendation !== 'CLOSE CANDIDATE', 'strict guardrails prevent premature CLOSE CANDIDATE');
+
+  // Mature bot (>=3h, >=2 deteriorated factors, not recovering, score < 35) transitions directly to CLOSE CANDIDATE
+  const matureStart = evaluateBotCapitalEfficiency({ bot: makeHealthyContinueBot(t0), nowMs: t0 });
+  const matureCloseBot = {
+    ...youngWeakBot,
+    cTime: t0 - 6 * 3_600_000,
+  };
+  const closeRes = evaluateBotCapitalEfficiency({
+    bot: matureCloseBot,
+    prevState: matureStart.nextState,
+    stagnantSinceMs: t0 - 200 * 60_000,
+    nowMs: t0 + 5 * 60_000,
+  });
+  eq(closeRes.assessment.recommendation, 'CLOSE CANDIDATE', 'strict multi-factor CLOSE CANDIDATE emits without CONTINUE/REVIEW delay');
+});
+
+test('HYS-7: EMERGENCY from IA-ASG has ZERO delay / hysteresis even from CONTINUE', () => {
+  const t0 = 1_770_000_000_000;
+  const s1 = evaluateBotCapitalEfficiency({ bot: makeHealthyContinueBot(t0), nowMs: t0 });
+  eq(s1.assessment.recommendation, 'CONTINUE', 'initial state is CONTINUE');
+
+  const emergencyBot = makeHealthyContinueBot(t0 + 60_000, {
+    inventoryAdvisory: {
+      ...makeHealthyContinueBot(t0).inventoryAdvisory!,
+      ipi: 92,
+      action: 'CRITICAL — REVIEW EXIT',
+      liqDistancePct: 4.5,
+      estimationMode: 'EXACT_OKX_POSITIONS',
+      dataIncomplete: false,
+      reason: 'Risc real de lichidare confirmat OKX.',
+    },
+  });
+  const s2 = evaluateBotCapitalEfficiency({
+    bot: emergencyBot,
+    prevState: s1.nextState,
+    nowMs: t0 + 60_000,
+  });
+  eq(s2.assessment.recommendation, 'EMERGENCY', 'EMERGENCY bypasses hysteresis immediately on cycle 1');
+  eq(s2.assessment.transitionStatus, 'CONFIRMED', 'EMERGENCY transition confirmed immediately');
+});
+
+test('HYS-8: DATA_UNAVAILABLE is never masked by CONTINUE or REVIEW and recovers cleanly', () => {
+  const t0 = 1_770_000_000_000;
+  const s1 = evaluateBotCapitalEfficiency({ bot: makeHealthyContinueBot(t0), nowMs: t0 });
+  eq(s1.assessment.recommendation, 'CONTINUE', 'initial state is CONTINUE');
+
+  const missingDataBot = makeHealthyContinueBot(t0 + 60_000, {
+    inventoryAdvisory: {
+      ...makeHealthyContinueBot(t0).inventoryAdvisory!,
+      inventorySaturationPct: null,
+      estimationMode: 'DATA_UNAVAILABLE',
+      dataIncomplete: true,
+    },
+  });
+  const s2 = evaluateBotCapitalEfficiency({
+    bot: missingDataBot,
+    prevState: s1.nextState,
+    nowMs: t0 + 60_000,
+  });
+  eq(s2.assessment.recommendation, 'DATA_UNAVAILABLE', 'DATA_UNAVAILABLE never masked as CONTINUE');
+  eq(s2.assessment.transitionLabel, 'DATA_UNAVAILABLE', 'label explicitly shows DATA_UNAVAILABLE');
+  eq(s2.assessment.efficiencyScore, null, 'score stays null while DATA_UNAVAILABLE');
+
+  // Recovery resumes cleanly without artificial lock
+  const s3 = evaluateBotCapitalEfficiency({
+    bot: makeHealthyContinueBot(t0 + 5 * 60_000),
+    prevState: s2.nextState,
+    nowMs: t0 + 5 * 60_000,
+  });
+  eq(s3.assessment.recommendation, 'CONTINUE', 'recovers cleanly to CONTINUE on valid telemetry');
+});
+
+test('HYS-9 & HYS-10: Persists hysteresis & snapshots across restart (raw score vs stabilized rec) without touching Post-Mortem', async () => {
+  const dir = makeTempDir();
+  try {
+    const t0 = Date.now();
+    let floatProfitStr = '-0.05';
+    let totalPnlStr = '2.95';
+    let arbNumStr = '16';
+    let currentPxStr = '0.1280';
+
+    const makeRawBot = (ts: number) => ({
+      algoId: 'GRVT_HYS_PERSIST',
+      instId: 'GRVT-USD_UM_XPERP-310801',
+      direction: 'short',
+      state: 'running',
+      last: currentPxStr,
+      liqPx: '0.1832',
+      minPx: '0.1113',
+      maxPx: '0.1401',
+      gridNum: '36',
+      lever: '5',
+      investment: '47.27',
+      availEq: '23.95',
+      ordFrozen: '14.07',
+      totalPnl: totalPnlStr,
+      gridProfit: '3.05',
+      floatProfit: floatProfitStr,
+      fee: '-0.06',
+      fundingFee: '0.01',
+      arbitrageNum: arbNumStr,
+      cTime: String(ts - 4 * 3_600_000),
+      uTime: String(ts),
+    });
+
+    const basePort = {
+      hasCredentials: () => true,
+      isCredentialsPermanentlyFailed: () => false,
+      resolveLiveInstrumentId: async () => 'GRVT-USD_UM_XPERP-310801',
+      getKlines: async () => [],
+      getTickerPrice: async () => Number(currentPxStr),
+      fetchMarketIntelligenceExtras: async () => ({
+        openInterestUSD: 0,
+        fundingRatePct: 0,
+        nextFundingRatePct: 0,
+        orderBookImbalance: 0,
+        orderBookDepthUSD: 0,
+        spreadBps: 2,
+      }),
+      getNativeContractGridBots: async (mode: 'pending' | 'history' = 'pending') =>
+        mode === 'pending' ? [makeRawBot(Date.now())] : [],
+      getNativeContractGridDetails: async () => makeRawBot(Date.now()),
+      getNativeContractGridPositions: async () => [{ pos: '-36', notionalUsd: '46.8', avgPx: '0.1292' }],
+      getNativeContractGridSubOrders: async () => [],
+    };
+
+    const m1 = new BtcXPerpSignalMonitor(basePort, { asset: 'TOP_MOVER', dataDir: dir });
+    await m1.syncMonitoredBots();
+    const first = m1.getFullStatus().activeBots[0]?.capitalEfficiency;
+    eq(first?.recommendation, 'CONTINUE', 'initial synced bot starts in CONTINUE');
+
+    // Simulate deteriorating Unpaired -> raw REVIEW (net realizable turns negative on mild dip)
+    floatProfitStr = '-3.20';
+    totalPnlStr = '-0.20';
+    currentPxStr = '0.1330';
+    await m1.syncMonitoredBots();
+    const pendingBot = m1.getFullStatus().activeBots[0];
+    eq(pendingBot?.capitalEfficiency?.rawRecommendation, 'REVIEW', 'raw triggers REVIEW');
+    eq(pendingBot?.capitalEfficiency?.recommendation, 'CONTINUE', 'stabilized stays CONTINUE (1/2) before restart');
+    eq(pendingBot?.capitalEfficiency?.transitionLabel, 'REVIEW pending: 1/2 confirmations', 'pending label persisted');
+
+    // Restart monitor from disk — pending 1/2 streak must be recovered!
+    const m2 = new BtcXPerpSignalMonitor(basePort, { asset: 'TOP_MOVER', dataDir: dir });
+    await m2.syncMonitoredBots();
+    const afterRestart = m2.getFullStatus().activeBots[0];
+    eq(afterRestart?.capitalEfficiency?.recommendation, 'REVIEW', '2/2 confirmed immediately after restart recovery');
+    eq(afterRestart?.capitalEfficiency?.transitionLabel, 'Transition confirmed', 'transition confirmed label after restart');
+
+    // Verify 10-snapshot history differentiates rawRecommendation + raw score vs stabilized recommendation
+    const snaps = afterRestart?.cemSnapshots ?? [];
+    ok(snaps.length >= 2, 'snapshots persisted across restart');
+    const latestSnap = snaps[snaps.length - 1];
+    eq(latestSnap.recommendation, 'REVIEW', 'latest snapshot records stabilized REVIEW');
+    eq(latestSnap.rawRecommendation, 'REVIEW', 'latest snapshot records raw REVIEW');
+    ok(typeof latestSnap.transitionReason === 'string' && latestSnap.transitionReason.length > 0, 'transition reason stored');
+    eq(latestSnap.transitionLabel, 'Transition confirmed', 'latest snapshot records confirmation label');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('HYS-10B: Snapshot history preserves distinct rawRecommendation & raw efficiencyScore while stabilized stays unchanged', () => {
+  const start = 1_770_000_000_000;
+  const s1 = evaluateBotCapitalEfficiency({ bot: makeHealthyContinueBot(start), nowMs: start });
+  // Step 2 lands on 5m boundary with raw REVIEW (pending 1/2 -> stabilized CONTINUE!)
+  const t2 = start + CEM_DEFAULT_INTERVAL_MS;
+  const s2 = evaluateBotCapitalEfficiency({
+    bot: makeMildReviewBot(t2),
+    prevState: s1.nextState,
+    nowMs: t2,
+  });
+
+  eq(s2.recordedNewSnapshot, true, '5m snapshot written');
+  const snap2 = s2.nextState.snapshots[1];
+  eq(snap2.recommendation, 'CONTINUE', 'snapshot records stabilized recommendation CONTINUE');
+  eq(snap2.rawRecommendation, 'REVIEW', 'snapshot separately records raw recommendation REVIEW');
+  eq(snap2.efficiencyScore, s2.assessment.efficiencyScore, 'snapshot retains raw calculated efficiency score');
+  eq(snap2.transitionLabel, 'REVIEW pending: 1/2 confirmations', 'snapshot carries pending confirmation label');
+  ok(snap2.transitionReason?.includes('amânată'), 'snapshot records why transition was deferred');
+});
+
 async function run() {
   let passed = 0;
   for (const t of tests) {

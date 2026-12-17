@@ -2174,7 +2174,16 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                               className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-bold ${cemBadgeClass(
                                 bot.capitalEfficiency.recommendation
                               )}`}
-                              title={`${bot.capitalEfficiency.reason} (${bot.capitalEfficiency.readOnlyNotice})`}
+                              title={`${
+                                bot.capitalEfficiency.transitionLabel
+                                  ? `[${bot.capitalEfficiency.transitionLabel}] `
+                                  : ''
+                              }${
+                                bot.capitalEfficiency.rawRecommendation &&
+                                bot.capitalEfficiency.rawRecommendation !== bot.capitalEfficiency.recommendation
+                                  ? `Brut: ${bot.capitalEfficiency.rawRecommendation} · Stabilizată: ${bot.capitalEfficiency.recommendation}. `
+                                  : ''
+                              }${bot.capitalEfficiency.reason} (${bot.capitalEfficiency.readOnlyNotice})`}
                             >
                               <span>CEM {bot.capitalEfficiency.recommendation}</span>
                               <span>·</span>
@@ -2183,6 +2192,14 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                                   ? `${bot.capitalEfficiency.efficiencyScore}/100`
                                   : 'N/A'}
                               </span>
+                              {bot.capitalEfficiency.transitionStatus === 'PENDING' &&
+                                bot.capitalEfficiency.pendingTransitionTarget && (
+                                  <span className="text-[9px] text-amber-200/90 font-semibold">
+                                    · {bot.capitalEfficiency.pendingTransitionTarget === 'REVIEW' ? 'REV' : 'CONT'}{' '}
+                                    {bot.capitalEfficiency.pendingTransitionCount ?? 1}/
+                                    {bot.capitalEfficiency.requiredTransitionConfirmations ?? 2}
+                                  </span>
+                                )}
                               {bot.capitalEfficiency.peerCount >= 2 && bot.capitalEfficiency.peerRank !== null && (
                                 <span className="opacity-80">
                                   #{bot.capitalEfficiency.peerRank}/{bot.capitalEfficiency.peerCount}
@@ -2842,11 +2859,31 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                                       CEM (Read-Only): {ce.recommendation}
                                     </span>
                                     <span>
-                                      Scor Eficiență:{' '}
+                                      Scor calculat:{' '}
                                       <strong className="text-white">
                                         {ce.efficiencyScore !== null ? `${ce.efficiencyScore}/100` : 'DATA_UNAVAILABLE'}
                                       </strong>
+                                      {ce.rawRecommendation && ce.rawRecommendation !== ce.recommendation && (
+                                        <span className="text-zinc-400">
+                                          {' '}
+                                          (brut: <strong className="text-amber-300">{ce.rawRecommendation}</strong>)
+                                        </span>
+                                      )}
                                     </span>
+                                    {ce.transitionLabel && (
+                                      <span
+                                        className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold ${
+                                          ce.transitionStatus === 'PENDING'
+                                            ? 'bg-amber-950/50 border-amber-700/60 text-amber-200'
+                                            : ce.transitionStatus === 'CONFIRMED'
+                                            ? 'bg-cyan-950/50 border-cyan-700/60 text-cyan-200'
+                                            : 'bg-zinc-900 border-zinc-700 text-zinc-300'
+                                        }`}
+                                        title={ce.transitionReason || ce.transitionLabel}
+                                      >
+                                        {ce.transitionLabel}
+                                      </span>
+                                    )}
                                     {ce.peerCount >= 2 && ce.peerRank !== null && (
                                       <span className="text-zinc-400">
                                         Portofoliu:{' '}
@@ -2866,6 +2903,14 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                                 </div>
 
                                 <div className="text-zinc-300">{ce.reason}</div>
+                                {ce.transitionReason &&
+                                  (ce.transitionStatus === 'PENDING' ||
+                                    ce.transitionStatus === 'CONFIRMED' ||
+                                    ce.transitionReason.startsWith('Confirmare resetată')) && (
+                                    <div className="text-[10px] text-zinc-400">
+                                      Histerezis CEM: {ce.transitionReason}
+                                    </div>
+                                  )}
 
                                 {ce.actionPlaybook && (
                                   <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-[10px]">
@@ -2954,24 +2999,38 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                                         <thead className="bg-black/80 text-zinc-500 sticky top-0">
                                           <tr>
                                             <th className="py-1 px-1.5">Ora</th>
-                                            <th className="py-1 px-1.5">Recomandare</th>
-                                            <th className="py-1 px-1.5 text-right">Scor</th>
+                                            <th className="py-1 px-1.5">Stabilizată</th>
+                                            <th className="py-1 px-1.5">Brut (Scor)</th>
                                             <th className="py-1 px-1.5 text-right">Net%</th>
                                             <th className="py-1 px-1.5 text-right">Arb/h</th>
                                             <th className="py-1 px-1.5">Grilă / Unpaired</th>
+                                            <th className="py-1 px-1.5">Tranziție</th>
                                           </tr>
                                         </thead>
                                         <tbody className="divide-y divide-zinc-900">
                                           {cemSnaps.map((snap, idx) => (
-                                            <tr key={`${snap.ts}-${idx}`} className="hover:bg-zinc-900/50">
+                                            <tr
+                                              key={`${snap.ts}-${idx}`}
+                                              className="hover:bg-zinc-900/50"
+                                              title={snap.transitionReason || snap.reason}
+                                            >
                                               <td className="py-0.5 px-1.5 text-zinc-400 whitespace-nowrap">
                                                 {formatRoTime(snap.ts)}
                                               </td>
                                               <td className="py-0.5 px-1.5 font-bold text-zinc-200 whitespace-nowrap">
                                                 {snap.recommendation}
                                               </td>
-                                              <td className="py-0.5 px-1.5 text-right text-white">
-                                                {snap.efficiencyScore !== null ? snap.efficiencyScore : '—'}
+                                              <td className="py-0.5 px-1.5 text-white whitespace-nowrap">
+                                                {snap.rawRecommendation && snap.rawRecommendation !== snap.recommendation ? (
+                                                  <span className="text-amber-300">
+                                                    {snap.rawRecommendation} ({snap.efficiencyScore ?? '—'})
+                                                  </span>
+                                                ) : (
+                                                  <span>
+                                                    {snap.rawRecommendation ?? snap.recommendation} (
+                                                    {snap.efficiencyScore !== null ? snap.efficiencyScore : '—'})
+                                                  </span>
+                                                )}
                                               </td>
                                               <td
                                                 className={`py-0.5 px-1.5 text-right ${
@@ -2987,6 +3046,9 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                                               </td>
                                               <td className="py-0.5 px-1.5 text-zinc-400 whitespace-nowrap">
                                                 {snap.gridProductivityTrend} / {snap.unpairedTrend}
+                                              </td>
+                                              <td className="py-0.5 px-1.5 text-zinc-400 whitespace-nowrap">
+                                                {snap.transitionLabel || '—'}
                                               </td>
                                             </tr>
                                           ))}
@@ -6034,22 +6096,26 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                       <thead className="text-zinc-500 border-b border-zinc-800">
                         <tr>
                           <th className="py-0.5 pr-2">Ora</th>
-                          <th className="py-0.5 pr-2">Recomandare</th>
-                          <th className="py-0.5 pr-2 text-right">Scor</th>
+                          <th className="py-0.5 pr-2">Stabilizată</th>
+                          <th className="py-0.5 pr-2">Brut (Scor)</th>
                           <th className="py-0.5 pr-2 text-right">Net%</th>
-                          <th className="py-0.5 text-right">Arb/h</th>
+                          <th className="py-0.5 pr-2 text-right">Arb/h</th>
+                          <th className="py-0.5">Tranziție</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-zinc-800/60">
                         {[...selectedClosedBot.cemSnapshots].reverse().map((s, i) => (
-                          <tr key={`${s.ts}-${i}`}>
+                          <tr key={`${s.ts}-${i}`} title={s.transitionReason || s.reason}>
                             <td className="py-0.5 pr-2 text-zinc-400">{formatRoTime(s.ts)}</td>
                             <td className="py-0.5 pr-2 font-bold text-zinc-200">{s.recommendation}</td>
-                            <td className="py-0.5 pr-2 text-right text-white">{s.efficiencyScore ?? '—'}</td>
+                            <td className="py-0.5 pr-2 text-white">
+                              {s.rawRecommendation ?? s.recommendation} ({s.efficiencyScore ?? '—'})
+                            </td>
                             <td className={`py-0.5 pr-2 text-right ${(s.netRealizablePnlPct ?? 0) >= 0 ? 'text-emerald-300' : 'text-rose-300'}`}>
                               {s.netRealizablePnlPct !== null ? `${s.netRealizablePnlPct >= 0 ? '+' : ''}${s.netRealizablePnlPct.toFixed(2)}%` : '—'}
                             </td>
-                            <td className="py-0.5 text-right text-zinc-300">{s.arbitragesPerHour !== null ? s.arbitragesPerHour.toFixed(2) : '—'}</td>
+                            <td className="py-0.5 pr-2 text-right text-zinc-300">{s.arbitragesPerHour !== null ? s.arbitragesPerHour.toFixed(2) : '—'}</td>
+                            <td className="py-0.5 text-zinc-400">{s.transitionLabel || '—'}</td>
                           </tr>
                         ))}
                       </tbody>

@@ -10,6 +10,7 @@ import {
   XPerpCemRetrospectiveQuality,
   XPerpCemSnapshot,
   XPerpCemState,
+  XPerpCemTransitionStatus,
   XPerpCemUnpairedTrend,
 } from '../../../shared/types';
 
@@ -18,6 +19,7 @@ export const CEM_MAX_SNAPSHOTS = 10;
 export const CEM_MAX_SAMPLES = 36;
 export const CEM_SAMPLE_MAX_AGE_MS = 8 * 3_600_000;
 export const CEM_SAMPLE_MIN_SPACING_MS = 60_000;
+export const CEM_HYSTERESIS_CONFIRMATIONS = 2;
 
 export const CEM_SCORE_WEIGHTS = {
   netYield: 0.30,
@@ -753,10 +755,101 @@ export function evaluateBotCapitalEfficiency(params: {
     }
   }
 
-  // Periodic snapshot cadence: write snapshot at first eval, at interval expiry, or on recommendation regime change
+  const rawRecommendation: XPerpCemRecommendation = recommendation;
+  const rawReason = reason;
+
+  // Hysteresis strictly between CONTINUE and REVIEW (2 consecutive confirmations).
+  // EMERGENCY (IA-ASG), DATA_UNAVAILABLE, and strict CLOSE CANDIDATE bypass hysteresis immediately.
+  const prevStableRec: XPerpCemRecommendation | undefined =
+    prevState?.stableRecommendation ?? prevState?.lastAssessment?.recommendation;
+  const prevPendingTarget = prevState?.pendingTransitionTarget ?? null;
+  const prevPendingCount = prevState?.pendingTransitionCount ?? 0;
+
+  let stabilizedRecommendation: XPerpCemRecommendation = rawRecommendation;
+  let transitionStatus: XPerpCemTransitionStatus = 'STABLE';
+  let pendingTransitionTarget: XPerpCemRecommendation | null = null;
+  let pendingTransitionCount = 0;
+  let transitionLabel: string | undefined;
+  let transitionReason = `Stabil în ${rawRecommendation}.`;
+
+  if (rawRecommendation === 'EMERGENCY') {
+    stabilizedRecommendation = 'EMERGENCY';
+    transitionStatus = prevStableRec && prevStableRec !== 'EMERGENCY' ? 'CONFIRMED' : 'STABLE';
+    transitionLabel = transitionStatus === 'CONFIRMED' ? 'Transition confirmed' : undefined;
+    transitionReason =
+      transitionStatus === 'CONFIRMED'
+        ? `Transition confirmed: alertă IA-ASG EMERGENCY imediată (fără histerezis, din ${prevStableRec}).`
+        : 'Alertă IA-ASG EMERGENCY activă.';
+  } else if (rawRecommendation === 'DATA_UNAVAILABLE') {
+    stabilizedRecommendation = 'DATA_UNAVAILABLE';
+    transitionStatus = 'DATA_UNAVAILABLE';
+    transitionLabel = 'DATA_UNAVAILABLE';
+    transitionReason =
+      prevStableRec && prevStableRec !== 'DATA_UNAVAILABLE'
+        ? `DATA_UNAVAILABLE explicit (din ${prevStableRec}): evaluarea este suspendată până la recuperarea telemetriei.`
+        : 'DATA_UNAVAILABLE explicit: telemetrie incompletă.';
+  } else if (rawRecommendation === 'CLOSE CANDIDATE') {
+    stabilizedRecommendation = 'CLOSE CANDIDATE';
+    transitionStatus =
+      prevStableRec && prevStableRec !== 'CLOSE CANDIDATE' ? 'CONFIRMED' : 'STABLE';
+    transitionLabel = transitionStatus === 'CONFIRMED' ? 'Transition confirmed' : undefined;
+    transitionReason =
+      transitionStatus === 'CONFIRMED'
+        ? `Transition confirmed: CLOSE CANDIDATE prin condiții stricte multi-factor (din ${prevStableRec}).`
+        : 'Condiții stricte CLOSE CANDIDATE menținute.';
+  } else if (
+    (prevStableRec === 'CONTINUE' && rawRecommendation === 'REVIEW') ||
+    (prevStableRec === 'REVIEW' && rawRecommendation === 'CONTINUE')
+  ) {
+    const nextCount = prevPendingTarget === rawRecommendation ? prevPendingCount + 1 : 1;
+    if (nextCount < CEM_HYSTERESIS_CONFIRMATIONS) {
+      stabilizedRecommendation = prevStableRec;
+      pendingTransitionTarget = rawRecommendation;
+      pendingTransitionCount = nextCount;
+      transitionStatus = 'PENDING';
+      transitionLabel = `${rawRecommendation} pending: ${nextCount}/${CEM_HYSTERESIS_CONFIRMATIONS} confirmations`;
+      transitionReason = `Tranziție ${prevStableRec} → ${rawRecommendation} amânată (${nextCount}/${CEM_HYSTERESIS_CONFIRMATIONS} confirmări): scor brut ${efficiencyScore}/100 (${rawRecommendation}). Se păstrează ${prevStableRec}.`;
+      reason = `${rawReason} · [${transitionLabel} — recomandare stabilizată: ${stabilizedRecommendation}]`;
+    } else {
+      stabilizedRecommendation = rawRecommendation;
+      pendingTransitionTarget = null;
+      pendingTransitionCount = 0;
+      transitionStatus = 'CONFIRMED';
+      transitionLabel = 'Transition confirmed';
+      transitionReason = `Transition confirmed: ${prevStableRec} → ${rawRecommendation} (${nextCount}/${CEM_HYSTERESIS_CONFIRMATIONS} evaluări consecutive, scor ${efficiencyScore}/100).`;
+      reason = `${rawReason} · [Transition confirmed: ${prevStableRec} → ${rawRecommendation}]`;
+    }
+  } else if (prevStableRec && prevStableRec === rawRecommendation && prevPendingCount > 0) {
+    stabilizedRecommendation = prevStableRec;
+    pendingTransitionTarget = null;
+    pendingTransitionCount = 0;
+    transitionStatus = 'STABLE';
+    transitionReason = `Confirmare resetată (0/${CEM_HYSTERESIS_CONFIRMATIONS}): condiția pentru ${prevPendingTarget ?? 'tranziție'} a dispărut; se păstrează ${prevStableRec}.`;
+  } else if (
+    prevStableRec &&
+    prevStableRec !== rawRecommendation &&
+    (prevStableRec === 'DATA_UNAVAILABLE' ||
+      prevStableRec === 'EMERGENCY' ||
+      prevStableRec === 'CLOSE CANDIDATE')
+  ) {
+    stabilizedRecommendation = rawRecommendation;
+    transitionStatus = 'CONFIRMED';
+    transitionLabel = 'Transition confirmed';
+    transitionReason = `Transition confirmed: recuperare ${prevStableRec} → ${rawRecommendation} (scor ${efficiencyScore}/100).`;
+  } else {
+    stabilizedRecommendation = rawRecommendation;
+    transitionStatus = 'STABLE';
+    transitionReason = prevStableRec
+      ? `Stabil în ${stabilizedRecommendation}.`
+      : `Evaluare inițială: ${stabilizedRecommendation}.`;
+  }
+
+  recommendation = stabilizedRecommendation;
+
+  // Periodic snapshot cadence: write snapshot at first eval, at interval expiry, or on confirmed recommendation change
   const prevLastEval = prevState?.lastEvaluatedAt ?? 0;
   const prevNextEval = prevState?.nextEvaluationAt ?? 0;
-  const prevRec = prevState?.lastAssessment?.recommendation;
+  const prevRec = prevStableRec;
   const intervalExpired = prevLastEval === 0 || nowMs >= prevNextEval;
   const recommendationChanged = prevRec !== undefined && prevRec !== recommendation;
   const shouldRecordSnapshot = intervalExpired || recommendationChanged;
@@ -773,6 +866,10 @@ export function evaluateBotCapitalEfficiency(params: {
       ts: nowMs,
       instId: bot.instId,
       recommendation,
+      rawRecommendation,
+      transitionStatus,
+      transitionLabel,
+      transitionReason,
       efficiencyScore,
       netRealizablePnlUSD: basis.netRealizablePnlUSD,
       netRealizablePnlPct: basis.netRealizablePnlPct,
@@ -815,6 +912,13 @@ export function evaluateBotCapitalEfficiency(params: {
 
   const assessment: XPerpCemAssessment = {
     recommendation,
+    rawRecommendation,
+    transitionStatus,
+    pendingTransitionTarget,
+    pendingTransitionCount,
+    requiredTransitionConfirmations: CEM_HYSTERESIS_CONFIRMATIONS,
+    transitionLabel,
+    transitionReason,
     efficiencyScore,
     readOnlyNotice: CEM_READ_ONLY_NOTICE,
     reason,
@@ -869,6 +973,12 @@ export function evaluateBotCapitalEfficiency(params: {
     lastEvaluatedAt: evaluatedAt,
     nextEvaluationAt,
     consecutiveCloseCandidateCount,
+    stableRecommendation: recommendation,
+    pendingTransitionTarget,
+    pendingTransitionCount,
+    lastTransitionStatus: transitionStatus,
+    lastTransitionLabel: transitionLabel,
+    lastTransitionReason: transitionReason,
     lastAssessment: assessment,
   };
 

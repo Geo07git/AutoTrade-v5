@@ -2504,6 +2504,8 @@ export type XPerpCemPeerComparison =
   | 'SOLO'
   | 'DATA_UNAVAILABLE';
 
+export type XPerpCemTransitionStatus = 'STABLE' | 'PENDING' | 'CONFIRMED' | 'DATA_UNAVAILABLE';
+
 export interface XPerpCemBotSample {
   ts: number;
   arbitrageNum: number;
@@ -2518,6 +2520,10 @@ export interface XPerpCemSnapshot {
   ts: number;
   instId: string;
   recommendation: XPerpCemRecommendation;
+  rawRecommendation?: XPerpCemRecommendation;
+  transitionStatus?: XPerpCemTransitionStatus;
+  transitionLabel?: string;
+  transitionReason?: string;
   efficiencyScore: number | null;
   netRealizablePnlUSD: number | null;
   netRealizablePnlPct: number | null;
@@ -2555,6 +2561,13 @@ export interface XPerpCemActionPlaybook {
 
 export interface XPerpCemAssessment {
   recommendation: XPerpCemRecommendation;
+  rawRecommendation?: XPerpCemRecommendation;
+  transitionStatus?: XPerpCemTransitionStatus;
+  pendingTransitionTarget?: XPerpCemRecommendation | null;
+  pendingTransitionCount?: number;
+  requiredTransitionConfirmations?: number;
+  transitionLabel?: string;
+  transitionReason?: string;
   efficiencyScore: number | null;
   readOnlyNotice: string;
   reason: string;
@@ -2602,6 +2615,12 @@ export interface XPerpCemState {
   lastEvaluatedAt: number;
   nextEvaluationAt: number;
   consecutiveCloseCandidateCount: number;
+  stableRecommendation?: XPerpCemRecommendation;
+  pendingTransitionTarget?: XPerpCemRecommendation | null;
+  pendingTransitionCount?: number;
+  lastTransitionStatus?: XPerpCemTransitionStatus;
+  lastTransitionLabel?: string;
+  lastTransitionReason?: string;
   lastAssessment?: XPerpCemAssessment;
 }
 
