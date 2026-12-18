@@ -6068,6 +6068,149 @@ test('TOP_MOVER #3 TOP_LOSER: selects biggest 24h drop in OKXAdapter, defaults t
 });
 
 // ---------------------------------------------------------------------------
+// 31. TOP_MOVER Cross-Instrument Isolation (Principal #1 never leaks onto live bot)
+// ---------------------------------------------------------------------------
+test('TOP_MOVER cross-instrument isolation: Principal #1 (STRN) price and signal never leak onto GRVT bot during sync, fast trailing check, or attribution', async () => {
+  const dir = makeTempDir();
+  try {
+    const mkBars = (base: number): Kline[] => {
+      const startTs = Date.UTC(2026, 11, 17, 0, 0, 0);
+      return Array.from({ length: 180 }, (_, idx) => {
+        const px = Number((base * (1 + Math.sin(idx / 6) * 0.02)).toFixed(5));
+        return {
+          timestamp: startTs + idx * 3600_000,
+          open: px,
+          high: Number((px * 1.008).toFixed(5)),
+          low: Number((px * 0.992).toFixed(5)),
+          close: px,
+          volume: 60_000,
+        };
+      });
+    };
+
+    let grvtTickerAvailable = true;
+    let detailsOmitLastPx = false;
+
+    const okxPort: BtcReadOnlyOkxPort = {
+      hasCredentials: () => true,
+      isCredentialsPermanentlyFailed: () => false,
+      resolveLiveInstrumentId: async (id) => id || 'STRN-USD_UM_XPERP-310801',
+      findTopGainerXPerpCandidate: async () => ({
+        instId: 'STRN-USD_UM_XPERP-310801',
+        baseSymbol: 'STRN',
+        currentPrice: 0.04,
+        priceChange24hPct: 55.0,
+        turnover24hUSDT: 900_000,
+      }),
+      getKlines: async (sym) => mkBars(sym.startsWith('GRVT') ? 0.1301 : 0.04),
+      getTickerPrice: async (sym) => {
+        if (sym.startsWith('GRVT')) {
+          return grvtTickerAvailable ? 0.1301 : null;
+        }
+        return 0.04;
+      },
+      fetchMarketIntelligenceExtras: async () => ({
+        openInterestUSD: 2_500_000,
+        fundingRatePct: 0.01,
+        nextFundingRatePct: 0.01,
+        orderBookImbalance: 0.05,
+        orderBookDepthUSD: 150_000,
+        spreadBps: 4.0,
+      }),
+      getNativeContractGridBots: async () => [
+        {
+          algoId: '4193533646646771712',
+          instId: 'GRVT-USD_UM_XPERP-310801',
+          instFamily: 'GRVT-USD',
+          direction: 'short',
+          state: 'running',
+          minPx: '0.1113',
+          maxPx: '0.1401',
+          gridNum: '36',
+          lever: '5',
+          investment: '47.27',
+          totalPnl: '0.14',
+          pnlRatio: '0.0031',
+          gridProfit: '1.41',
+          floatProfit: '-1.26',
+          arbitrageNum: '47',
+          liqPx: '0.1832',
+          last: detailsOmitLastPx ? undefined : '0.1301',
+          cTime: String(Date.now() - 60_000),
+        },
+      ],
+      getNativeContractGridDetails: async (algoId) => ({
+        algoId,
+        instId: 'GRVT-USD_UM_XPERP-310801',
+        instFamily: 'GRVT-USD',
+        direction: 'short',
+        state: 'running',
+        minPx: '0.1113',
+        maxPx: '0.1401',
+        gridNum: '36',
+        lever: '5',
+        investment: '47.27',
+        totalPnl: '0.14',
+        pnlRatio: '0.0031',
+        gridProfit: '1.41',
+        floatProfit: '-1.26',
+        arbitrageNum: '47',
+        liqPx: '0.1832',
+        last: detailsOmitLastPx ? undefined : '0.1301',
+        cTime: String(Date.now() - 60_000),
+      }),
+    };
+
+    const monitor = new BtcXPerpSignalMonitor(okxPort, { asset: 'TOP_MOVER', dataDir: dir });
+    const rec = await monitor.runMarketAnalysis('MANUAL');
+    eq(rec.baseSymbol, 'STRN', 'Principal #1 analyzed STRN');
+
+    await monitor.syncMonitoredBots();
+    const initialBot = monitor.getFullStatus().activeBots[0];
+    ok(initialBot, 'GRVT bot synced');
+    eq(initialBot.instId, 'GRVT-USD_UM_XPERP-310801', 'bot keeps GRVT instId');
+    eq(initialBot.currentPx, 0.1301, 'bot uses GRVT price (not STRN 0.04)');
+    eq(initialBot.limitStatus, 'INSIDE', 'GRVT is INSIDE band');
+    eq(initialBot.entryContext?.attributionQuality, 'UNATTRIBUTED', 'STRN signal is not attributed to GRVT bot');
+
+    // Enable Trailing TP (WAITING) and simulate details omitting `last` while ticker returns GRVT 0.1301
+    await monitor.configureBotTrailingTp({
+      algoId: initialBot.algoId,
+      enabled: true,
+      initialTpPct: 3.1,
+      pullbackPp: 0.75,
+    });
+    detailsOmitLastPx = true;
+    grvtTickerAvailable = true;
+
+    // Seed CEM telemetry on cached activeBot to confirm runTrailingFastCheck preserves it
+    const activeRef = monitor.getFullStatus().activeBots[0];
+    const seededCem = {
+      ...(activeRef.capitalEfficiency || {}),
+      recommendation: 'REVIEW' as const,
+      efficiencyScore: 61,
+    };
+    (monitor as any).state.activeBots[0].capitalEfficiency = seededCem;
+
+    await (monitor as any).runTrailingFastCheck();
+    const afterFast = monitor.getFullStatus().activeBots[0];
+    eq(afterFast.currentPx, 0.1301, 'runTrailingFastCheck resolves GRVT ticker instead of Principal #1 STRN price');
+    eq(afterFast.limitStatus, 'INSIDE', 'fast check keeps GRVT INSIDE band (no false OUT_LOW)');
+    ok(Math.abs((afterFast.bandPositionPct ?? 0) - 65.28) < 1, 'bandPositionPct reflects GRVT range ~65%');
+    eq(afterFast.capitalEfficiency?.efficiencyScore, 61, 'runTrailingFastCheck preserves CEM telemetry');
+
+    // Transient GRVT ticker outage during syncMonitoredBots must NOT inject STRN price ($0.04)
+    grvtTickerAvailable = false;
+    await monitor.syncMonitoredBots();
+    const duringOutage = monitor.getFullStatus().activeBots[0];
+    eq(duringOutage.currentPx, 0.1301, 'keeps previous same-instrument GRVT price when GRVT ticker transiently returns null');
+    eq(duringOutage.limitStatus, 'INSIDE', 'no false out-of-range alert during transient GRVT ticker gap');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
 const run = async (): Promise<void> => {

@@ -2070,7 +2070,9 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                       </td>
 
                       <td className="py-2.5 px-2 text-right align-top font-mono whitespace-nowrap">
-                        <div className="font-bold text-white">{formatUsd(bot.currentPx, botPriceDecimals)}</div>
+                        <div className="font-bold text-white">
+                          {bot.currentPx > 0 ? formatUsd(bot.currentPx, botPriceDecimals) : '—'}
+                        </div>
                         {bot.liqPx ? (
                           <div className="text-[10px] text-amber-300">
                             Liq: {formatUsd(bot.liqPx, botPriceDecimals)}
