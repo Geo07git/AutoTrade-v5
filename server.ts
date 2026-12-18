@@ -85,7 +85,9 @@ function requireControlAuth(req: express.Request, res: express.Response, next: e
 
 async function startServer() {
   const app = express();
-  const PORT = Number(process.env.PORT) || 3000;
+  const portArgIdx = process.argv.indexOf('--port');
+  const cliPort = portArgIdx !== -1 ? Number(process.argv[portArgIdx + 1]) : NaN;
+  const PORT = (Number.isFinite(cliPort) && cliPort > 0) ? cliPort : (Number(process.env.PORT) || 3000);
 
   app.use(cors());
   app.use(express.json());

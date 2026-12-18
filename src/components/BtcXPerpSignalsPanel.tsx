@@ -2913,28 +2913,47 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                                   )}
 
                                 {ce.actionPlaybook && (
-                                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-[10px]">
-                                    <div className="bg-emerald-950/25 border border-emerald-800/40 rounded px-2 py-1.5 space-y-0.5">
-                                      <div className="flex items-center justify-between gap-2">
-                                        <span className="font-bold text-emerald-300">
-                                          Plan A · Scenariul bun
-                                        </span>
-                                        <span className="text-[9px] text-emerald-200/80 font-semibold">
-                                          {ce.actionPlaybook.stance}
-                                        </span>
+                                  <div className="space-y-1.5 text-[10px]">
+                                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                                      <div className="bg-emerald-950/25 border border-emerald-800/40 rounded px-2 py-1.5 space-y-0.5">
+                                        <div className="flex items-center justify-between gap-2">
+                                          <span className="font-bold text-emerald-300">
+                                            Plan A · Scenariul bun
+                                          </span>
+                                          <span className="text-[9px] text-emerald-200/80 font-semibold">
+                                            {ce.actionPlaybook.stance}
+                                          </span>
+                                        </div>
+                                        <div className="text-zinc-200 leading-snug">
+                                          {ce.actionPlaybook.goodScenario}
+                                        </div>
                                       </div>
-                                      <div className="text-zinc-200 leading-snug">
-                                        {ce.actionPlaybook.goodScenario}
+                                      <div className="bg-rose-950/25 border border-rose-800/40 rounded px-2 py-1.5 space-y-0.5">
+                                        <div className="font-bold text-rose-300">
+                                          Plan B · Când închizi manual
+                                        </div>
+                                        <div className="text-zinc-200 leading-snug">
+                                          {ce.actionPlaybook.badScenario}
+                                        </div>
                                       </div>
                                     </div>
-                                    <div className="bg-rose-950/25 border border-rose-800/40 rounded px-2 py-1.5 space-y-0.5">
-                                      <div className="font-bold text-rose-300">
-                                        Plan B · Când închizi manual
+                                    {ce.actionPlaybook.recommendedVerdict && (
+                                      <div
+                                        className={`rounded border px-2.5 py-1.5 leading-snug ${
+                                          ce.recommendation === 'CONTINUE'
+                                            ? 'bg-emerald-950/35 border-emerald-700/50 text-emerald-100'
+                                            : ce.recommendation === 'REVIEW'
+                                            ? 'bg-amber-950/35 border-amber-700/50 text-amber-100'
+                                            : ce.recommendation === 'CLOSE CANDIDATE' ||
+                                              ce.recommendation === 'EMERGENCY'
+                                            ? 'bg-rose-950/40 border-rose-700/60 text-rose-100'
+                                            : 'bg-zinc-900/80 border-zinc-700 text-zinc-200'
+                                        }`}
+                                      >
+                                        <span className="font-bold mr-1">Recomandare finală:</span>
+                                        <span>{ce.actionPlaybook.recommendedVerdict}</span>
                                       </div>
-                                      <div className="text-zinc-200 leading-snug">
-                                        {ce.actionPlaybook.badScenario}
-                                      </div>
-                                    </div>
+                                    )}
                                   </div>
                                 )}
 

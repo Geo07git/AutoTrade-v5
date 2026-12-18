@@ -2557,6 +2557,7 @@ export interface XPerpCemActionPlaybook {
   stance: string;
   goodScenario: string;
   badScenario: string;
+  recommendedVerdict?: string;
 }
 
 export interface XPerpCemAssessment {

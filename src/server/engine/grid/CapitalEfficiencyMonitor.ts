@@ -70,18 +70,28 @@ function formatCemPx(px: number): string {
 export function buildCemActionPlaybook(params: {
   bot: BtcMonitoredBot;
   recommendation: XPerpCemRecommendation;
+  efficiencyScore?: number | null;
   netRealizablePnlPct: number | null;
   arbitragesPerHour: number | null;
+  blockedCapitalPct?: number | null;
+  liqDistancePct?: number | null;
   gridProductivityTrend: XPerpCemGridTrend;
   unpairedTrend: XPerpCemUnpairedTrend;
+  pendingTransitionTarget?: XPerpCemRecommendation | null;
+  pendingTransitionCount?: number;
 }): XPerpCemActionPlaybook {
   const {
     bot,
     recommendation,
+    efficiencyScore,
     netRealizablePnlPct,
     arbitragesPerHour,
+    blockedCapitalPct,
+    liqDistancePct,
     gridProductivityTrend,
     unpairedTrend,
+    pendingTransitionTarget,
+    pendingTransitionCount,
   } = params;
 
   const hasRange =
@@ -114,6 +124,22 @@ export function buildCemActionPlaybook(params: {
       ? 'cu Break-Even deja armat'
       : 'cu profitul din grilă păstrat ca tampon';
   const netPct = netRealizablePnlPct ?? 0;
+  const netTxt = `${netPct >= 0 ? '+' : ''}${netPct.toFixed(2)}%`;
+  const arbTxt =
+    arbitragesPerHour !== null && Number.isFinite(arbitragesPerHour)
+      ? `${arbitragesPerHour.toFixed(2)} arb/h`
+      : '— arb/h';
+  const scoreTxt =
+    efficiencyScore !== null && efficiencyScore !== undefined ? `${efficiencyScore}/100` : '—';
+  const liqDistVal = liqDistancePct ?? bot.inventoryAdvisory?.liqDistancePct ?? null;
+  const liqPart =
+    liqDistVal !== null && Number.isFinite(liqDistVal)
+      ? `, distanță lichidare ${liqDistVal.toFixed(1)}%`
+      : '';
+  const blockedPart =
+    blockedCapitalPct !== null && blockedCapitalPct !== undefined && Number.isFinite(blockedCapitalPct)
+      ? `, marjă blocată ${blockedCapitalPct.toFixed(0)}%`
+      : '';
   const arbFloor = Math.max(
     0.35,
     round2((arbitragesPerHour !== null && arbitragesPerHour > 0 ? arbitragesPerHour : 1.0) * 0.5)
@@ -128,6 +154,8 @@ export function buildCemActionPlaybook(params: {
         'La următoarea sincronizare completă cu OKX (poziție, marjă și preț verificate), CEM recalculează automat scorul fără presupuneri.',
       badScenario:
         'Nu lua decizii de închidere pe date lipsă; verifică direct în OKX poziția, marja disponibilă și distanța până la lichidare dacă întârzierea persistă >10 min.',
+      recommendedVerdict:
+        'Așteaptă / verifică în OKX (nu opri pe date lipsă), pentru că telemetria curentă este incompletă și CEM nu face presupuneri artificiale.',
     };
   }
 
@@ -143,7 +171,26 @@ export function buildCemActionPlaybook(params: {
         `Doar o revenire rapidă spre zona sigură a benzii${hasRange ? ` (${formatCemPx(bot.minPx)} – ${formatCemPx(bot.maxPx)})` : ''} cu scăderea IPI sub 60 elimină presiunea imediată.`,
       badScenario:
         `Risc verificat IA-ASG (${adv?.action ?? 'CRITICAL'}, distanță lichidare ${liqTxt}${avgPx > 0 ? `, preț mediu ${formatCemPx(avgPx)}` : ''}). Verifică imediat poziția în OKX și închide manual sau adaugă marjă acum.`,
+      recommendedVerdict:
+        `Stop urgent sau reducere imediată a expunerii în OKX, pentru că IA-ASG confirmă risc critic (IPI ${adv?.ipi ?? '—'}/100, distanță lichidare ${liqTxt}).`,
     };
+  }
+
+  let recommendedVerdict = '';
+  if (recommendation === 'CONTINUE') {
+    const pendingNote =
+      pendingTransitionTarget === 'REVIEW' && (pendingTransitionCount ?? 0) > 0
+        ? ` (o singură abatere REVIEW ${pendingTransitionCount}/2 neconfirmată — păstrăm starea stabilizată)`
+        : '';
+    recommendedVerdict = `Continuă, pentru că botul este productiv (${arbTxt}, net realizabil ${netTxt}, scor ${scoreTxt}${liqPart}${blockedPart})${pendingNote}.`;
+  } else if (recommendation === 'REVIEW') {
+    if (netPct > 0 && (arbitragesPerHour ?? 0) >= 0.8) {
+      recommendedVerdict = `Continuă cu monitorizare, pentru că grila încă produce (${arbTxt}) și netul realizabil este pozitiv (${netTxt}${liqPart}${blockedPart}), chiar dacă scorul este ${scoreTxt} — închide manual doar dacă apar condițiile din Plan B.`;
+    } else {
+      recommendedVerdict = `Continuă cu prudență (hold scurt), pentru că scorul CEM (${scoreTxt}) și condițiile stricte de ieșire nu justifică încă oprirea — aplică Plan B dacă nu apare revenirea în 2–3 cicluri.`;
+    }
+  } else {
+    recommendedVerdict = `Stop recomandat (manual în OKX), pentru că scorul CEM a scăzut la ${scoreTxt}, netul realizabil este ${netTxt} (${arbTxt}, ${gridProductivityTrend}/${unpairedTrend}${blockedPart}) și nu există semne de recuperare.`;
   }
 
   const rangeSpan = hasRange ? bot.maxPx - bot.minPx : 0;
@@ -172,7 +219,7 @@ export function buildCemActionPlaybook(params: {
         ? `Condițiile de închidere sunt deja întrunite (net ${netPct >= 0 ? '+' : ''}${netPct.toFixed(2)}%, ${gridProductivityTrend}/${unpairedTrend}). Dacă la următorul ciclu nu revine sub ${formatCemPx(recoveryPx)}, închide manual în OKX${slText}.`
         : `Închide manual controlat doar dacă în următoarele 2–3 cicluri CEM prețul urcă spre ${formatCemPx(warnLowPx)} – ${formatCemPx(warnHighPx)} (>85% din bandă), Net realizabil trece pe minus (${badNetRange}), arb/h scade sub ${arbFloor.toFixed(2)}/h și Unpaired rămâne DETERIORATING${slText}.`;
 
-    return { stance, goodScenario, badScenario };
+    return { stance, goodScenario, badScenario, recommendedVerdict };
   }
 
   if (bot.direction === 'long') {
@@ -195,7 +242,7 @@ export function buildCemActionPlaybook(params: {
         ? `Condițiile de închidere sunt deja întrunite (net ${netPct >= 0 ? '+' : ''}${netPct.toFixed(2)}%, ${gridProductivityTrend}/${unpairedTrend}). Dacă nu revine peste ${formatCemPx(recoveryPx)} la următorul ciclu, închide manual în OKX${slText}.`
         : `Închide manual controlat doar dacă în următoarele 2–3 cicluri CEM prețul coboară spre ${formatCemPx(warnLowPx)} – ${formatCemPx(warnHighPx)} (<15% din bandă), Net realizabil trece pe minus (${badNetRange}), arb/h scade sub ${arbFloor.toFixed(2)}/h și Unpaired rămâne DETERIORATING${slText}.`;
 
-    return { stance, goodScenario, badScenario };
+    return { stance, goodScenario, badScenario, recommendedVerdict };
   }
 
   // NEUTRAL
@@ -211,6 +258,7 @@ export function buildCemActionPlaybook(params: {
       recommendation === 'CLOSE CANDIDATE'
         ? `Randament/inventar deteriorat (${netPct >= 0 ? '+' : ''}${netPct.toFixed(2)}%, ${gridProductivityTrend}/${unpairedTrend}). Dacă nu revine în miezul benzii la următorul ciclu, închide manual în OKX${slText}.`
         : `Închide manual controlat doar dacă în 2–3 cicluri prețul forțează capetele benzii (<${formatCemPx(lowEdgePx)} sau >${formatCemPx(highEdgePx)}), Net realizabil scade pe minus (${badNetRange}), arb/h cade sub ${arbFloor.toFixed(2)}/h și Unpaired rămâne DETERIORATING${slText}.`,
+    recommendedVerdict,
   };
 }
 
@@ -904,10 +952,15 @@ export function evaluateBotCapitalEfficiency(params: {
   const actionPlaybook = buildCemActionPlaybook({
     bot,
     recommendation,
+    efficiencyScore,
     netRealizablePnlPct: basis.netRealizablePnlPct,
     arbitragesPerHour: basis.arbitragesPerHour,
+    blockedCapitalPct: basis.blockedCapitalPct,
+    liqDistancePct: adv ? adv.liqDistancePct : null,
     gridProductivityTrend,
     unpairedTrend,
+    pendingTransitionTarget,
+    pendingTransitionCount,
   });
 
   const assessment: XPerpCemAssessment = {

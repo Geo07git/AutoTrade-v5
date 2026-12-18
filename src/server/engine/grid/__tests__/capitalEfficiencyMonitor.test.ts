@@ -132,6 +132,7 @@ test('CEM-1: Productive bot returns CONTINUE with score >= 60 and non-double-cou
   ok(res.assessment.readOnlyNotice.includes('READ-ONLY'), 'explicit read-only notice present');
   ok(res.assessment.actionPlaybook?.goodScenario.includes('Pullback'), 'CONTINUE SHORT includes Plan A good scenario');
   ok(res.assessment.actionPlaybook?.badScenario.includes('>85%'), 'CONTINUE SHORT includes Plan B manual close band criteria');
+  ok(res.assessment.actionPlaybook?.recommendedVerdict?.startsWith('Continuă, pentru că'), 'CONTINUE includes clear "Continuă, pentru că" verdict');
   eq(res.recordedNewSnapshot, true, 'initial evaluation stores CEM snapshot');
   eq(res.nextState.snapshots.length, 1, '1 snapshot recorded');
 });
@@ -187,6 +188,7 @@ test('CEM-2: Stagnant / declining productivity bot triggers REVIEW, not prematur
   eq(res.assessment.gridProductivityTrend, 'DECLINING', 'detects DECLINING grid productivity trend');
   eq(res.assessment.actionPlaybook?.stance, 'HOLD / MONITORIZARE ATENTĂ', 'REVIEW provides clear HOLD / monitor stance');
   ok(res.assessment.actionPlaybook?.badScenario.includes('SL -8.0%'), 'REVIEW Plan B references bot SL threshold');
+  ok(res.assessment.actionPlaybook?.recommendedVerdict?.startsWith('Continuă cu'), 'REVIEW includes nuanced continuation verdict');
 });
 
 test('CEM-3: Deteriorated productivity + negative realizable yield + high blocked capital triggers CLOSE CANDIDATE (READ-ONLY)', () => {
@@ -278,6 +280,7 @@ test('CEM-3: Deteriorated productivity + negative realizable yield + high blocke
   ok((res.assessment.efficiencyScore ?? 100) < 35, `score < 35 (got ${res.assessment.efficiencyScore})`);
   eq(res.assessment.unpairedTrend, 'DETERIORATING', 'unpaired trend marked DETERIORATING');
   ok(res.assessment.reason.includes('READ-ONLY'), 'explicitly notes READ-ONLY manual confirmation');
+  ok(res.assessment.actionPlaybook?.recommendedVerdict?.startsWith('Stop recomandat'), 'CLOSE CANDIDATE includes explicit Stop recomandat verdict');
 });
 
 test('CEM-4: EMERGENCY triggers exclusively via verified IA-ASG OKX risk conditions (zero secondary emergency logic)', () => {
@@ -302,6 +305,7 @@ test('CEM-4: EMERGENCY triggers exclusively via verified IA-ASG OKX risk conditi
 
   const emRes = evaluateBotCapitalEfficiency({ bot: criticalBot, nowMs: now });
   eq(emRes.assessment.recommendation, 'EMERGENCY', 'mirrors verified IA-ASG CRITICAL as EMERGENCY');
+  ok(emRes.assessment.actionPlaybook?.recommendedVerdict?.startsWith('Stop urgent'), 'EMERGENCY includes urgent stop verdict');
 
   // If IA-ASG did NOT emit CRITICAL — REVIEW EXIT, even with severe loss CEM must NOT fabricate EMERGENCY
   const nonCriticalBot = makeBot({
@@ -337,6 +341,7 @@ test('CEM-5: Incomplete or missing telemetry returns DATA_UNAVAILABLE and never 
   const res = evaluateBotCapitalEfficiency({ bot: unavailBot, nowMs: now });
   eq(res.assessment.recommendation, 'DATA_UNAVAILABLE', 'missing inventory saturation produces DATA_UNAVAILABLE');
   eq(res.assessment.efficiencyScore, null, 'efficiencyScore stays null on DATA_UNAVAILABLE (no fake 0/100)');
+  ok(res.assessment.actionPlaybook?.recommendedVerdict?.startsWith('Așteaptă'), 'DATA_UNAVAILABLE advises waiting/verifying in OKX');
 
   const missingMarginBot = makeBot({ investedMarginUSD: 0 });
   const res2 = evaluateBotCapitalEfficiency({ bot: missingMarginBot, nowMs: now });
