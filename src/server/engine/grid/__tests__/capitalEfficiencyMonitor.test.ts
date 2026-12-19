@@ -4,12 +4,14 @@ import path from 'path';
 import type { BtcMonitoredBot, XPerpCemState } from '../../../../shared/types';
 import {
   applyPortfolioPeerComparison,
+  buildCemActionPlaybook,
   CEM_DEFAULT_INTERVAL_MS,
   CEM_MAX_SNAPSHOTS,
   computeBotCemEconomicsBasis,
   evaluateBotCapitalEfficiency,
   evaluateCemRetrospectiveQuality,
   evaluatePortfolioCapitalEfficiency,
+  formatCemPx,
 } from '../CapitalEfficiencyMonitor';
 import {
   BtcXPerpSignalMonitor,
@@ -1276,6 +1278,32 @@ test('HYS-10B: Snapshot history preserves distinct rawRecommendation & raw effic
   eq(snap2.efficiencyScore, s2.assessment.efficiencyScore, 'snapshot retains raw calculated efficiency score');
   eq(snap2.transitionLabel, 'REVIEW pending: 1/2 confirmations', 'snapshot carries pending confirmation label');
   ok(snap2.transitionReason?.includes('amânată'), 'snapshot records why transition was deferred');
+});
+
+test('CEM-PX-1: formatCemPx formats micro-prices (< 1) with 4 significant figures (PEPE)', () => {
+  eq(formatCemPx(0.000004181), '$0.000004181', 'PEPE price keeps 4 significant digits');
+  eq(formatCemPx(0.1301), '$0.1301', 'GRVT sub-dollar price keeps 4 significant digits');
+  eq(formatCemPx(0.05), '$0.05000', '0.05 keeps 4 significant figures');
+  eq(formatCemPx(0.0000004181), '$0.0000004181', 'ultra-micro price avoids scientific notation');
+
+  const pepeBot = makeHealthyContinueBot(Date.now());
+  pepeBot.instId = 'PEPE-USD_UM_XPERP-310801';
+  pepeBot.currentPx = 0.000004181;
+  pepeBot.minPx = 0.0000031;
+  pepeBot.maxPx = 0.0000055;
+  const playbook = buildCemActionPlaybook({
+    bot: pepeBot,
+    recommendation: 'CONTINUE',
+    efficiencyScore: 84,
+    netRealizablePnlPct: 1.5,
+    arbitragesPerHour: 2.5,
+    blockedCapitalPct: 25,
+    liqDistancePct: 35,
+    gridProductivityTrend: 'STABLE',
+    unpairedTrend: 'STABLE',
+  });
+  ok(playbook.badScenario.includes('$0.00000'), 'playbook formats micro-price band thresholds instead of $0.0000');
+  ok(!playbook.badScenario.includes('$0.0000 '), 'playbook never collapses micro-price thresholds to $0.0000');
 });
 
 async function run() {

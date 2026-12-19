@@ -14,6 +14,9 @@ export interface GridOptimizationResult {
   gridSpacingPct: number;
   estimatedProfitPerGridPct: number;
   totalPlannedNotionalUSDT: number;
+  actualTotalNotional: number;
+  requiredMarginMin: number;
+  configuredExposureUSDT: number;
   estimatedLiquidationPriceLong: number;
   estimatedLiquidationPriceShort: number;
   lowerStopPrice: number;
@@ -241,10 +244,13 @@ export class GridOptimizer {
       });
     }
 
-    const requiredMarginMin = actualTotalNotional / leverage;
-    if (requiredMarginMin > margin * 1.15) {
+    const configuredExposureUSDT = parseFloat((margin * leverage).toFixed(2));
+    const roundedActualTotalNotional = parseFloat(actualTotalNotional.toFixed(2));
+    const requiredMarginMin = parseFloat((actualTotalNotional / leverage).toFixed(2));
+    if (actualTotalNotional > margin * leverage + 0.01) {
+      const pctOver = (((actualTotalNotional / (margin * leverage)) - 1) * 100).toFixed(1);
       warnings.push(
-        `Lotul minim al instrumentului (${minOrderQty} contracte, ctVal=${ctVal}) necesită o marjă minimă de ~$${requiredMarginMin.toFixed(2)} la ${leverage}x pentru ${count} trepte.`
+        `Lotul minim al instrumentului (${minOrderQty} contracte, ctVal=${ctVal}) produce o expunere reală de $${roundedActualTotalNotional.toFixed(2)} (+${pctOver}% peste $${configuredExposureUSDT.toFixed(2)} = marjă × levier), necesitând o marjă minimă de ~$${requiredMarginMin.toFixed(2)} la ${leverage}x pentru ${count} trepte.`
       );
     }
 
@@ -282,7 +288,10 @@ export class GridOptimizer {
       gridSpacingUSDT: parseFloat(avgSpacingUSDT.toFixed(priceDecimals)),
       gridSpacingPct: parseFloat(avgSpacingPct.toFixed(3)),
       estimatedProfitPerGridPct,
-      totalPlannedNotionalUSDT: parseFloat(actualTotalNotional.toFixed(2)),
+      totalPlannedNotionalUSDT: roundedActualTotalNotional,
+      actualTotalNotional: roundedActualTotalNotional,
+      requiredMarginMin,
+      configuredExposureUSDT,
       estimatedLiquidationPriceLong,
       estimatedLiquidationPriceShort,
       lowerStopPrice,

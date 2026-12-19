@@ -2280,6 +2280,7 @@ export interface BtcMonitoredBot {
   minPx: number;
   maxPx: number;
   gridNum: number;
+  runType?: '1' | '2';
   lever: number;
   actualLever?: number;
   investedMarginUSD: number;
@@ -2316,6 +2317,23 @@ export interface BtcMonitoredBot {
   bandPositionPct: number | null;
   tpProgressPct: number | null;
   slProgressPct: number | null;
+  maxInventoryUSD?: number;
+  maxInventoryToMarginX?: number;
+  lossAtSlUSD?: number;
+  suggestedSlMarginPct?: number;
+  slPxFromRisk?: number;
+  slDistPricePct?: number;
+  slDistBandPct?: number;
+  unusedLevelsAtSl?: number;
+  activeLevelsUntilSl?: number;
+  slBeforeBand?: boolean;
+  riskGeometryEstimated?: boolean;
+  lossAtBandEdgeUSD?: number;
+  lossAtBandEdgePctOfMargin?: number;
+  slNeedsUpdate?: boolean;
+  configuredMaxLossMarginPct?: number;
+  slTooCloseToPrice?: boolean;
+  riskGeometryUnavailableReason?: string;
   limitStatus?: XPerpBotLimitStatus;
   limitMessage?: string;
   suggestedNewRange?: {
@@ -2708,6 +2726,8 @@ export interface BtcSignalsConfig {
   preferredDirectionMode?: XPerpDirectionOverrideMode;
   topMoverSelection?: XPerpTopMoverSelectionMode;
   trackedAlgoIds?: string[];
+  stopOnConfirmedCounterSignal?: boolean;
+  cooldownMinutes?: number;
   telegramPreferences: BtcTelegramPreferences;
   rpi?: RpiConfig;
   autoManagement?: XPerpAutoManagementConfig;
@@ -2768,6 +2788,7 @@ export interface BtcSignalsStatusSummary {
   shortProbabilityPct: number | null;
   riskStatus: BtcSignalRiskStatus;
   activeBotsCount: number;
+  cooldownUntilByInstId?: Record<string, number>;
   lastAnalysisAt: number;
   lastBotSyncAt: number;
 }
@@ -2797,6 +2818,7 @@ export interface BtcSignalsFullStatus {
   activeBots: BtcMonitoredBot[];
   recentClosedBots: BtcMonitoredBot[];
   signalHistory: BtcSignalHistoryEntry[];
+  cooldownUntilByInstId?: Record<string, number>;
   attributionSummary?: XPerpAttributionSummary;
   attributionRecords?: XPerpAttributionRecord[];
   telegramConfigured: boolean;

@@ -471,6 +471,14 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
 
   // Live Optimizer Preview & Actions State
   const [liveSymbolPrice, setLiveSymbolPrice] = useState<number>(0);
+  const [selectedLotFilter, setSelectedLotFilter] = useState<{
+    symbol: string;
+    minOrderQty: number;
+    qtyStep: number;
+    ctVal: number;
+    tickSize?: number;
+  } | null>(null);
+  const lastFetchedLotSymRef = useRef<string>('');
   const [isOptimizing, setIsOptimizing] = useState<boolean>(false);
   const [isCreatingBot, setIsCreatingBot] = useState<boolean>(false);
   const [selectedBotIdForLadder, setSelectedBotIdForLadder] = useState<string | null>(
@@ -699,6 +707,16 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
       if (data.success) {
         setSelectedSymbol(data.symbol);
         setLiveSymbolPrice(data.currentPrice || 0);
+        if (data.lotFilter) {
+          lastFetchedLotSymRef.current = data.symbol;
+          setSelectedLotFilter({
+            symbol: data.symbol,
+            minOrderQty: Number(data.lotFilter.minOrderQty) || 0,
+            qtyStep: Number(data.lotFilter.qtyStep) || 0.0001,
+            ctVal: Number(data.lotFilter.ctVal) || 1,
+            tickSize: Number(data.lotFilter.tickSize) || undefined,
+          });
+        }
         setLowerPrice(data.lowerPrice);
         setUpperPrice(data.upperPrice);
         setGridCount(data.gridCount);
@@ -749,6 +767,37 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
     );
   };
 
+  // Fetch real OKX lotFilter (minOrderQty / ctVal / qtyStep) whenever selectedSymbol changes
+  useEffect(() => {
+    const sym = selectedSymbol.trim();
+    if (!sym || lastFetchedLotSymRef.current === sym) return;
+    lastFetchedLotSymRef.current = sym;
+    let cancelled = false;
+    fetch('/api/bot/grid/optimize', {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify({
+        symbol: sym,
+        marginInvestedUSDT: Math.max(1, marginInvestedUSDT || 50),
+      }),
+    })
+      .then((r) => r.json())
+      .then((data) => {
+        if (cancelled || !data?.success || !data?.lotFilter) return;
+        setSelectedLotFilter({
+          symbol: data.symbol || sym,
+          minOrderQty: Number(data.lotFilter.minOrderQty) || 0,
+          qtyStep: Number(data.lotFilter.qtyStep) || 0.0001,
+          ctVal: Number(data.lotFilter.ctVal) || 1,
+          tickSize: Number(data.lotFilter.tickSize) || undefined,
+        });
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedSymbol]);
+
   // Real-time client-side Grid Math Preview
   const gridPreview = useMemo(() => {
     const low = Math.min(lowerPrice, upperPrice);
@@ -766,6 +815,19 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
     const notionalPerGrid = (totalBuyingPower * 0.92) / count;
     const estLiqLong = Math.max(0, ((low + refPx) / 2) * (1 - (1 / leverage - 0.008)));
     const estLiqShort = ((high + refPx) / 2) * (1 + (1 / leverage - 0.008));
+
+    const activeFilter =
+      selectedLotFilter && selectedLotFilter.symbol === selectedSymbol
+        ? selectedLotFilter
+        : null;
+    const hasLotFilter = Boolean(
+      activeFilter && activeFilter.minOrderQty > 0 && activeFilter.ctVal > 0
+    );
+    const minOrderQty = activeFilter?.minOrderQty ?? 0;
+    const qtyStep = activeFilter?.qtyStep || minOrderQty || 0.0001;
+    const ctVal = activeFilter?.ctVal || 1;
+    const qtyDecimals = qtyStep < 1 ? Math.min(8, Math.ceil(-Math.log10(qtyStep))) : 0;
+    let actualTotalNotionalSum = 0;
 
     // Generate preview ladder levels
     const levels: {
@@ -786,17 +848,46 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
           : px < refPx
           ? 'BUY'
           : 'SELL';
+
+      let levelNotional = notionalPerGrid;
+      if (side !== 'PIVOT' && hasLotFilter && px > 0) {
+        const rawContracts = notionalPerGrid / Math.max(1e-9, px * ctVal);
+        let contracts = Math.floor(rawContracts / qtyStep) * qtyStep;
+        if (contracts < minOrderQty) {
+          contracts = minOrderQty;
+        }
+        contracts = parseFloat(contracts.toFixed(qtyDecimals));
+        levelNotional = parseFloat((contracts * ctVal * px).toFixed(2));
+        actualTotalNotionalSum += levelNotional;
+      }
+
       levels.push({
         index: i + 1,
         price: px,
         side,
-        notionalUSDT: notionalPerGrid,
+        notionalUSDT: levelNotional,
       });
     }
+
+    const configuredExposureUSDT = parseFloat(totalBuyingPower.toFixed(2));
+    const actualTotalNotional = hasLotFilter
+      ? parseFloat(actualTotalNotionalSum.toFixed(2))
+      : configuredExposureUSDT;
+    const requiredMarginMin = parseFloat(
+      (actualTotalNotional / Math.max(1, leverage)).toFixed(2)
+    );
+    const minLotExceedsConfigured =
+      hasLotFilter && actualTotalNotional > configuredExposureUSDT + 0.01;
 
     return {
       refPx,
       totalBuyingPower,
+      configuredExposureUSDT,
+      actualTotalNotional,
+      requiredMarginMin,
+      minLotExceedsConfigured,
+      minOrderQty,
+      ctVal,
       stepUSDT,
       stepPct,
       netProfitPerGridPct,
@@ -813,6 +904,9 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
     marginInvestedUSDT,
     leverage,
     liveSymbolPrice,
+    selectedLotFilter,
+    selectedSymbol,
+    feeTierInfo?.roundTripMakerFeePct,
   ]);
 
   // Create and Start Neutral Grid Bot
@@ -2192,18 +2286,45 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
                     </div>
                   </div>
 
-                  <div className="flex items-center justify-between text-[11px] bg-zinc-950 px-2.5 py-1.5 rounded border border-zinc-800">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] bg-zinc-950 px-2.5 py-1.5 rounded border border-zinc-800">
                     <span>
-                      Expunere Totală cu Levier:{' '}
-                      <strong className="text-white">
-                        ${gridPreview.totalBuyingPower.toFixed(2)} USDT
-                      </strong>
+                      {gridPreview.minLotExceedsConfigured ? (
+                        <>
+                          Expunere Reală (lot min):{' '}
+                          <strong className="text-amber-300">
+                            ${gridPreview.actualTotalNotional.toFixed(2)} USDT
+                          </strong>{' '}
+                          <span className="text-zinc-500">
+                            (Configurat: ${gridPreview.configuredExposureUSDT.toFixed(2)})
+                          </span>
+                        </>
+                      ) : (
+                        <>
+                          Expunere Totală cu Levier:{' '}
+                          <strong className="text-white">
+                            ${gridPreview.totalBuyingPower.toFixed(2)} USDT
+                          </strong>
+                        </>
+                      )}
                     </span>
                     <span className="text-zinc-400">
                       Liq Est: L ${formatPrice(gridPreview.estLiqLong)} / S $
                       {formatPrice(gridPreview.estLiqShort)}
                     </span>
                   </div>
+                  {gridPreview.minLotExceedsConfigured && (
+                    <div className="text-[11px] bg-amber-950/40 border border-amber-500/40 rounded px-2.5 py-1.5 text-amber-200 leading-snug">
+                      <strong>Lot minim activ:</strong> {gridPreview.minOrderQty} ctr (ctVal=
+                      {gridPreview.ctVal}) ridică expunerea reală la{' '}
+                      <strong>${gridPreview.actualTotalNotional.toFixed(2)}</strong> față de{' '}
+                      ${gridPreview.configuredExposureUSDT.toFixed(2)} (marjă × levier). Marjă
+                      minimă necesară la {leverage}x:{' '}
+                      <strong className="text-white">
+                        ~${gridPreview.requiredMarginMin.toFixed(2)} USDT
+                      </strong>
+                      .
+                    </div>
+                  )}
                 </div>
 
                 {/* 5. STOP LOSS (SL) & TAKE PROFIT (TP) */}

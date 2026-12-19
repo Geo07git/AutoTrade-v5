@@ -64,6 +64,7 @@ import {
   computeAdaptiveStepDecimals,
   extractBaseSymbolFromXPerp,
 } from '../shared/xPerpFormat';
+import { computeInventoryRisk } from '../server/engine/grid/gridRiskGeometry';
 
 interface BtcXPerpSignalsPanelProps {
   controlToken: string;
@@ -279,7 +280,16 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
   const [savingTrailingAlgoId, setSavingTrailingAlgoId] = useState<string | null>(null);
   const [savingProfitLockAlgoId, setSavingProfitLockAlgoId] = useState<string | null>(null);
   const [botControlDrafts, setBotControlDrafts] = useState<
-    Record<string, { tpPct: string; slPct: string; addMarginUsd: string }>
+    Record<
+      string,
+      {
+        tpPct: string;
+        slPct: string;
+        slMode?: 'risk' | 'manual';
+        maxLossPct?: string;
+        addMarginUsd: string;
+      }
+    >
   >({});
   const [savingBotControlAlgoId, setSavingBotControlAlgoId] = useState<string | null>(null);
   const [confirmStopAlgoId, setConfirmStopAlgoId] = useState<string | null>(null);
@@ -585,6 +595,8 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
     preferredDirectionMode?: XPerpDirectionOverrideMode;
     topMoverSelection?: XPerpTopMoverSelectionMode;
     trackedAlgoIds?: string[];
+    stopOnConfirmedCounterSignal?: boolean;
+    cooldownMinutes?: number;
     telegramPreferences?: Partial<BtcTelegramPreferences>;
     rpi?: Partial<RpiConfig>;
     autoManagement?: Partial<XPerpAutoManagementConfig>;
@@ -645,6 +657,12 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
             ? patch.preferredGridNum === null
               ? `Număr de grile ${targetAsset} resetat pe Auto.`
               : `Număr de grile ${targetAsset} setat la ${patch.preferredGridNum}.`
+            : patch.stopOnConfirmedCounterSignal !== undefined
+            ? `Oprire la contra-semnal confirmat (${targetAsset}): ${
+                patch.stopOnConfirmedCounterSignal ? 'ACTIVATĂ (fără auto-inversare)' : 'OPRITĂ'
+              }.`
+            : patch.cooldownMinutes !== undefined
+            ? `Cooldown după oprire la contra-semnal (${targetAsset}) setat la ${patch.cooldownMinutes} min.`
             : `Preferințele ${targetAsset} / Automatizare au fost salvate.`;
         onNotify({ type: 'success', text: notifyMsg });
         if (patch.topMoverSelection !== undefined && targetAsset === 'TOP_MOVER') {
@@ -702,8 +720,22 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
   ) => {
     const draft = botControlDrafts[bot.algoId];
     const tpMarginPct = draft?.tpPct !== undefined ? Number(draft.tpPct) : bot.tpMarginPct;
+    const slMode: 'risk' | 'manual' = draft?.slMode ?? 'risk';
+    const maxLossMarginPct = Number(
+      draft?.maxLossPct ?? String(bot.configuredMaxLossMarginPct ?? 5)
+    );
     const slMarginPct = draft?.slPct !== undefined ? Number(draft.slPct) : bot.slMarginPct;
     const addMarginUSD = draft?.addMarginUsd !== undefined ? Number(draft.addMarginUsd) : 5;
+
+    if (action === 'amend_tp_sl' && slMode === 'risk') {
+      if (!Number.isFinite(maxLossMarginPct) || maxLossMarginPct < 0.5 || maxLossMarginPct > 100) {
+        onNotify({
+          type: 'error',
+          text: 'Pierderea maximă trebuie să fie între 0.5% și 100% din marjă.',
+        });
+        return;
+      }
+    }
 
     setSavingBotControlAlgoId(bot.algoId);
     try {
@@ -718,7 +750,11 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
           algoId: bot.algoId,
           action,
           tpMarginPct: action === 'amend_tp_sl' ? tpMarginPct : undefined,
-          slMarginPct: action === 'amend_tp_sl' ? slMarginPct : undefined,
+          slMarginPct: action === 'amend_tp_sl' && slMode === 'manual' ? slMarginPct : undefined,
+          slFromRisk:
+            action === 'amend_tp_sl' && slMode === 'risk'
+              ? { maxLossMarginPct }
+              : undefined,
           addMarginUSD: action === 'add_margin' ? addMarginUSD : undefined,
           stopType: '1',
         }),
@@ -1917,6 +1953,34 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
         </div>
       )}
 
+      {/* Cooldown activ după oprire la contra-semnal */}
+      {(() => {
+        const nowTs = Date.now();
+        const activeCooldownEntries: Array<[string, number]> = Object.entries(
+          status?.cooldownUntilByInstId || {}
+        )
+          .map(([instId, rawUntil]): [string, number] => [instId, Number(rawUntil)])
+          .filter(([, until]) => Number.isFinite(until) && until > nowTs);
+        if (activeCooldownEntries.length === 0) return null;
+        return (
+          <div className="bg-amber-950/35 border border-amber-500/40 rounded px-3 py-2 text-[11px] text-amber-200 flex flex-wrap items-center gap-2">
+            <Clock className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+            <span className="font-bold">Cooldown activ după oprire la contra-semnal:</span>
+            {activeCooldownEntries.map(([instId, until]) => {
+              const remMin = Math.max(1, Math.ceil((until - nowTs) / 60000));
+              return (
+                <span
+                  key={instId}
+                  className="font-mono bg-black/50 border border-amber-500/30 rounded px-1.5 py-0.5"
+                >
+                  {instId}: încă {remMin} min (până la {formatRoTime(until)})
+                </span>
+              );
+            })}
+          </div>
+        );
+      })()}
+
       {/* Alerte critice de limită / ieșire din bandă */}
       {visibleActiveBots.some((b) => b.limitStatus && b.limitStatus !== 'INSIDE') && (
         <div className="space-y-2">
@@ -2459,7 +2523,12 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                             {bot.exactPosContracts !== undefined && (
                               <span className="text-cyan-200">
                                 OKX Poziție exactă: <strong>{bot.exactPosContracts} ctr</strong>
-                                {bot.exactPosAvgPx ? ` @ ${formatUsd(bot.exactPosAvgPx, botPriceDecimals)}` : ''}
+                                {bot.exactPosAvgPx
+                                  ? ` @ ${formatUsd(
+                                      bot.exactPosAvgPx,
+                                      computeAdaptivePriceDecimals(bot.exactPosAvgPx, bot.asset)
+                                    )}`
+                                  : ''}
                                 {bot.exactNotionalUSD !== undefined ? ` ($${bot.exactNotionalUSD.toFixed(2)})` : ''}
                                 {bot.liveGridOrderCount !== undefined
                                   ? ` · Ordine live/fill: ${bot.liveGridOrderCount}/${bot.filledGridOrderCount ?? 0}`
@@ -2589,70 +2658,247 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                             const cDraft = botControlDrafts[bot.algoId];
                             const tpVal = cDraft?.tpPct ?? String(bot.tpMarginPct ?? 5);
                             const slVal = cDraft?.slPct ?? String(bot.slMarginPct ?? 2.5);
+                            const slMode: 'risk' | 'manual' = cDraft?.slMode ?? 'risk';
+                            const maxLossVal =
+                              cDraft?.maxLossPct ?? String(bot.configuredMaxLossMarginPct ?? 5);
                             const addMgnVal = cDraft?.addMarginUsd ?? '5';
                             const isBusyCtrl = savingBotControlAlgoId === bot.algoId;
+
+                            const parsedMaxLoss = Number(maxLossVal);
+                            const hasValidMaxLoss =
+                              Number.isFinite(parsedMaxLoss) &&
+                              parsedMaxLoss >= 0.5 &&
+                              parsedMaxLoss <= 100;
+                            const hasOpenPosNoAvg =
+                              ((bot.exactPosContracts !== undefined &&
+                                Math.abs(bot.exactPosContracts) > 0) ||
+                                (bot.exactNotionalUSD !== undefined &&
+                                  bot.exactNotionalUSD > 0)) &&
+                              !(bot.exactPosAvgPx && bot.exactPosAvgPx > 0);
+                            const liveRiskPreview =
+                              slMode === 'risk' &&
+                              hasValidMaxLoss &&
+                              !hasOpenPosNoAvg &&
+                              !bot.riskGeometryUnavailableReason &&
+                              bot.currentPx > 0 &&
+                              bot.minPx > 0 &&
+                              bot.maxPx > bot.minPx &&
+                              bot.investedMarginUSD > 0
+                                ? computeInventoryRisk({
+                                    direction: bot.direction,
+                                    currentPx: bot.currentPx,
+                                    minPx: bot.minPx,
+                                    maxPx: bot.maxPx,
+                                    gridNum: bot.gridNum,
+                                    runType: bot.runType || '1',
+                                    marginUSD: bot.investedMarginUSD,
+                                    lever: bot.lever,
+                                    existingInventoryUSD: bot.exactNotionalUSD ?? 0,
+                                    existingAvgPx: bot.exactPosAvgPx ?? 0,
+                                    gridProfitUSD: bot.gridProfitUSD,
+                                    feesUSD: bot.feeUSD ?? 0,
+                                    fundingFeeUSD: bot.fundingFeeUSD ?? 0,
+                                    maxLossMarginPct: parsedMaxLoss,
+                                  })
+                                : null;
+
+                            const previewSlDecimals =
+                              liveRiskPreview?.ok && liveRiskPreview.slPxFromRisk > 0
+                                ? computeAdaptivePriceDecimals(
+                                    liveRiskPreview.slPxFromRisk,
+                                    bot.asset
+                                  )
+                                : botPriceDecimals;
+                            const draftPatchBase = {
+                              tpPct: tpVal,
+                              slPct: slVal,
+                              slMode,
+                              maxLossPct: maxLossVal,
+                              addMarginUsd: addMgnVal,
+                            };
+
                             return (
-                              <div className="mt-2 pt-2 border-t border-zinc-800/80 flex flex-wrap items-center gap-2 text-[10px]">
-                                <span className="text-amber-300 font-bold">Control Direct OKX:</span>
-                                <label className="flex items-center gap-1 bg-black border border-zinc-800 rounded px-1.5 py-0.5">
-                                  <span className="text-zinc-500">TP%</span>
-                                  <input
-                                    type="number"
-                                    step="0.5"
-                                    min={0.5}
-                                    max={200}
-                                    value={tpVal}
-                                    onChange={(e) =>
-                                      setBotControlDrafts((prev) => ({
-                                        ...prev,
-                                        [bot.algoId]: { tpPct: e.target.value, slPct: slVal, addMarginUsd: addMgnVal },
-                                      }))
-                                    }
-                                    className="w-10 bg-transparent text-white text-right focus:outline-none"
-                                  />
-                                </label>
-                                <label className="flex items-center gap-1 bg-black border border-zinc-800 rounded px-1.5 py-0.5">
-                                  <span className="text-zinc-500">SL%</span>
-                                  <input
-                                    type="number"
-                                    step="0.5"
-                                    min={0.5}
-                                    max={50}
-                                    value={slVal}
-                                    onChange={(e) =>
-                                      setBotControlDrafts((prev) => ({
-                                        ...prev,
-                                        [bot.algoId]: { tpPct: tpVal, slPct: e.target.value, addMarginUsd: addMgnVal },
-                                      }))
-                                    }
-                                    className="w-10 bg-transparent text-white text-right focus:outline-none"
-                                  />
-                                </label>
-                                <button
-                                  type="button"
-                                  disabled={isBusyCtrl}
-                                  onClick={() => void handleControlActiveBot(bot, 'amend_tp_sl')}
-                                  className="px-2 py-0.5 rounded bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 text-cyan-200 font-bold cursor-pointer disabled:opacity-40"
-                                >
-                                  Aplică TP/SL OKX
-                                </button>
-                                <label className="flex items-center gap-1 bg-black border border-zinc-800 rounded px-1.5 py-0.5 ml-2">
-                                  <span className="text-zinc-500">+$ Marjă</span>
-                                  <input
-                                    type="number"
-                                    step="1"
-                                    min={1}
-                                    max={5000}
-                                    value={addMgnVal}
-                                    onChange={(e) =>
-                                      setBotControlDrafts((prev) => ({
-                                        ...prev,
-                                        [bot.algoId]: { tpPct: tpVal, slPct: slVal, addMarginUsd: e.target.value },
-                                      }))
-                                    }
-                                    className="w-10 bg-transparent text-white text-right focus:outline-none"
-                                  />
-                                </label>
+                              <div className="mt-2 pt-2 border-t border-zinc-800/80 space-y-1.5 text-[10px]">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="text-amber-300 font-bold">Control Direct OKX:</span>
+                                  <label className="flex items-center gap-1 bg-black border border-zinc-800 rounded px-1.5 py-0.5">
+                                    <span className="text-zinc-500">TP%</span>
+                                    <input
+                                      type="number"
+                                      step="0.5"
+                                      min={0.5}
+                                      max={200}
+                                      value={tpVal}
+                                      onChange={(e) =>
+                                        setBotControlDrafts((prev) => ({
+                                          ...prev,
+                                          [bot.algoId]: {
+                                            ...draftPatchBase,
+                                            tpPct: e.target.value,
+                                          },
+                                        }))
+                                      }
+                                      className="w-10 bg-transparent text-white text-right focus:outline-none"
+                                    />
+                                  </label>
+
+                                  <div className="inline-flex rounded border border-zinc-700 overflow-hidden">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setBotControlDrafts((prev) => ({
+                                          ...prev,
+                                          [bot.algoId]: {
+                                            ...draftPatchBase,
+                                            slMode: 'risk',
+                                          },
+                                        }))
+                                      }
+                                      className={`px-1.5 py-0.5 font-bold cursor-pointer ${
+                                        slMode === 'risk'
+                                          ? 'bg-cyan-500/25 text-cyan-200'
+                                          : 'bg-black text-zinc-400 hover:text-zinc-200'
+                                      }`}
+                                    >
+                                      SL din risc
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setBotControlDrafts((prev) => ({
+                                          ...prev,
+                                          [bot.algoId]: {
+                                            ...draftPatchBase,
+                                            slMode: 'manual',
+                                          },
+                                        }))
+                                      }
+                                      className={`px-1.5 py-0.5 font-bold cursor-pointer border-l border-zinc-700 ${
+                                        slMode === 'manual'
+                                          ? 'bg-amber-500/25 text-amber-200'
+                                          : 'bg-black text-zinc-400 hover:text-zinc-200'
+                                      }`}
+                                    >
+                                      Manual
+                                    </button>
+                                  </div>
+
+                                  {slMode === 'risk' ? (
+                                    <label className="flex items-center gap-1 bg-black border border-cyan-500/40 rounded px-1.5 py-0.5">
+                                      <span className="text-cyan-300">Pierdere maximă (% marjă)</span>
+                                      <input
+                                        type="number"
+                                        step="0.5"
+                                        min={0.5}
+                                        max={100}
+                                        value={maxLossVal}
+                                        onChange={(e) =>
+                                          setBotControlDrafts((prev) => ({
+                                            ...prev,
+                                            [bot.algoId]: {
+                                              ...draftPatchBase,
+                                              maxLossPct: e.target.value,
+                                            },
+                                          }))
+                                        }
+                                        className="w-11 bg-transparent text-white text-right font-bold focus:outline-none"
+                                      />
+                                    </label>
+                                  ) : (
+                                    <label className="flex items-center gap-1 bg-black border border-zinc-800 rounded px-1.5 py-0.5">
+                                      <span className="text-zinc-500">SL%</span>
+                                      <input
+                                        type="number"
+                                        step="0.5"
+                                        min={0.5}
+                                        max={50}
+                                        value={slVal}
+                                        onChange={(e) =>
+                                          setBotControlDrafts((prev) => ({
+                                            ...prev,
+                                            [bot.algoId]: {
+                                              ...draftPatchBase,
+                                              slPct: e.target.value,
+                                            },
+                                          }))
+                                        }
+                                        className="w-10 bg-transparent text-white text-right focus:outline-none"
+                                      />
+                                    </label>
+                                  )}
+
+                                  <button
+                                    type="button"
+                                    disabled={isBusyCtrl}
+                                    onClick={() => void handleControlActiveBot(bot, 'amend_tp_sl')}
+                                    className="px-2 py-0.5 rounded bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 text-cyan-200 font-bold cursor-pointer disabled:opacity-40"
+                                  >
+                                    Aplică TP/SL OKX
+                                  </button>
+
+                                  {slMode === 'risk' && (
+                                    <span className="font-mono text-zinc-300">
+                                      {hasOpenPosNoAvg || bot.riskGeometryUnavailableReason ? (
+                                        <span className="text-amber-300">date indisponibile</span>
+                                      ) : liveRiskPreview?.ok ? (
+                                        <>
+                                          → SL calc:{' '}
+                                          <strong className="text-cyan-200">
+                                            {liveRiskPreview.suggestedSlMarginPct.toFixed(2)}%
+                                          </strong>{' '}
+                                          ({formatUsd(liveRiskPreview.slPxFromRisk, previewSlDecimals)} · pierdere{' '}
+                                          <strong className="text-rose-300">
+                                            -${liveRiskPreview.lossAtSlUSD.toFixed(2)} USDC
+                                          </strong>
+                                          )
+                                          {liveRiskPreview.riskGeometryEstimated && (
+                                            <span className="text-amber-300 ml-1">(estimat)</span>
+                                          )}
+                                          {liveRiskPreview.slTooCloseToPrice && (
+                                            <span className="ml-1.5 px-1 py-0.5 rounded bg-rose-500/20 border border-rose-500/40 text-rose-300 font-bold">
+                                              ⚠ &lt; 2 trepte de preț
+                                            </span>
+                                          )}
+                                          {liveRiskPreview.slBeforeBand && (
+                                            <span className="ml-1.5 px-1 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-amber-200 font-bold">
+                                              ⚠ SL înainte de bandă ({liveRiskPreview.unusedLevelsAtSl} trepte nefolosite)
+                                            </span>
+                                          )}
+                                        </>
+                                      ) : (
+                                        <span className="text-rose-300">
+                                          {liveRiskPreview?.unavailableReason || 'date indisponibile'}
+                                        </span>
+                                      )}
+                                    </span>
+                                  )}
+
+                                  {bot.slNeedsUpdate && (
+                                    <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/50 text-amber-200 font-bold">
+                                      ⚠ SL de actualizat (sugerat {(bot.suggestedSlMarginPct ?? 0).toFixed(2)}%)
+                                    </span>
+                                  )}
+
+                                  <label className="flex items-center gap-1 bg-black border border-zinc-800 rounded px-1.5 py-0.5 ml-2">
+                                    <span className="text-zinc-500">+$ Marjă</span>
+                                    <input
+                                      type="number"
+                                      step="1"
+                                      min={1}
+                                      max={5000}
+                                      value={addMgnVal}
+                                      onChange={(e) =>
+                                        setBotControlDrafts((prev) => ({
+                                          ...prev,
+                                          [bot.algoId]: {
+                                            ...draftPatchBase,
+                                            addMarginUsd: e.target.value,
+                                          },
+                                        }))
+                                      }
+                                      className="w-10 bg-transparent text-white text-right focus:outline-none"
+                                    />
+                                  </label>
                                   <button
                                     type="button"
                                     disabled={isBusyCtrl || reversingAlgoId === bot.algoId}
@@ -2778,8 +3024,9 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                                     </button>
                                   )}
                                 </div>
-                              );
-                            })()}
+                              </div>
+                            );
+                          })()}
                           {bot.inventoryAdvisory && (
                             <div className="mt-2 pt-2 border-t border-zinc-800/80 space-y-1">
                               <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
@@ -2840,9 +3087,115 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                                   Mod: {bot.inventoryAdvisory.estimationMode}
                                 </span>
                               </div>
+                              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[10px] font-mono bg-zinc-950/60 border border-zinc-800/70 rounded px-2 py-1">
+                                {bot.riskGeometryUnavailableReason || bot.maxInventoryUSD === undefined ? (
+                                  <span className="text-amber-300">
+                                    Risc inventar: {bot.riskGeometryUnavailableReason || 'date indisponibile'}
+                                  </span>
+                                ) : (
+                                  <>
+                                    <span>
+                                      Inventar max:{' '}
+                                      <strong className="text-white">${bot.maxInventoryUSD.toFixed(2)}</strong>{' '}
+                                      <span className="text-cyan-300">
+                                        ({(bot.maxInventoryToMarginX ?? 0).toFixed(2)}× marjă)
+                                      </span>
+                                    </span>
+                                    <span>
+                                      Pierdere la SL:{' '}
+                                      <strong className="text-rose-300">
+                                        ${(bot.lossAtSlUSD ?? 0).toFixed(2)}
+                                      </strong>{' '}
+                                      <span className="text-zinc-400">
+                                        ({(bot.suggestedSlMarginPct ?? 0).toFixed(2)}% marjă)
+                                      </span>
+                                    </span>
+                                    <span>
+                                      SL la{' '}
+                                      <strong className="text-white">
+                                        {(bot.slDistPricePct ?? 0).toFixed(2)}% preț
+                                      </strong>
+                                      {bot.slPxFromRisk
+                                        ? ` (${formatUsd(
+                                            bot.slPxFromRisk,
+                                            computeAdaptivePriceDecimals(bot.slPxFromRisk, bot.asset)
+                                          )})`
+                                        : ''}
+                                      , banda la{' '}
+                                      <strong className="text-zinc-200">
+                                        {(bot.slDistBandPct ?? 0).toFixed(2)}% preț
+                                      </strong>
+                                    </span>
+                                    <span>
+                                      Trepte rămase active până la SL:{' '}
+                                      <strong className="text-cyan-200">
+                                        {bot.activeLevelsUntilSl ??
+                                          Math.max(0, bot.gridNum - (bot.unusedLevelsAtSl ?? 0))}
+                                      </strong>{' '}
+                                      din {bot.gridNum}
+                                    </span>
+                                    {bot.riskGeometryEstimated && (
+                                      <span className="text-amber-300">(estimat)</span>
+                                    )}
+                                    {bot.slBeforeBand && (
+                                      <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-amber-200 font-bold">
+                                        ⚠ SL înainte de ieșirea din bandă ({bot.unusedLevelsAtSl ?? 0} trepte nefolosite)
+                                      </span>
+                                    )}
+                                    {bot.slTooCloseToPrice && (
+                                      <span className="px-1.5 py-0.5 rounded bg-rose-500/20 border border-rose-500/40 text-rose-300 font-bold">
+                                        ⚠ SL la &lt; 2 trepte de grilă față de preț
+                                      </span>
+                                    )}
+                                    {bot.slNeedsUpdate && (
+                                      <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/50 text-amber-200 font-bold">
+                                        ⚠ SL de actualizat
+                                      </span>
+                                    )}
+                                  </>
+                                )}
+                              </div>
                               <div className="text-zinc-400">{bot.inventoryAdvisory.reason}</div>
                             </div>
                           )}
+                          {!bot.inventoryAdvisory &&
+                            (bot.maxInventoryUSD !== undefined || bot.riskGeometryUnavailableReason) && (
+                              <div className="mt-2 pt-2 border-t border-zinc-800/80 flex flex-wrap items-center gap-x-4 gap-y-1 text-[10px] font-mono bg-zinc-950/60 border border-zinc-800/70 rounded px-2 py-1">
+                                {bot.riskGeometryUnavailableReason || bot.maxInventoryUSD === undefined ? (
+                                  <span className="text-amber-300">
+                                    Risc inventar: {bot.riskGeometryUnavailableReason || 'date indisponibile'}
+                                  </span>
+                                ) : (
+                                  <>
+                                    <span>
+                                      Inventar max:{' '}
+                                      <strong className="text-white">${bot.maxInventoryUSD.toFixed(2)}</strong>{' '}
+                                      ({(bot.maxInventoryToMarginX ?? 0).toFixed(2)}× marjă)
+                                    </span>
+                                    <span>
+                                      Pierdere la SL:{' '}
+                                      <strong className="text-rose-300">
+                                        ${(bot.lossAtSlUSD ?? 0).toFixed(2)}
+                                      </strong>{' '}
+                                      ({(bot.suggestedSlMarginPct ?? 0).toFixed(2)}% marjă)
+                                    </span>
+                                    <span>
+                                      SL la {(bot.slDistPricePct ?? 0).toFixed(2)}% preț, banda la{' '}
+                                      {(bot.slDistBandPct ?? 0).toFixed(2)}% preț
+                                    </span>
+                                    <span>
+                                      Trepte rămase active până la SL:{' '}
+                                      {bot.activeLevelsUntilSl ??
+                                        Math.max(0, bot.gridNum - (bot.unusedLevelsAtSl ?? 0))}{' '}
+                                      din {bot.gridNum}
+                                    </span>
+                                    {bot.riskGeometryEstimated && (
+                                      <span className="text-amber-300">(estimat)</span>
+                                    )}
+                                  </>
+                                )}
+                              </div>
+                            )}
                           {bot.capitalEfficiency && (() => {
                             const ce = bot.capitalEfficiency;
                             const gridTrend = cemGridTrendLabel(ce.gridProductivityTrend);
@@ -5370,6 +5723,69 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                   <option value="INVERSE">Fade (Direcție inversă)</option>
                   <option value="NEUTRAL">Forțat Neutru (Neutral Grid)</option>
                 </select>
+              </div>
+
+              <div className="bg-black/60 border border-zinc-800 rounded px-3 py-2 space-y-2">
+                <label className="flex items-center justify-between gap-2 cursor-pointer">
+                  <div>
+                    <span className="text-zinc-200 font-semibold">
+                      Oprire automată la contra-semnal confirmat ({selectedShortLabel})
+                    </span>
+                    <div className="text-[10px] text-zinc-400">
+                      Implicit OFF · Când semnalul își schimbă direcția confirmat (histerezis),
+                      oprește botul opus și aplică cooldown — nu deschide automat sens opus.
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(cfg?.stopOnConfirmedCounterSignal)}
+                    disabled={isSavingConfig}
+                    onChange={(e) =>
+                      void handleUpdateConfig({
+                        stopOnConfirmedCounterSignal: e.target.checked,
+                      })
+                    }
+                    className="accent-rose-400 w-4 h-4 cursor-pointer shrink-0"
+                  />
+                </label>
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-zinc-800/80 text-[11px]">
+                  <span className="text-zinc-400">
+                    Cooldown după oprire la contra-semnal (minute):
+                  </span>
+                  <div className="flex items-center gap-1.5 font-mono">
+                    {[60, 120, 240, 480].map((m) => (
+                      <button
+                        key={m}
+                        type="button"
+                        disabled={isSavingConfig}
+                        onClick={() => void handleUpdateConfig({ cooldownMinutes: m })}
+                        className={`px-2 py-0.5 rounded border cursor-pointer disabled:opacity-40 ${
+                          (cfg?.cooldownMinutes ?? 240) === m
+                            ? 'bg-cyan-500/20 border-cyan-500/50 text-cyan-200 font-bold'
+                            : 'bg-zinc-900 border-zinc-700 text-zinc-300 hover:border-zinc-500'
+                        }`}
+                      >
+                        {m}m
+                      </button>
+                    ))}
+                    <input
+                      type="number"
+                      min={1}
+                      max={1440}
+                      step={5}
+                      defaultValue={cfg?.cooldownMinutes ?? 240}
+                      key={`cooldown-${selectedAsset}-${cfg?.cooldownMinutes ?? 240}`}
+                      disabled={isSavingConfig}
+                      onBlur={(e) => {
+                        const parsed = Math.max(1, Math.min(1440, Math.round(Number(e.target.value) || 240)));
+                        if (parsed !== (cfg?.cooldownMinutes ?? 240)) {
+                          void handleUpdateConfig({ cooldownMinutes: parsed });
+                        }
+                      }}
+                      className="w-16 bg-zinc-900 border border-zinc-700 rounded px-1.5 py-0.5 text-right text-white"
+                    />
+                  </div>
+                </div>
               </div>
 
               {effRpiCfg && (

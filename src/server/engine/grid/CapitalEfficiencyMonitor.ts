@@ -59,12 +59,13 @@ function clamp(n: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, n));
 }
 
-function formatCemPx(px: number): string {
+export function formatCemPx(px: number): string {
   if (!Number.isFinite(px) || px <= 0) return '—';
   if (px >= 1000) return `$${px.toFixed(1)}`;
   if (px >= 20) return `$${px.toFixed(2)}`;
   if (px >= 1) return `$${px.toFixed(3)}`;
-  return `$${px.toFixed(4)}`;
+  const decimals = Math.min(12, Math.max(4, -Math.floor(Math.log10(px)) + 3));
+  return `$${px.toFixed(decimals)}`;
 }
 
 export function buildCemActionPlaybook(params: {

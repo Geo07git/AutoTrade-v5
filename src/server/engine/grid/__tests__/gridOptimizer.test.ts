@@ -350,8 +350,38 @@ test('calculateGrid: dust margin forces minOrderQty and warns about the real mar
     eq(lvl.qtyContracts, 1, 'every level must be bumped to the 1-contract minimum');
   }
   ok(
+    r.actualTotalNotional > 10,
+    'actualTotalNotional must be populated and reflect bumped levels'
+  );
+  ok(
+    r.requiredMarginMin > 5,
+    'requiredMarginMin must be populated and exceed configured margin'
+  );
+  ok(
     r.warnings.some((w) => w.includes('Lotul minim')),
     'the engine must warn that minOrderQty requires more margin than allocated'
+  );
+});
+
+test('calculateGrid: exposes actualTotalNotional/requiredMarginMin and warns even when excess over margin * lever is 1%..15%', () => {
+  // 70 USDT @ 2x -> configured exposure = 140 USDT, target notional * 0.92 = 128.8 -> ~16.1 per level.
+  // With 8 levels around 2000 and ctVal=0.01 (min 20 USDT/level), 8 levels * ~20 = ~160 USDT (+14.3% <= 15%!).
+  const r = GridOptimizer.calculateGrid(
+    cfg({ marginInvestedUSDT: 72, leverage: 2, gridCount: 8, lowerPrice: 1960, upperPrice: 2040 }),
+    2000,
+    lot()
+  );
+  ok(
+    r.actualTotalNotional > 72 * 2 && r.actualTotalNotional < 72 * 2 * 1.15,
+    `expected real exposure ${r.actualTotalNotional} between 144 and 165.6 (1%..15% over margin*lever)`
+  );
+  ok(
+    r.requiredMarginMin > 72,
+    `requiredMarginMin (${r.requiredMarginMin}) must exceed 72`
+  );
+  ok(
+    r.warnings.some((w) => w.includes('Lotul minim') && w.includes('expunere reală')),
+    'must warn even when excess over margin * leverage is <= 15%'
   );
 });
 

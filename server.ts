@@ -1998,6 +1998,19 @@ async function startServer() {
         }
         patch.preferredDirectionMode = modeUp;
       }
+      if (typeof body.stopOnConfirmedCounterSignal === 'boolean') {
+        patch.stopOnConfirmedCounterSignal = body.stopOnConfirmedCounterSignal;
+      }
+      if (body.cooldownMinutes !== undefined) {
+        const val = Number(body.cooldownMinutes);
+        if (!Number.isFinite(val) || val < 1 || val > 1440) {
+          return res.status(400).json({
+            success: false,
+            error: 'Cooldown-ul trebuie să fie între 1 și 1440 minute.',
+          });
+        }
+        patch.cooldownMinutes = Math.round(val);
+      }
       if (body.topMoverSelection !== undefined) {
         const selUp = String(body.topMoverSelection ?? '').trim().toUpperCase();
         if (selUp !== 'PRIMARY' && selUp !== 'BACKUP' && selUp !== 'TOP_LOSER') {
@@ -2322,12 +2335,19 @@ async function startServer() {
           error: 'Acțiune invalidă (permis: amend_tp_sl, add_margin, stop).',
         });
       }
+      const slFromRisk =
+        body.slFromRisk &&
+        typeof body.slFromRisk === 'object' &&
+        Number.isFinite(Number(body.slFromRisk.maxLossMarginPct))
+          ? { maxLossMarginPct: Number(body.slFromRisk.maxLossMarginPct) }
+          : undefined;
       const result = await tradeBot.controlXPerpBot({
         asset,
         algoId,
         action,
         tpMarginPct: body.tpMarginPct !== undefined ? Number(body.tpMarginPct) : undefined,
         slMarginPct: body.slMarginPct !== undefined ? Number(body.slMarginPct) : undefined,
+        slFromRisk,
         addMarginUSD: body.addMarginUSD !== undefined ? Number(body.addMarginUSD) : undefined,
         stopType: body.stopType === '2' ? '2' : '1',
       });

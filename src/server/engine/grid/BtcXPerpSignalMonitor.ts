@@ -84,6 +84,12 @@ import {
   extractBaseSymbolFromXPerp,
   formatXPerpDisplayInstrument,
 } from '../../../shared/xPerpFormat';
+import {
+  computeInventoryRisk,
+  GRID_RISK_GEOMETRY_DEFAULTS,
+  type InventoryRiskLevelInput,
+  type InventoryRiskResult,
+} from './gridRiskGeometry';
 
 export interface BtcReadOnlyOkxPort {
   hasCredentials(): boolean;
@@ -140,6 +146,7 @@ export interface BtcReadOnlyOkxPort {
     forceRefresh?: boolean
   ) => Promise<XPerpCapitalAvailability>;
   getFeeRates?: () => { makerFeeRate: number; takerFeeRate: number };
+  getAutoLimitBotLevels?: (algoId: string) => { levels: InventoryRiskLevelInput[] } | null;
 }
 
 export interface XPerpCapitalAvailability {
@@ -607,6 +614,8 @@ export const DEFAULT_BTC_SIGNALS_CONFIG: BtcSignalsConfig = {
   preferredDirectionMode: 'AUTO',
   topMoverSelection: 'PRIMARY',
   trackedAlgoIds: [],
+  stopOnConfirmedCounterSignal: false,
+  cooldownMinutes: 240,
   telegramPreferences: {
     onLongOpportunity: true,
     onShortOpportunity: true,
@@ -621,6 +630,12 @@ export const DEFAULT_BTC_SIGNALS_CONFIG: BtcSignalsConfig = {
   rpi: { ...DEFAULT_RPI_CONFIG },
   autoManagement: { ...DEFAULT_AUTO_MANAGEMENT_CONFIG },
 };
+
+export function sanitizeCooldownMinutes(raw: unknown): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return 240;
+  return Math.max(1, Math.min(1440, Math.round(n)));
+}
 
 export function sanitizeTrackedAlgoIds(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [];
@@ -758,6 +773,8 @@ interface PersistedBtcSignalsState {
   botEntryContexts?: Record<string, XPerpBotEntryContext>;
   inventoryAdvisoryStates?: Record<string, XPerpInventoryAdvisoryState>;
   cemStates?: Record<string, XPerpCemState>;
+  botRiskLimitStates?: Record<string, { maxLossMarginPct: number; updatedAt: number }>;
+  cooldownUntilByInstId?: Record<string, number>;
   attributionArchive?: XPerpAttributionRecord[];
 }
 
@@ -2740,6 +2757,12 @@ export class BtcXPerpSignalMonitor {
     details?: any
   ) => void;
   private onBotClosedEvent?: (asset: XPerpAssetKey, closedBot: BtcMonitoredBot) => void;
+  private onStopBotViaTradeBot?: (
+    algoId: string,
+    stopType: '1' | '2',
+    reason: string,
+    instId?: string
+  ) => Promise<{ success: boolean; error?: string }>;
 
   private isStarted: boolean = false;
   private isAnalyzing: boolean = false;
@@ -2771,6 +2794,12 @@ export class BtcXPerpSignalMonitor {
         details?: any
       ) => void;
       onBotClosedEvent?: (asset: XPerpAssetKey, closedBot: BtcMonitoredBot) => void;
+      onStopBotViaTradeBot?: (
+        algoId: string,
+        stopType: '1' | '2',
+        reason: string,
+        instId?: string
+      ) => Promise<{ success: boolean; error?: string }>;
     }
   ) {
     const rawAsset = String(options?.asset || 'BTC').toUpperCase();
@@ -2788,6 +2817,7 @@ export class BtcXPerpSignalMonitor {
     this.trailingControlPort = options?.trailingControlPort;
     this.onAuditEvent = options?.onAuditEvent;
     this.onBotClosedEvent = options?.onBotClosedEvent;
+    this.onStopBotViaTradeBot = options?.onStopBotViaTradeBot;
     const dataDir = options?.dataDir || path.join(process.cwd(), '.data');
     if (!fs.existsSync(dataDir)) {
       fs.mkdirSync(dataDir, { recursive: true });
@@ -2870,6 +2900,8 @@ export class BtcXPerpSignalMonitor {
       botEntryContexts: {},
       inventoryAdvisoryStates: {},
       cemStates: {},
+      botRiskLimitStates: {},
+      cooldownUntilByInstId: {},
       attributionArchive: [],
     };
 
@@ -2937,6 +2969,8 @@ export class BtcXPerpSignalMonitor {
           preferredDirectionMode: sanitizePreferredDirectionMode(parsed.config?.preferredDirectionMode),
           topMoverSelection: sanitizeTopMoverSelection(parsed.config?.topMoverSelection),
           trackedAlgoIds: sanitizeTrackedAlgoIds(parsed.config?.trackedAlgoIds),
+          stopOnConfirmedCounterSignal: Boolean(parsed.config?.stopOnConfirmedCounterSignal),
+          cooldownMinutes: sanitizeCooldownMinutes(parsed.config?.cooldownMinutes),
           telegramPreferences: {
             ...defaults.config.telegramPreferences,
             ...(parsed.config?.telegramPreferences || {}),
@@ -2988,6 +3022,14 @@ export class BtcXPerpSignalMonitor {
         cemStates:
           parsed.cemStates && typeof parsed.cemStates === 'object'
             ? parsed.cemStates
+            : {},
+        botRiskLimitStates:
+          parsed.botRiskLimitStates && typeof parsed.botRiskLimitStates === 'object'
+            ? parsed.botRiskLimitStates
+            : {},
+        cooldownUntilByInstId:
+          parsed.cooldownUntilByInstId && typeof parsed.cooldownUntilByInstId === 'object'
+            ? parsed.cooldownUntilByInstId
             : {},
         attributionArchive: Array.isArray(parsed.attributionArchive)
           ? parsed.attributionArchive
@@ -3566,6 +3608,14 @@ export class BtcXPerpSignalMonitor {
         updates.trackedAlgoIds !== undefined
           ? sanitizeTrackedAlgoIds(updates.trackedAlgoIds)
           : sanitizeTrackedAlgoIds(this.state.config.trackedAlgoIds),
+      stopOnConfirmedCounterSignal:
+        updates.stopOnConfirmedCounterSignal !== undefined
+          ? Boolean(updates.stopOnConfirmedCounterSignal)
+          : Boolean(this.state.config.stopOnConfirmedCounterSignal),
+      cooldownMinutes:
+        updates.cooldownMinutes !== undefined
+          ? sanitizeCooldownMinutes(updates.cooldownMinutes)
+          : sanitizeCooldownMinutes(this.state.config.cooldownMinutes),
       telegramPreferences: {
         ...this.state.config.telegramPreferences,
         ...(updates.telegramPreferences || {}),
@@ -3766,9 +3816,37 @@ export class BtcXPerpSignalMonitor {
       shortProbabilityPct: rec ? rec.shortProbabilityPct : null,
       riskStatus: rec ? rec.riskStatus : 'INSUFFICIENT_DATA',
       activeBotsCount: this.state.activeBots.filter((b) => b.state === 'running').length,
+      cooldownUntilByInstId: this.getActiveCooldownMap(),
       lastAnalysisAt: this.state.lastAnalysisAt,
       lastBotSyncAt: this.state.lastBotSyncAt,
     };
+  }
+
+  public getActiveCooldownMap(nowMs: number = Date.now()): Record<string, number> {
+    const out: Record<string, number> = {};
+    const src = this.state.cooldownUntilByInstId;
+    if (!src || typeof src !== 'object') return out;
+    for (const [k, v] of Object.entries(src)) {
+      const ts = Number(v);
+      if (Number.isFinite(ts) && ts > nowMs) {
+        out[k] = ts;
+      }
+    }
+    return out;
+  }
+
+  public getInstrumentCooldownUntil(instId: string, nowMs: number = Date.now()): number | null {
+    const map = this.getActiveCooldownMap(nowMs);
+    if (!instId) return null;
+    if (map[instId]) return map[instId];
+    const reqBase = extractBaseSymbolFromXPerp(instId);
+    if (!reqBase) return null;
+    for (const [k, ts] of Object.entries(map)) {
+      if (extractBaseSymbolFromXPerp(k) === reqBase && ts > nowMs) {
+        return ts;
+      }
+    }
+    return null;
   }
 
   public getFullStatus(): BtcSignalsFullStatus {
@@ -3818,6 +3896,7 @@ export class BtcXPerpSignalMonitor {
       activeBots: this.state.activeBots,
       recentClosedBots: this.state.recentClosedBots,
       signalHistory: this.state.signalHistory,
+      cooldownUntilByInstId: this.getActiveCooldownMap(),
       attributionSummary: computeAttributionSummary(archive),
       attributionRecords: archive.slice(0, 100),
       telegramConfigured: this.telegramPort.isConfigured(),
@@ -4191,6 +4270,10 @@ export class BtcXPerpSignalMonitor {
       minPx,
       maxPx,
       gridNum,
+      runType:
+        raw.runType === '2' || String(raw.runType || '').trim().toUpperCase() === 'GEOMETRIC'
+          ? '2'
+          : '1',
       lever,
       actualLever,
       investedMarginUSD: parseFloat(investedMarginUSD.toFixed(2)),
@@ -4602,6 +4685,7 @@ export class BtcXPerpSignalMonitor {
         this.applyBotLimitAdvisory(bot);
         this.trackBotRangeShiftAndWithdraw(bot);
         this.enrichBotEconomicsAndContext(bot);
+        this.enrichBotRiskGeometry(bot);
         if (isFreshBot) {
           if (this.evaluateInventoryAdvisoryForBot(bot)) {
             inventoryAlertsToSend.push(bot);
@@ -5594,6 +5678,19 @@ export class BtcXPerpSignalMonitor {
         if (!activeIds.has(id)) delete this.state.botAutoProtectStates[id];
       }
     }
+    if (this.state.botRiskLimitStates) {
+      for (const id of Object.keys(this.state.botRiskLimitStates)) {
+        if (!activeIds.has(id)) delete this.state.botRiskLimitStates[id];
+      }
+    }
+    if (this.state.cooldownUntilByInstId) {
+      const nowMs = Date.now();
+      for (const [instKey, untilTs] of Object.entries(this.state.cooldownUntilByInstId)) {
+        if (!Number.isFinite(Number(untilTs)) || Number(untilTs) <= nowMs) {
+          delete this.state.cooldownUntilByInstId[instKey];
+        }
+      }
+    }
     if (Array.isArray(this.state.manuallyDisabledTrailingAlgoIds)) {
       this.state.manuallyDisabledTrailingAlgoIds = this.state.manuallyDisabledTrailingAlgoIds.filter((id) =>
         activeIds.has(id)
@@ -5795,7 +5892,11 @@ export class BtcXPerpSignalMonitor {
         }
         if (Number.isFinite(posVal)) bot.exactPosContracts = posVal;
         if (Number.isFinite(avgPx) && avgPx > 0) {
-          bot.exactPosAvgPx = parseFloat(avgPx.toFixed(avgPx < 0.05 ? 6 : 4));
+          const avgDec = Math.max(
+            avgPx < 0.05 ? 6 : 4,
+            computeAdaptivePriceDecimals(avgPx, this.assetSpec.asset)
+          );
+          bot.exactPosAvgPx = parseFloat(avgPx.toFixed(avgDec));
         }
         if (Number.isFinite(notional) && notional >= 0) bot.exactNotionalUSD = parseFloat(notional.toFixed(2));
         if (Number.isFinite(mgnRatio) && mgnRatio > 0) bot.exactMgnRatio = parseFloat(mgnRatio.toFixed(2));
@@ -6329,11 +6430,146 @@ export class BtcXPerpSignalMonitor {
     bot.autoProtection = { ...protect };
   }
 
+  private computeRiskGeometryForBot(
+    bot: BtcMonitoredBot,
+    overrideMaxLossMarginPct?: number
+  ): {
+    res: InventoryRiskResult;
+    configuredMaxLossMarginPct: number;
+  } {
+    const storedLimit = this.state.botRiskLimitStates?.[bot.algoId]?.maxLossMarginPct;
+    const configuredMaxLossMarginPct = Number.isFinite(Number(overrideMaxLossMarginPct))
+      ? Math.max(0.1, Number(overrideMaxLossMarginPct))
+      : Number.isFinite(Number(storedLimit)) && Number(storedLimit) > 0
+      ? Number(storedLimit)
+      : GRID_RISK_GEOMETRY_DEFAULTS.defaultMaxLossMarginPct;
+
+    const hasOpenPosition =
+      (bot.exactPosContracts !== undefined && Math.abs(bot.exactPosContracts) > 0) ||
+      (bot.exactNotionalUSD !== undefined && bot.exactNotionalUSD > 0) ||
+      (bot.exactPosContracts === undefined && Math.abs(bot.floatProfitUSD) > 0.001);
+
+    if (hasOpenPosition && !(bot.exactPosAvgPx && bot.exactPosAvgPx > 0)) {
+      return {
+        configuredMaxLossMarginPct,
+        res: {
+          ok: false,
+          unavailableReason: 'date indisponibile',
+          riskGeometryEstimated: true,
+          gridStepUSD: bot.maxPx > bot.minPx && bot.gridNum > 0 ? (bot.maxPx - bot.minPx) / bot.gridNum : 0,
+          maxInventoryUSD: 0,
+          maxInventoryToMarginX: 0,
+          lossAtPx: () => 0,
+          slPxFromRisk: 0,
+          suggestedSlMarginPct: 0,
+          lossAtSlUSD: 0,
+          slDistPricePct: 0,
+          slDistBandPct: 0,
+          unusedLevelsAtSl: 0,
+          activeLevelsUntilSl: 0,
+          slBeforeBand: false,
+          slTooCloseToPrice: false,
+          lossAtBandEdgeUSD: 0,
+          lossAtBandEdgePctOfMargin: 0,
+          bandEdgeSlPx: 0,
+        },
+      };
+    }
+
+    const existingInventoryUSD =
+      hasOpenPosition && bot.exactNotionalUSD !== undefined
+        ? bot.exactNotionalUSD
+        : 0;
+    const feeRates = this.okxPort.getFeeRates?.() ??
+      this.trailingControlPort?.getFeeRates?.() ?? {
+        makerFeeRate: GRID_RISK_GEOMETRY_DEFAULTS.makerFeeRate,
+        takerFeeRate:
+          this.trailingControlPort?.getTakerFeeRate?.() ??
+          GRID_RISK_GEOMETRY_DEFAULTS.takerFeeRate,
+      };
+    const autoLevels = this.okxPort.getAutoLimitBotLevels?.(bot.algoId)?.levels;
+
+    const res = computeInventoryRisk({
+      direction: bot.direction,
+      currentPx: bot.currentPx,
+      minPx: bot.minPx,
+      maxPx: bot.maxPx,
+      gridNum: bot.gridNum,
+      runType: bot.runType || '1',
+      marginUSD: bot.investedMarginUSD,
+      lever: bot.lever,
+      existingInventoryUSD,
+      existingAvgPx: bot.exactPosAvgPx || 0,
+      gridProfitUSD: bot.gridProfitUSD,
+      feesUSD: bot.feeUSD ?? 0,
+      fundingFeeUSD: bot.fundingFeeUSD ?? 0,
+      maxLossMarginPct: configuredMaxLossMarginPct,
+      levels: autoLevels,
+      makerFeeRate: feeRates.makerFeeRate,
+      takerFeeRate: feeRates.takerFeeRate,
+    });
+
+    return { res, configuredMaxLossMarginPct };
+  }
+
+  private enrichBotRiskGeometry(bot: BtcMonitoredBot): void {
+    const { res, configuredMaxLossMarginPct } = this.computeRiskGeometryForBot(bot);
+    bot.configuredMaxLossMarginPct = configuredMaxLossMarginPct;
+    if (!res.ok) {
+      bot.maxInventoryUSD = undefined;
+      bot.maxInventoryToMarginX = undefined;
+      bot.lossAtSlUSD = undefined;
+      bot.suggestedSlMarginPct = undefined;
+      bot.slPxFromRisk = undefined;
+      bot.slDistPricePct = undefined;
+      bot.slDistBandPct = undefined;
+      bot.unusedLevelsAtSl = undefined;
+      bot.activeLevelsUntilSl = undefined;
+      bot.slBeforeBand = undefined;
+      bot.riskGeometryEstimated = res.riskGeometryEstimated;
+      bot.lossAtBandEdgeUSD = undefined;
+      bot.lossAtBandEdgePctOfMargin = undefined;
+      bot.slTooCloseToPrice = undefined;
+      bot.slNeedsUpdate = false;
+      bot.riskGeometryUnavailableReason = res.unavailableReason || 'date indisponibile';
+      return;
+    }
+
+    bot.riskGeometryUnavailableReason = undefined;
+    bot.riskGeometryEstimated = res.riskGeometryEstimated;
+    bot.maxInventoryUSD = Number(res.maxInventoryUSD.toFixed(2));
+    bot.maxInventoryToMarginX = Number(res.maxInventoryToMarginX.toFixed(2));
+    bot.lossAtSlUSD = Number(res.lossAtSlUSD.toFixed(2));
+    bot.suggestedSlMarginPct = Number(res.suggestedSlMarginPct.toFixed(2));
+    bot.slPxFromRisk = res.slPxFromRisk;
+    bot.slDistPricePct = Number(res.slDistPricePct.toFixed(2));
+    bot.slDistBandPct = Number(res.slDistBandPct.toFixed(2));
+    bot.unusedLevelsAtSl = res.unusedLevelsAtSl;
+    bot.activeLevelsUntilSl = res.activeLevelsUntilSl;
+    bot.slBeforeBand = res.slBeforeBand;
+    bot.slTooCloseToPrice = res.slTooCloseToPrice;
+    bot.lossAtBandEdgeUSD = Number(res.lossAtBandEdgeUSD.toFixed(2));
+    bot.lossAtBandEdgePctOfMargin = Number(res.lossAtBandEdgePctOfMargin.toFixed(2));
+
+    if (
+      bot.slMarginPct !== undefined &&
+      bot.slMarginPct > 0 &&
+      res.suggestedSlMarginPct > 0
+    ) {
+      const relDiff =
+        Math.abs(bot.slMarginPct - res.suggestedSlMarginPct) / res.suggestedSlMarginPct;
+      bot.slNeedsUpdate = relDiff > 0.25;
+    } else {
+      bot.slNeedsUpdate = false;
+    }
+  }
+
   public async controlActiveBot(params: {
     algoId: string;
     action: 'amend_tp_sl' | 'add_margin' | 'stop';
     tpMarginPct?: number;
     slMarginPct?: number;
+    slFromRisk?: { maxLossMarginPct: number };
     addMarginUSD?: number;
     stopType?: '1' | '2';
   }): Promise<{ success: boolean; message?: string; error?: string }> {
@@ -6356,9 +6592,53 @@ export class BtcXPerpSignalMonitor {
       if (params.tpMarginPct !== undefined && Number.isFinite(params.tpMarginPct) && params.tpMarginPct > 0) {
         payload.tpRatio = Number((params.tpMarginPct / 100).toFixed(4));
       }
-      if (params.slMarginPct !== undefined && Number.isFinite(params.slMarginPct) && params.slMarginPct > 0) {
+
+      let appliedMaxLossRiskPct: number | undefined;
+      if (params.slFromRisk !== undefined && params.slFromRisk !== null) {
+        const maxLossPct = Number(params.slFromRisk.maxLossMarginPct);
+        if (!Number.isFinite(maxLossPct) || maxLossPct <= 0 || maxLossPct > 100) {
+          return {
+            success: false,
+            error: 'Limita de pierdere maximă (% marjă) pentru SL din risc trebuie să fie între 0.1% și 100%.',
+          };
+        }
+        const { res: riskRes } = this.computeRiskGeometryForBot(bot, maxLossPct);
+        if (!riskRes.ok) {
+          return {
+            success: false,
+            error: `SL din risc indisponibil: ${riskRes.unavailableReason || 'date indisponibile'}.`,
+          };
+        }
+        const maxLossUSD = bot.investedMarginUSD * (maxLossPct / 100);
+        const lossTol = Math.max(0.05, maxLossUSD * 0.02);
+        if (riskRes.lossAtSlUSD > maxLossUSD + lossTol || riskRes.suggestedSlMarginPct > maxLossPct + 0.1) {
+          return {
+            success: false,
+            error: `SL din risc respins: pierderea estimată ($${riskRes.lossAtSlUSD.toFixed(2)} / ${riskRes.suggestedSlMarginPct.toFixed(2)}%) depășește limita de risc (${maxLossPct}% = $${maxLossUSD.toFixed(2)}).`,
+          };
+        }
+        if (
+          riskRes.gridStepUSD > 0 &&
+          Math.abs(riskRes.slPxFromRisk - bot.currentPx) < 2 * riskRes.gridStepUSD
+        ) {
+          const pxDec = computeAdaptivePriceDecimals(riskRes.slPxFromRisk, this.assetSpec.asset);
+          return {
+            success: false,
+            error: `SL din risc respins: prețul SL calculat ($${riskRes.slPxFromRisk.toFixed(pxDec)}) este la mai puțin de 2 trepte de grilă față de prețul curent.`,
+          };
+        }
+        if (!(riskRes.suggestedSlMarginPct > 0.05)) {
+          return {
+            success: false,
+            error: 'SL% calculat din risc este prea mic pentru amendare OKX (<= 0.05%).',
+          };
+        }
+        payload.slRatio = Number((riskRes.suggestedSlMarginPct / 100).toFixed(4));
+        appliedMaxLossRiskPct = maxLossPct;
+      } else if (params.slMarginPct !== undefined && Number.isFinite(params.slMarginPct) && params.slMarginPct > 0) {
         payload.slRatio = Number((params.slMarginPct / 100).toFixed(4));
       }
+
       if (payload.tpRatio === undefined && payload.slRatio === undefined) {
         return { success: false, error: 'Specifică TP% sau SL% valid (> 0).' };
       }
@@ -6373,15 +6653,24 @@ export class BtcXPerpSignalMonitor {
       if (!ok) {
         return { success: false, error: 'OKX a respins modificarea TP/SL prin amend-order-algo.' };
       }
+      if (appliedMaxLossRiskPct !== undefined) {
+        if (!this.state.botRiskLimitStates || typeof this.state.botRiskLimitStates !== 'object') {
+          this.state.botRiskLimitStates = {};
+        }
+        this.state.botRiskLimitStates[bot.algoId] = {
+          maxLossMarginPct: appliedMaxLossRiskPct,
+          updatedAt: Date.now(),
+        };
+      }
       this.onAuditEvent?.(
         'CONFIG_UPDATED',
-        `[Control ${shortAsset}] TP/SL actualizat manual pe #${algoId}: ${payload.tpRatio !== undefined ? `TP ${(payload.tpRatio * 100).toFixed(1)}% ` : ''}${payload.slRatio !== undefined ? `SL ${(payload.slRatio * 100).toFixed(1)}%` : ''}`.trim(),
-        { algoId, payload }
+        `[Control ${shortAsset}] TP/SL actualizat manual pe #${algoId}: ${payload.tpRatio !== undefined ? `TP ${(payload.tpRatio * 100).toFixed(1)}% ` : ''}${payload.slRatio !== undefined ? `SL ${(payload.slRatio * 100).toFixed(2)}%` : ''}`.trim(),
+        { algoId, payload, slFromRisk: params.slFromRisk }
       );
       await this.syncMonitoredBots();
       return {
         success: true,
-        message: `TP/SL actualizat pe OKX (#${algoId}): ${payload.tpRatio !== undefined ? `TP ${(payload.tpRatio * 100).toFixed(1)}% ` : ''}${payload.slRatio !== undefined ? `SL ${(payload.slRatio * 100).toFixed(1)}%` : ''}`.trim(),
+        message: `TP/SL actualizat pe OKX (#${algoId}): ${payload.tpRatio !== undefined ? `TP ${(payload.tpRatio * 100).toFixed(1)}% ` : ''}${payload.slRatio !== undefined ? `SL ${(payload.slRatio * 100).toFixed(2)}%` : ''}`.trim(),
       };
     }
 
@@ -7665,6 +7954,86 @@ export class BtcXPerpSignalMonitor {
       });
       this.state.directionHysteresisState = dirHysteresis.nextState;
       const autoDirection = dirHysteresis.direction;
+
+      // Point 9: Stop active opposite-direction bot on confirmed counter-signal (OFF by default, zero auto-reversal)
+      if (dirHysteresis.changed && this.state.config.stopOnConfirmedCounterSignal === true) {
+        const expectedOppositeDir: BtcMonitoredBotDirection =
+          autoDirection === 'LONG' ? 'short' : 'long';
+        const currentInstBase = extractBaseSymbolFromXPerp(instId);
+        const oppositeBots = this.state.activeBots.filter((b) => {
+          if (b.state !== 'running') return false;
+          if (b.direction !== expectedOppositeDir) return false;
+          if (b.instId === instId) return true;
+          const botBase = extractBaseSymbolFromXPerp(b.instId);
+          return Boolean(currentInstBase && botBase && currentInstBase === botBase);
+        });
+        if (oppositeBots.length > 0) {
+          const cooldownMin = sanitizeCooldownMinutes(this.state.config.cooldownMinutes);
+          if (!this.state.cooldownUntilByInstId || typeof this.state.cooldownUntilByInstId !== 'object') {
+            this.state.cooldownUntilByInstId = {};
+          }
+          for (const oppBot of oppositeBots) {
+            let stopSuccess = false;
+            let stopErrMsg = '';
+            if (this.onStopBotViaTradeBot) {
+              const stopRes = await this.onStopBotViaTradeBot(
+                oppBot.algoId,
+                '1',
+                'Contra-semnal confirmat',
+                oppBot.instId
+              ).catch((err: any) => ({
+                success: false,
+                error: err?.message || 'Eroare la oprire bot contra-semnal',
+              }));
+              stopSuccess = Boolean(stopRes?.success);
+              stopErrMsg = stopRes?.error || '';
+            } else if (this.trailingControlPort) {
+              const fallbackRes = await this.closeBotViaControlPort(oppBot);
+              stopSuccess = fallbackRes.ok;
+              stopErrMsg = fallbackRes.error || '';
+            } else {
+              stopErrMsg = 'Portul de control/oprire nu este configurat.';
+            }
+
+            if (stopSuccess) {
+              oppBot.state = 'stopping';
+              oppBot.closeReasonLabel = 'Contra-semnal confirmat';
+              const cooldownUntil = issuedAt + cooldownMin * 60_000;
+              this.state.cooldownUntilByInstId[oppBot.instId] = cooldownUntil;
+              this.onAuditEvent?.(
+                'GRID_RISK_TRIGGERED',
+                `[Contra-semnal ${this.getShortAssetLabel(oppBot.instId)}] Bot #${oppBot.algoId} (${oppBot.direction.toUpperCase()}) oprit la contra-semnal confirmat (${autoDirection}) · Cooldown ${cooldownMin} min activ (fără auto-inversare).`,
+                {
+                  algoId: oppBot.algoId,
+                  instId: oppBot.instId,
+                  stoppedDirection: oppBot.direction,
+                  confirmedSignalDirection: autoDirection,
+                  cooldownMinutes: cooldownMin,
+                  cooldownUntil,
+                }
+              );
+              if (
+                !opts?.skipTelegram &&
+                this.telegramPort.isConfigured() &&
+                this.telegramPort.isNotificationsEnabled()
+              ) {
+                const tgMsg =
+                  `🛑 BOT OPRIT LA CONTRA-SEMNAL CONFIRMAT — ${this.getDisplayInstrument(oppBot.instId)} (#${oppBot.algoId})\n` +
+                  `Bot oprit: ${oppBot.direction.toUpperCase()} | Semnal nou confirmat: ${autoDirection}\n` +
+                  `Motiv: ${dirHysteresis.nextState.reason}\n` +
+                  `Cooldown ${oppBot.instId}: ${cooldownMin} min (fără deschidere automată în sens opus).`;
+                await this.telegramPort.sendMessage(tgMsg).catch(() => false);
+              }
+            } else {
+              this.onAuditEvent?.(
+                'RISK_REJECTED',
+                `[Contra-semnal ${this.getShortAssetLabel(oppBot.instId)}] Eșec oprire bot #${oppBot.algoId}: ${stopErrMsg || 'eroare necunoscută'}`,
+                { algoId: oppBot.algoId, instId: oppBot.instId, error: stopErrMsg }
+              );
+            }
+          }
+        }
+      }
 
       const autoProb =
         calibration.status === 'CALIBRATED'

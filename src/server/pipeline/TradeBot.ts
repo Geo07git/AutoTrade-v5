@@ -436,6 +436,20 @@ export class TradeBot {
       findTopGainerXPerpCandidate: (opts?: { maxPriceUSDT?: number; excludeBaseAssets?: string[] }) =>
         this.okxAdapter.findTopGainerXPerpCandidate(opts),
       registerRpiSymbols: (instIds: string[]) => this.okxAdapter.registerRpiSymbols(instIds),
+      getAutoLimitBotLevels: (algoId: string) => {
+        const b = this.gridEngine.getBot(algoId);
+        if (!b || !Array.isArray(b.levels) || b.levels.length === 0) return null;
+        const ctVal = this.universeManager.getInstrumentLotFilter(b.symbol)?.ctVal ?? 1;
+        return {
+          levels: b.levels.map((lvl) => ({
+            price: lvl.price,
+            qtyContracts: lvl.qtyContracts,
+            ctVal,
+            side: lvl.side,
+            status: lvl.status,
+          })),
+        };
+      },
     };
     const xPerpAuditHook = (
       type: 'CONFIG_UPDATED' | 'GRID_RISK_TRIGGERED' | 'RISK_REJECTED' | 'SCAN_COMPLETED',
@@ -454,6 +468,39 @@ export class TradeBot {
           void peerMonitor.handleCapitalReleasedNotification().catch(() => {});
         }
       }
+    };
+
+    const xPerpStopViaTradeBot = async (
+      algoId: string,
+      stopType: '1' | '2',
+      reason: string,
+      instId?: string
+    ): Promise<{ success: boolean; error?: string }> => {
+      const res = await this.stopNativeGridBot(algoId, stopType, reason);
+      if (res?.success) return { success: true };
+      const errTxt = String(res?.error || '');
+      if (instId && errTxt.includes('nu a fost găsit')) {
+        try {
+          const stopped = await this.okxAdapter.stopNativeContractGrid({
+            algoId,
+            instId,
+            stopType,
+            isDemo: false,
+          });
+          if (stopped) return { success: true };
+        } catch {
+          // fallback below
+        }
+        try {
+          const closed = await this.okxAdapter.closeNativeContractGridPosition({
+            algoId,
+            mktClose: true,
+            isDemo: false,
+          });
+          if (closed) return { success: true };
+        } catch {}
+      }
+      return { success: false, error: res?.error || 'Oprirea botului a eșuat.' };
     };
 
     const xPerpTrailingControlPort: XPerpTrailingControlPort = {
@@ -477,6 +524,7 @@ export class TradeBot {
       trailingControlPort: xPerpTrailingControlPort,
       onAuditEvent: xPerpAuditHook,
       onBotClosedEvent: onAnyXPerpBotClosed,
+      onStopBotViaTradeBot: xPerpStopViaTradeBot,
     });
     this.ethSignalMonitor = new BtcXPerpSignalMonitor(xPerpReadOnlyPort, {
       asset: 'ETH',
@@ -484,6 +532,7 @@ export class TradeBot {
       trailingControlPort: xPerpTrailingControlPort,
       onAuditEvent: xPerpAuditHook,
       onBotClosedEvent: onAnyXPerpBotClosed,
+      onStopBotViaTradeBot: xPerpStopViaTradeBot,
     });
     this.zecSignalMonitor = new BtcXPerpSignalMonitor(xPerpReadOnlyPort, {
       asset: 'ZEC',
@@ -491,6 +540,7 @@ export class TradeBot {
       trailingControlPort: xPerpTrailingControlPort,
       onAuditEvent: xPerpAuditHook,
       onBotClosedEvent: onAnyXPerpBotClosed,
+      onStopBotViaTradeBot: xPerpStopViaTradeBot,
     });
     this.topMoverSignalMonitor = new BtcXPerpSignalMonitor(xPerpReadOnlyPort, {
       asset: 'TOP_MOVER',
@@ -498,6 +548,7 @@ export class TradeBot {
       trailingControlPort: xPerpTrailingControlPort,
       onAuditEvent: xPerpAuditHook,
       onBotClosedEvent: onAnyXPerpBotClosed,
+      onStopBotViaTradeBot: xPerpStopViaTradeBot,
     });
 
     // DeepSeek autonomous agent — decision layer on top of the OKX native grid engine.
@@ -3336,6 +3387,7 @@ export class TradeBot {
     action: 'amend_tp_sl' | 'add_margin' | 'stop';
     tpMarginPct?: number;
     slMarginPct?: number;
+    slFromRisk?: { maxLossMarginPct: number };
     addMarginUSD?: number;
     stopType?: '1' | '2';
   }): Promise<{ success: boolean; message?: string; status: BtcSignalsFullStatus; error?: string }> {
@@ -3345,6 +3397,7 @@ export class TradeBot {
       action: params.action,
       tpMarginPct: params.tpMarginPct,
       slMarginPct: params.slMarginPct,
+      slFromRisk: params.slFromRisk,
       addMarginUSD: params.addMarginUSD,
       stopType: params.stopType,
     });
@@ -3558,6 +3611,19 @@ export class TradeBot {
     if (!rec) {
       const reason = `Nu există recomandare activă pentru ${targetAsset}. Rulează analiza mai întâi.`;
       const decision = recordDecision('AVOIDED', reason);
+      return { success: false, avoided: true, error: reason, decision };
+    }
+
+    const cooldownUntil = monitor.getInstrumentCooldownUntil(rec.instId);
+    if (cooldownUntil && cooldownUntil > Date.now()) {
+      const remainingMin = Math.max(1, Math.ceil((cooldownUntil - Date.now()) / 60_000));
+      const reason = `Cooldown activ pe ${rec.instId} (${remainingMin} min rămase) după oprire la contra-semnal confirmat.`;
+      const decision = recordDecision('AVOIDED', reason);
+      this.logAudit('RISK_REJECTED', `[BTC/ETH/ZEC LIVE] ${reason}`, {
+        targetAsset,
+        instId: rec.instId,
+        cooldownUntil,
+      });
       return { success: false, avoided: true, error: reason, decision };
     }
 

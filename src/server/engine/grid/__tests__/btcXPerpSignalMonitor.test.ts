@@ -6353,6 +6353,236 @@ test('Micro-priced TOP_MOVER (PEPE ~$0.00000417): adaptive decimals prevent +331
 });
 
 // ---------------------------------------------------------------------------
+// 33. Risk Geometry Integration, SL-from-Risk Amend Validation, Micro-Price avgPx, & Counter-Signal Stop
+// ---------------------------------------------------------------------------
+test('Risk geometry enrichment: populates fields, detects >25% SL drift, preserves PEPE exactPosAvgPx, and marks missing avgPx unavailable', async () => {
+  const dir = makeTempDir();
+  try {
+    let returnMissingAvgPx = false;
+    let appliedSlRatio: number | undefined = 0.08;
+    const pepePx = 0.000004181;
+    const rawPepeBot = () => ({
+      algoId: '9988776655',
+      instId: 'PEPE-USD_UM_XPERP-310919',
+      direction: 'long',
+      state: 'running',
+      last: String(pepePx),
+      minPx: '0.000003600',
+      maxPx: '0.000004600',
+      gridNum: '10',
+      runType: '1',
+      lever: '4',
+      investment: '25',
+      slRatio: String(appliedSlRatio),
+      tpRatio: '0.05',
+      gridProfit: '0.20',
+      floatProfit: '-0.15',
+      fee: '-0.02',
+      cTime: String(Date.now() - 3600_000),
+      uTime: String(Date.now()),
+    });
+
+    let amendedPayload: any = null;
+    const okxPort: BtcReadOnlyOkxPort = {
+      hasCredentials: () => true,
+      isCredentialsPermanentlyFailed: () => false,
+      resolveLiveInstrumentId: async (id) => id || 'PEPE-USD_UM_XPERP-310919',
+      findTopGainerXPerpCandidate: async () => ({
+        instId: 'PEPE-USD_UM_XPERP-310919',
+        baseSymbol: 'PEPE',
+        currentPrice: pepePx,
+        priceChange24hPct: 12,
+        turnover24hUSDT: 500_000,
+      }),
+      getKlines: async () => [],
+      getTickerPrice: async () => pepePx,
+      fetchMarketIntelligenceExtras: async () => ({
+        openInterestUSD: 0,
+        fundingRatePct: 0,
+        nextFundingRatePct: 0,
+        orderBookImbalance: 0,
+        orderBookDepthUSD: 0,
+        spreadBps: 2,
+      }),
+      getNativeContractGridBots: async (mode = 'pending') => (mode === 'pending' ? [rawPepeBot()] : []),
+      getNativeContractGridDetails: async () => rawPepeBot(),
+      getNativeContractGridPositions: async () => [
+        returnMissingAvgPx
+          ? { pos: '100', notionalUsd: '15', avgPx: '' }
+          : { pos: '100', notionalUsd: '15', avgPx: '0.000004181' },
+      ],
+    };
+
+    const monitor = new BtcXPerpSignalMonitor(okxPort, {
+      asset: 'TOP_MOVER',
+      dataDir: dir,
+      trailingControlPort: {
+        amendNativeContractGrid: async (p) => {
+          amendedPayload = p;
+          if (p.slRatio) appliedSlRatio = p.slRatio;
+          return true;
+        },
+        stopNativeContractGrid: async () => true,
+        closeNativeContractGridPosition: async () => true,
+      },
+    });
+
+    await monitor.syncMonitoredBots();
+    const bot = monitor.getFullStatus().activeBots[0];
+    ok(bot, 'bot synced');
+    eq(bot.exactPosAvgPx, 0.000004181, 'micro-price exactPosAvgPx preserves 9 decimals instead of truncating to 0.000004');
+    eq(bot.riskGeometryEstimated, true, 'OKX native bot marked estimated');
+    ok((bot.maxInventoryUSD ?? 0) > 15, 'maxInventoryUSD computed');
+    ok((bot.suggestedSlMarginPct ?? 0) > 0, 'suggestedSlMarginPct computed');
+    eq(bot.slNeedsUpdate, true, 'SL 8% differs >25% from ~5% suggestedSlMarginPct -> slNeedsUpdate=true');
+
+    // Reject slFromRisk when maxLossMarginPct is too small (<2 grid steps from current price)
+    const tooTightRes = await monitor.controlActiveBot({
+      algoId: bot.algoId,
+      action: 'amend_tp_sl',
+      slFromRisk: { maxLossMarginPct: 0.2 },
+    });
+    eq(tooTightRes.success, false, 'rejects SL closer than 2 grid steps from current price');
+    ok(
+      tooTightRes.error?.includes('2 trepte') || tooTightRes.error?.includes('depășește'),
+      `explicit rejection error returned: ${tooTightRes.error}`
+    );
+
+    // Accept valid slFromRisk (e.g. 6% margin max loss) -> updates SL & clears slNeedsUpdate
+    const validRes = await monitor.controlActiveBot({
+      algoId: bot.algoId,
+      action: 'amend_tp_sl',
+      slFromRisk: { maxLossMarginPct: 6 },
+    });
+    eq(validRes.success, true, `valid slFromRisk accepted: ${validRes.error || validRes.message}`);
+    ok(amendedPayload?.slRatio > 0.04, 'OKX amend received computed slRatio');
+    const afterAmend = monitor.getFullStatus().activeBots[0];
+    eq(afterAmend.configuredMaxLossMarginPct, 6, 'persisted bot maxLossMarginPct');
+    eq(afterAmend.slNeedsUpdate, false, 'slNeedsUpdate clears once SL is aligned');
+
+    // Missing exactPosAvgPx on open inventory marks geometry unavailable ("date indisponibile")
+    returnMissingAvgPx = true;
+    await monitor.syncMonitoredBots();
+    const unavailableBot = monitor.getFullStatus().activeBots[0];
+    eq(unavailableBot.riskGeometryUnavailableReason, 'date indisponibile', 'missing exactPosAvgPx marks risk geometry unavailable');
+    eq(unavailableBot.maxInventoryUSD, undefined, 'does not fabricate maxInventoryUSD when avgPx is missing');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Counter-signal stop (Point 9): OFF by default; when ON stops opposite bot, enforces cooldown, never auto-reverses', async () => {
+  const dir = makeTempDir();
+  try {
+    const startTs = Date.UTC(2026, 11, 18, 0, 0, 0);
+    // Strong downtrend bars (180 1h + 90 15m + 60 4h) -> strong SHORT bias >= 2.5 & PA+ADX >= 1.5
+    const mkDowntrendBars = (count: number, stepMs: number): Kline[] =>
+      Array.from({ length: count }, (_, idx) => {
+        const px = Number((110 - idx * 0.12).toFixed(2));
+        return {
+          timestamp: startTs + idx * stepMs,
+          open: Number((px + 0.15).toFixed(2)),
+          high: Number((px + 0.25).toFixed(2)),
+          low: Number((px - 0.15).toFixed(2)),
+          close: px,
+          volume: 1_000_000,
+        };
+      });
+
+    const stoppedCalls: Array<{ algoId: string; stopType: string; reason: string }> = [];
+    const okxPort: BtcReadOnlyOkxPort = {
+      hasCredentials: () => true,
+      isCredentialsPermanentlyFailed: () => false,
+      resolveLiveInstrumentId: async () => 'BTC-USD_UM_XPERP-310801',
+      getKlines: async (_sym, interval) =>
+        interval === '15' || interval === '15m'
+          ? mkDowntrendBars(120, 15 * 60_000)
+          : interval === '4H'
+          ? mkDowntrendBars(60, 4 * 3600_000)
+          : mkDowntrendBars(180, 3600_000),
+      getTickerPrice: async () => 88.4,
+      fetchMarketIntelligenceExtras: async () => ({
+        openInterestUSD: 50_000_000,
+        fundingRatePct: 0.01,
+        nextFundingRatePct: 0.01,
+        orderBookImbalance: -0.4,
+        orderBookDepthUSD: 2_000_000,
+        spreadBps: 1.5,
+      }),
+      getNativeContractGridBots: async (mode = 'pending') =>
+        mode === 'pending'
+          ? [
+              {
+                algoId: '1122334455',
+                instId: 'BTC-USD_UM_XPERP-310801',
+                direction: 'long',
+                state: 'running',
+                last: '88.4',
+                minPx: '85',
+                maxPx: '95',
+                gridNum: '10',
+                lever: '3',
+                investment: '50',
+                gridProfit: '0',
+                floatProfit: '-1.2',
+                cTime: String(Date.now() - 3600_000),
+              },
+            ]
+          : [],
+      getNativeContractGridDetails: async () => null,
+    };
+
+    const monitor = new BtcXPerpSignalMonitor(okxPort, {
+      asset: 'BTC',
+      dataDir: dir,
+      onStopBotViaTradeBot: async (algoId, stopType, reason) => {
+        stoppedCalls.push({ algoId, stopType, reason });
+        return { success: true };
+      },
+    });
+
+    await monitor.syncMonitoredBots();
+    eq(monitor.getConfig().stopOnConfirmedCounterSignal, false, 'stopOnConfirmedCounterSignal defaults OFF');
+
+    // Seed prior confirmed direction = LONG so downtrend confirms flip LONG -> SHORT
+    (monitor as any).state.directionHysteresisState = {
+      confirmedDirection: 'LONG',
+      pendingDirection: 'SHORT',
+      pendingCount: 2,
+      requiredConfirmations: 3,
+      lastRawBias: -2.0,
+      acceleratedFlip: false,
+      reason: 'seeded',
+      updatedAt: Date.now() - 60_000,
+    };
+    await monitor.runMarketAnalysis('MANUAL', { skipTelegram: true });
+    eq(stoppedCalls.length, 0, 'OFF default must NOT stop opposite bot on confirmed flip');
+
+    // Enable stopOnConfirmedCounterSignal=true with 120m cooldown & flip LONG -> SHORT
+    monitor.updateConfig({ stopOnConfirmedCounterSignal: true, cooldownMinutes: 120 });
+    (monitor as any).state.directionHysteresisState = {
+      confirmedDirection: 'LONG',
+      pendingDirection: 'SHORT',
+      pendingCount: 2,
+      requiredConfirmations: 3,
+      lastRawBias: -2.0,
+      acceleratedFlip: false,
+      reason: 'seeded',
+      updatedAt: Date.now() - 60_000,
+    };
+    await monitor.runMarketAnalysis('MANUAL', { skipTelegram: true });
+
+    eq(stoppedCalls.length, 1, 'ON must stop running LONG bot when SHORT counter-signal is confirmed');
+    eq(stoppedCalls[0].algoId, '1122334455', 'stopped the opposite LONG bot');
+    eq(stoppedCalls[0].reason, 'Contra-semnal confirmat', 'passed explicit stop reason');
+    const cdUntil = monitor.getInstrumentCooldownUntil('BTC-USD_UM_XPERP-310801');
+    ok(cdUntil !== null && cdUntil > Date.now() + 100 * 60_000, 'sets 120-min cooldown on instrument');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
 const run = async (): Promise<void> => {
