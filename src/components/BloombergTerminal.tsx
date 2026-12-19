@@ -1690,157 +1690,138 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
       </header>
 
       {/* =================================================================== */}
-      {/* 2. NAVIGATION TABS BAR (DESKTOP / TABLET)                           */}
+      {/* 2. NAVIGATION TABS BAR (FINCEPT TERMINAL EQUAL-WIDTH STYLE)        */}
       {/* =================================================================== */}
-      <nav className="hidden lg:flex bg-zinc-950 border-b border-amber-500/30 px-3 py-1 items-center justify-between gap-2 shrink-0">
-        <div className="flex items-center space-x-1.5 min-w-0">
+      <nav className="hidden lg:flex bg-zinc-950 border-b border-amber-500/30 px-2 py-1 items-center justify-between gap-1 shrink-0 w-full">
+        <div className="flex items-center space-x-1 w-full">
           <button
             onClick={() => setActiveTab('BTC_SIGNALS')}
-            className={`px-2.5 py-1 rounded text-xs font-bold leading-tight text-left flex items-center space-x-1.5 cursor-pointer transition-colors ${
+            className={`flex-1 py-1 px-1.5 rounded text-[11px] font-bold leading-tight text-center flex items-center justify-center space-x-1 cursor-pointer transition-colors ${
               activeTab === 'BTC_SIGNALS'
                 ? 'bg-amber-400 text-black shadow-[0_0_10px_rgba(251,191,36,0.4)]'
                 : 'bg-black text-amber-300 border border-amber-500/40 hover:bg-zinc-900'
             }`}
           >
             <Activity className="w-3.5 h-3.5 shrink-0" />
-            <span>
-              BTC / ETH / ZEC / {status?.topMoverSignals?.baseSymbol || 'TOP 24H'}
-              {(() => {
-                const btcDir = status?.btcSignals?.recommendedDirection;
-                const ethDir = status?.ethSignals?.recommendedDirection;
-                const zecDir = status?.zecSignals?.recommendedDirection;
-                const topSym = status?.topMoverSignals?.baseSymbol || 'TOP24H';
-                const topDir = status?.topMoverSignals?.recommendedDirection;
-                const totalActive =
-                  (status?.btcSignals?.activeBotsCount || 0) +
-                  (status?.ethSignals?.activeBotsCount || 0) +
-                  (status?.zecSignals?.activeBotsCount || 0) +
-                  (status?.topMoverSignals?.activeBotsCount || 0);
-                const parts: string[] = [];
-                if (btcDir) parts.push(`BTC:${btcDir}`);
-                if (ethDir) parts.push(`ETH:${ethDir}`);
-                if (zecDir) parts.push(`ZEC:${zecDir}`);
-                if (topDir) parts.push(`${topSym}:${topDir}`);
-                if (totalActive > 0) parts.push(`${totalActive} activ`);
-                return parts.length > 0 ? ` (${parts.join(' · ')})` : '';
-              })()}
+            <span className="truncate">
+              BTC/ETH/ZEC/{status?.topMoverSignals?.baseSymbol || 'TOP24H'}
             </span>
           </button>
 
           <button
             onClick={() => setActiveTab('NATIVE_GRID')}
-            className={`px-2.5 py-1 rounded text-xs font-bold leading-tight text-left flex items-center space-x-1.5 cursor-pointer transition-colors ${
+            className={`flex-1 py-1 px-1.5 rounded text-[11px] font-bold leading-tight text-center flex items-center justify-center space-x-1 cursor-pointer transition-colors ${
               activeTab === 'NATIVE_GRID'
                 ? 'bg-cyan-400 text-black shadow-[0_0_10px_rgba(34,211,238,0.4)]'
                 : 'bg-black text-cyan-300 border border-cyan-500/40 hover:bg-zinc-900'
             }`}
           >
             <Zap className="w-3.5 h-3.5 shrink-0" />
-            <span>[1:OKX NATIVE &amp; AUTO-LIMIT GRID] ({runningNativeBotsCount})</span>
+            <span className="truncate">[1:OKX NATIVE] ({runningNativeBotsCount})</span>
           </button>
 
           <button
             onClick={() => setActiveTab('SCANNER')}
-            className={`px-2.5 py-1 rounded text-xs font-bold leading-tight text-left flex items-center space-x-1.5 cursor-pointer transition-colors ${
+            className={`flex-1 py-1 px-1.5 rounded text-[11px] font-bold leading-tight text-center flex items-center justify-center space-x-1 cursor-pointer transition-colors ${
               activeTab === 'SCANNER'
                 ? 'bg-amber-500 text-black'
                 : 'bg-black text-amber-400 border border-amber-500/30 hover:bg-zinc-900'
             }`}
           >
             <Search className="w-3.5 h-3.5 shrink-0" />
-            <span>[2:UNIVERS SCANNER GRID] ({gridCandidates.length})</span>
+            <span className="truncate">[2:SCANNER] ({gridCandidates.length})</span>
           </button>
 
           <button
             onClick={() => setActiveTab('LADDER')}
-            className={`px-2.5 py-1 rounded text-xs font-bold leading-tight text-left flex items-center space-x-1.5 cursor-pointer transition-colors ${
+            className={`flex-1 py-1 px-1.5 rounded text-[11px] font-bold leading-tight text-center flex items-center justify-center space-x-1 cursor-pointer transition-colors ${
               activeTab === 'LADDER'
                 ? 'bg-amber-500 text-black'
                 : 'bg-black text-amber-400 border border-amber-500/30 hover:bg-zinc-900'
             }`}
           >
             <ArrowUpDown className="w-3.5 h-3.5 shrink-0" />
-            <span>[3:TREPTE GRILĂ &amp; ORDINE]</span>
+            <span className="truncate">[3:TREPTE]</span>
           </button>
 
           <button
             onClick={() => setActiveTab('JOURNAL')}
-            className={`px-2.5 py-1 rounded text-xs font-bold leading-tight text-left flex items-center space-x-1.5 cursor-pointer transition-colors ${
+            className={`flex-1 py-1 px-1.5 rounded text-[11px] font-bold leading-tight text-center flex items-center justify-center space-x-1 cursor-pointer transition-colors ${
               activeTab === 'JOURNAL'
                 ? 'bg-amber-500 text-black'
                 : 'bg-black text-amber-400 border border-amber-500/30 hover:bg-zinc-900'
             }`}
           >
             <List className="w-3.5 h-3.5 shrink-0" />
-            <span>[4:GRID JOURNAL &amp; LOGURI] ({logs.length})</span>
+            <span className="truncate">[4:LOGURI]</span>
           </button>
 
           <button
             onClick={() => setActiveTab('API')}
-            className={`px-2.5 py-1 rounded text-xs font-bold leading-tight text-left flex items-center space-x-1.5 cursor-pointer transition-colors ${
+            className={`flex-1 py-1 px-1.5 rounded text-[11px] font-bold leading-tight text-center flex items-center justify-center space-x-1 cursor-pointer transition-colors ${
               activeTab === 'API'
                 ? 'bg-amber-500 text-black'
                 : 'bg-black text-amber-400 border border-amber-500/30 hover:bg-zinc-900'
             }`}
           >
             <Key className="w-3.5 h-3.5 shrink-0" />
-            <span>[5:CONEXIUNE OKX EEA &amp; PLATFORME]</span>
+            <span className="truncate">[5:OKX API]</span>
           </button>
 
           <button
             onClick={() => setActiveTab('ANAF_TAX')}
-            className={`px-2.5 py-1 rounded text-xs font-bold leading-tight text-left flex items-center space-x-1.5 cursor-pointer transition-colors ${
+            className={`flex-1 py-1 px-1.5 rounded text-[11px] font-bold leading-tight text-center flex items-center justify-center space-x-1 cursor-pointer transition-colors ${
               activeTab === 'ANAF_TAX'
                 ? 'bg-emerald-500 text-black shadow-[0_0_10px_rgba(16,185,129,0.4)]'
                 : 'bg-black text-emerald-400 border border-emerald-500/40 hover:bg-zinc-900'
             }`}
           >
             <FileText className="w-3.5 h-3.5 shrink-0" />
-            <span>[6:ANAF FISCAL &amp; DECLARAȚIA UNICĂ]</span>
+            <span className="truncate">[6:ANAF]</span>
           </button>
 
           <button
             onClick={() => setActiveTab('RESEARCH')}
-            className={`px-2.5 py-1 rounded text-xs font-bold leading-tight text-left flex items-center space-x-1.5 cursor-pointer transition-colors ${
+            className={`flex-1 py-1 px-1.5 rounded text-[11px] font-bold leading-tight text-center flex items-center justify-center space-x-1 cursor-pointer transition-colors ${
               activeTab === 'RESEARCH'
                 ? 'bg-purple-500 text-white shadow-[0_0_10px_rgba(168,85,247,0.4)]'
                 : 'bg-black text-purple-300 border border-purple-500/40 hover:bg-zinc-900'
             }`}
           >
             <BarChart2 className="w-3.5 h-3.5 shrink-0" />
-            <span>[7: HISTORICAL RESEARCH &amp; BACKTEST]</span>
+            <span className="truncate">[7:RESEARCH]</span>
           </button>
 
           <button
             onClick={() => setActiveTab('AI_AGENT')}
-            className={`px-2.5 py-1 rounded text-xs font-bold leading-tight text-left flex items-center space-x-1.5 cursor-pointer transition-colors ${
+            className={`flex-1 py-1 px-1.5 rounded text-[11px] font-bold leading-tight text-center flex items-center justify-center space-x-1 cursor-pointer transition-colors ${
               activeTab === 'AI_AGENT'
                 ? 'bg-violet-500 text-white shadow-[0_0_10px_rgba(139,92,246,0.5)]'
                 : 'bg-black text-violet-300 border border-violet-500/40 hover:bg-zinc-900'
             }`}
           >
             <BrainCircuit className="w-3.5 h-3.5 shrink-0" />
-            <span>[8: DEEPSEEK AGENT] ({status?.deepSeekAgent?.mode || 'OFF'})</span>
+            <span className="truncate">[8:DEEPSEEK]</span>
           </button>
         </div>
 
-        <div className="flex items-center space-x-2 shrink-0">
+        <div className="flex items-center space-x-2 shrink-0 pl-2">
           {execMode === 'PAPER' && (
             <button
               onClick={onResetPaper}
-              className="px-2.5 py-1 rounded text-[11px] bg-zinc-900 hover:bg-zinc-800 text-amber-300 border border-amber-500/30 cursor-pointer whitespace-nowrap"
+              className="px-2 py-1 rounded text-[10px] bg-zinc-900 hover:bg-zinc-800 text-amber-300 border border-amber-500/30 cursor-pointer whitespace-nowrap"
             >
-              Reset Cont Paper ($200)
+              Reset Paper
             </button>
           )}
           <button
             onClick={onRefresh}
-            className={`px-2.5 py-1 rounded text-[11px] bg-zinc-900 hover:bg-zinc-800 text-amber-400 border flex items-center space-x-1 cursor-pointer transition-all whitespace-nowrap ${
+            className={`px-2 py-1 rounded text-[10px] bg-zinc-900 hover:bg-zinc-800 text-amber-400 border flex items-center space-x-1 cursor-pointer transition-all whitespace-nowrap ${
               rxFlash ? 'border-emerald-400 text-emerald-300' : 'border-amber-500/30'
             }`}
           >
             <RefreshCw className={`w-3 h-3 shrink-0 ${rxFlash ? 'animate-spin text-emerald-400' : ''}`} />
-            <span>Sync ({secSinceSync}s)</span>
+            <span>{secSinceSync}s</span>
           </button>
         </div>
       </nav>
@@ -4189,6 +4170,30 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
             onRefresh={onRefresh}
           />
         )}
+
+        {/* STICKY ACTIVE BOTS DOCK (MOBILE & DESKTOP QUICK ACCESS) */}
+        <div className="sticky bottom-0 z-30 bg-zinc-950/95 border-t border-amber-500/40 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs backdrop-blur-md shadow-[0_-4px_20px_rgba(0,0,0,0.8)]">
+          <div className="flex items-center space-x-2">
+            <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-emerald-500/25 border border-emerald-500/50 text-emerald-300 font-black">
+              <Activity className="w-3.5 h-3.5 animate-pulse" />
+              <span>BOȚI ACTIVI: {runningNativeBotsCount + (status?.btcSignals?.activeBotsCount || 0) + (status?.ethSignals?.activeBotsCount || 0) + (status?.zecSignals?.activeBotsCount || 0) + (status?.topMoverSignals?.activeBotsCount || 0)}</span>
+            </span>
+            <span className="text-zinc-400 text-[11px] hidden sm:inline">
+              Acces instant la panoul de execuție și supraveghere pe OKX EEA.
+            </span>
+          </div>
+
+          <div className="flex items-center space-x-2">
+            <button
+              type="button"
+              onClick={() => setActiveTab('NATIVE_GRID')}
+              className="px-3 py-1 rounded bg-cyan-500 hover:bg-cyan-400 text-black font-black text-xs inline-flex items-center gap-1.5 cursor-pointer shadow-[0_0_10px_rgba(34,211,238,0.4)]"
+            >
+              <Zap className="w-3.5 h-3.5" />
+              <span>Deschide Grile Active (Tab 1)</span>
+            </button>
+          </div>
+        </div>
       </main>
 
       {/* =================================================================== */}
@@ -4633,6 +4638,46 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
           </div>
         </div>
       )}
+
+      {/* =================================================================== */}
+      {/* STICKY BOTTOM ACTIVE BOTS QUICK-DOCK (FINCEPT UX OPTIMIZATION)      */}
+      {/* =================================================================== */}
+      <div className="bg-zinc-950/95 border-t border-amber-500/50 px-3 py-1.5 flex items-center justify-between gap-2 text-xs shrink-0 z-30 shadow-2xl backdrop-blur-md">
+        <div className="flex items-center space-x-2 overflow-x-auto min-w-0">
+          <div className="flex items-center space-x-1 text-emerald-400 font-bold shrink-0">
+            <Activity className="w-3.5 h-3.5 animate-pulse" />
+            <span className="hidden sm:inline">BOȚI ACTIVI:</span>
+            <span>({runningBots.length}):</span>
+          </div>
+          {runningBots.length === 0 ? (
+            <span className="text-zinc-400 text-[11px]">Niciun bot activ momentan în executare.</span>
+          ) : (
+            runningBots.map((b) => (
+              <button
+                key={b.botId}
+                onClick={() => {
+                  setSelectedBotIdForLadder(b.botId);
+                  setActiveTab('LADDER');
+                }}
+                className="px-2 py-0.5 bg-black hover:bg-zinc-900 border border-emerald-500/40 rounded text-[11px] font-bold text-white flex items-center space-x-1 shrink-0 cursor-pointer"
+                title={`Click pentru a vedea treptele pentru ${b.symbol}`}
+              >
+                <span className="text-emerald-400">{b.symbol}</span>
+                <span className={b.totalNetPnlUSDT >= 0 ? 'text-emerald-300' : 'text-rose-400'}>
+                  {b.totalNetPnlUSDT >= 0 ? '+' : ''}${b.totalNetPnlUSDT.toFixed(2)}
+                </span>
+                <span className="text-[9px] text-zinc-400">({b.completedArbitrages} match)</span>
+              </button>
+            ))
+          )}
+        </div>
+        <button
+          onClick={() => setActiveTab('BTC_SIGNALS')}
+          className="px-2.5 py-1 bg-amber-500 hover:bg-amber-400 text-black font-black text-[11px] rounded shrink-0 cursor-pointer shadow"
+        >
+          Panou X-PERP ➔
+        </button>
+      </div>
 
       {/* =================================================================== */}
       {/* 6. MOBILE BOTTOM THUMB-ZONE NAVIGATION BAR (< lg)                   */}
