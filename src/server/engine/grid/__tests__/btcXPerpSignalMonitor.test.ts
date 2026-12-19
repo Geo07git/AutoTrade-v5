@@ -56,8 +56,10 @@ import {
   evaluateVolatilityRegime,
 } from '../xPerpAnalytics';
 import {
+  computeAdaptiveAtrDecimals,
   computeAdaptiveGridDecimals,
   computeAdaptivePriceDecimals,
+  computeAdaptiveStepDecimals,
   extractBaseSymbolFromXPerp,
   formatXPerpDisplayInstrument,
 } from '../../../../shared/xPerpFormat';
@@ -6205,6 +6207,146 @@ test('TOP_MOVER cross-instrument isolation: Principal #1 (STRN) price and signal
     const duringOutage = monitor.getFullStatus().activeBots[0];
     eq(duringOutage.currentPx, 0.1301, 'keeps previous same-instrument GRVT price when GRVT ticker transiently returns null');
     eq(duringOutage.limitStatus, 'INSIDE', 'no false out-of-range alert during transient GRVT ticker gap');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 32. Micro-Priced TOP_MOVER Tokens (e.g. PEPE ~$0.00000417) Precision & Band Calibration
+// ---------------------------------------------------------------------------
+test('Micro-priced TOP_MOVER (PEPE ~$0.00000417): adaptive decimals prevent +331% 1e-6 step inflation, zeroed Fade step, and 1e-4 SL clamp', async () => {
+  const pepePx = 0.00000417;
+  eq(computeAdaptivePriceDecimals(pepePx, 'TOP_MOVER'), 9, 'PEPE uses 9 price decimals (4 sig figs)');
+  eq(computeAdaptiveGridDecimals(pepePx, 'TOP_MOVER'), 9, 'PEPE uses 9 grid bound decimals');
+  eq(computeAdaptiveStepDecimals(pepePx, 'TOP_MOVER'), 10, 'PEPE uses 10 step decimals');
+  eq(computeAdaptiveAtrDecimals(0.000000105, 'TOP_MOVER'), 10, 'PEPE ATR uses 10 decimals instead of rounding to 0');
+
+  const geom = computeDynamicGridRangeForAsset({
+    asset: 'TOP_MOVER',
+    currentPrice: pepePx,
+    direction: 'LONG',
+    botType: 'Long Grid',
+    atr1hUSD: 0.000000105,
+    nearestSupport: null,
+    nearestResistance: null,
+  });
+
+  ok(geom.gridNum >= 20 && geom.gridNum <= 36, `PEPE auto grid count calibrated cleanly (got ${geom.gridNum})`);
+  ok(
+    geom.rangeSpanUSD >= pepePx * 0.10 && geom.rangeSpanUSD <= pepePx * 0.25,
+    `PEPE rangeSpanUSD stays 10%–25% of price (got ${geom.rangeSpanUSD}, ${(geom.rangeSpanUSD / pepePx * 100).toFixed(2)}%)`
+  );
+  ok(geom.maxPx < pepePx * 1.25, `PEPE maxPx stays realistic (<+25% above spot, got ${geom.maxPx})`);
+  ok(geom.minPx > pepePx * 0.85 && geom.minPx < pepePx, `PEPE minPx sits ~4-6% below spot (got ${geom.minPx})`);
+  const stepPct = (geom.gridStepUSD / pepePx) * 100;
+  ok(stepPct >= 0.35 && stepPct <= 1.2, `PEPE grid step ~0.35%–1.2% (got ${stepPct.toFixed(3)}%)`);
+
+  const longCalc = computeDirectionalGridModel({
+    asset: 'TOP_MOVER',
+    botType: 'Long Grid',
+    openPrice: pepePx,
+    rangeSpanUSD: geom.rangeSpanUSD,
+    gridNum: geom.gridNum,
+    minPx: geom.minPx,
+    maxPx: geom.maxPx,
+    marginUSD: 25,
+    leverage: 3,
+    slMarginPct: 8,
+    tpMarginPct: 5,
+  });
+  ok(longCalc, 'directional calculation produced for PEPE');
+  ok((longCalc?.adverseRoomUSD ?? 0) > 0, 'adverseRoomUSD not truncated to 0 by round4');
+  ok((longCalc?.favorableRoomUSD ?? 0) > 0, 'favorableRoomUSD not truncated to 0 by round4');
+  ok((longCalc?.slPriceEffectiveExposure ?? 1) < pepePx, 'PEPE LONG SL price sits below entry (not clamped to 1e-4)');
+  ok((longCalc?.tpPriceEffectiveExposure ?? 0) > pepePx && (longCalc?.tpPriceEffectiveExposure ?? 1) < pepePx * 1.2, 'PEPE LONG TP price sits slightly above entry');
+
+  const fadeGeom = computeDynamicGridRangeForAsset({
+    asset: 'TOP_MOVER',
+    currentPrice: pepePx,
+    direction: 'SHORT',
+    botType: 'Short Grid',
+    atr1hUSD: 0.000000105,
+    nearestSupport: null,
+    nearestResistance: null,
+  });
+  const fadeCalc = computeDirectionalGridModel({
+    asset: 'TOP_MOVER',
+    botType: 'Short Grid',
+    openPrice: pepePx,
+    rangeSpanUSD: fadeGeom.rangeSpanUSD,
+    gridNum: fadeGeom.gridNum,
+    minPx: fadeGeom.minPx,
+    maxPx: fadeGeom.maxPx,
+    marginUSD: 25,
+    leverage: 3,
+    slMarginPct: 8,
+    tpMarginPct: 5,
+  });
+  ok((fadeCalc?.gridStepUSD ?? 0) > 0, 'PEPE Fade SHORT gridStepUSD is strictly positive (never 0.000000)');
+  ok(fadeGeom.maxPx < pepePx * 1.15, `PEPE Fade SHORT maxPx stays realistic (got ${fadeGeom.maxPx})`);
+
+  // Startup recovery: persisted broken 6-decimal PEPE recommendation (0.000002 - 0.000018) heals on reload
+  const dir = makeTempDir();
+  try {
+    const mkPepeBars = (): Kline[] => {
+      const startTs = Date.UTC(2026, 11, 18, 0, 0, 0);
+      return Array.from({ length: 180 }, (_, idx) => {
+        const px = Number((pepePx * (1 + Math.sin(idx / 5) * 0.025)).toFixed(9));
+        return {
+          timestamp: startTs + idx * 3600_000,
+          open: px,
+          high: Number((px * 1.012).toFixed(9)),
+          low: Number((px * 0.988).toFixed(9)),
+          close: px,
+          volume: 500_000_000,
+        };
+      });
+    };
+    const okxPort: BtcReadOnlyOkxPort = {
+      hasCredentials: () => false,
+      isCredentialsPermanentlyFailed: () => false,
+      resolveLiveInstrumentId: async (id) => id || 'PEPE-USD_UM_XPERP-310919',
+      findTopGainerXPerpCandidate: async () => ({
+        instId: 'PEPE-USD_UM_XPERP-310919',
+        baseSymbol: 'PEPE',
+        currentPrice: pepePx,
+        priceChange24hPct: 24.5,
+        turnover24hUSDT: 800_000,
+      }),
+      getKlines: async () => mkPepeBars(),
+      getTickerPrice: async () => pepePx,
+      fetchMarketIntelligenceExtras: async () => ({
+        openInterestUSD: 4_000_000,
+        fundingRatePct: 0.01,
+        nextFundingRatePct: 0.01,
+        orderBookImbalance: 0.1,
+        orderBookDepthUSD: 300_000,
+        spreadBps: 3.5,
+      }),
+      getNativeContractGridBots: async () => [],
+      getNativeContractGridDetails: async () => null,
+    };
+
+    const monitor = new BtcXPerpSignalMonitor(okxPort, { asset: 'TOP_MOVER', dataDir: dir });
+    const rec = await monitor.runMarketAnalysis('MANUAL');
+    eq(rec.baseSymbol, 'PEPE', 'analyzes PEPE');
+    ok(rec.maxPx < pepePx * 1.25, `live PEPE maxPx calibrated realistically (got ${rec.maxPx})`);
+
+    // Inject corrupted legacy 0.000002 - 0.000018 recommendation on disk and reload
+    const stateFile = path.join(dir, 'top_mover_xperp_signals.json');
+    const saved = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+    saved.activeRecommendation.minPx = 0.000002;
+    saved.activeRecommendation.maxPx = 0.000018;
+    saved.activeRecommendation.rangeSpanUSD = 0.000016;
+    saved.activeRecommendation.gridStepUSD = 0.000001;
+    saved.activeRecommendation.gridNum = 16;
+    fs.writeFileSync(stateFile, JSON.stringify(saved), 'utf8');
+
+    const healedMonitor = new BtcXPerpSignalMonitor(okxPort, { asset: 'TOP_MOVER', dataDir: dir });
+    const healedRec = healedMonitor.getFullStatus().activeRecommendation!;
+    ok(healedRec.maxPx < pepePx * 1.25, `startup recovery heals corrupted maxPx 0.000018 -> ${healedRec.maxPx}`);
+    ok(healedRec.rangeSpanUSD < pepePx * 0.30, `startup recovery heals corrupted span 0.000016 -> ${healedRec.rangeSpanUSD}`);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

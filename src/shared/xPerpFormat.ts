@@ -22,16 +22,17 @@ export function computeAdaptivePriceDecimals(price: number, asset?: XPerpAssetKe
     if (!Number.isFinite(price) || price <= 0) return 2;
     if (price >= 1) return 2;
     if (price >= 0.05) return 4;
-    return 5;
+    if (price >= 0.005) return 5;
+    return Math.min(12, Math.max(6, -Math.floor(Math.log10(price)) + 3));
   }
-  // TOP_MOVER or generic dynamic price precision
+  // TOP_MOVER or generic dynamic price precision (4+ sig digits for micro-priced meme coins)
   if (!Number.isFinite(price) || price <= 0) return 4;
   if (price >= 1000) return 1;
   if (price >= 10) return 2;
   if (price >= 1) return 3;
   if (price >= 0.05) return 4;
   if (price >= 0.005) return 5;
-  return 6;
+  return Math.min(12, Math.max(6, -Math.floor(Math.log10(price)) + 3));
 }
 
 export function computeAdaptiveGridDecimals(price: number, asset?: XPerpAssetKey): number {
@@ -42,7 +43,8 @@ export function computeAdaptiveGridDecimals(price: number, asset?: XPerpAssetKey
     if (price >= 200) return 1;
     if (price >= 10) return 2;
     if (price >= 1) return 3;
-    return 4;
+    if (price >= 0.005) return 4;
+    return Math.min(12, Math.max(6, -Math.floor(Math.log10(price)) + 3));
   }
   if (!Number.isFinite(price) || price <= 0) return 4;
   if (price >= 1000) return 0;
@@ -51,13 +53,16 @@ export function computeAdaptiveGridDecimals(price: number, asset?: XPerpAssetKey
   if (price >= 1) return 3;
   if (price >= 0.05) return 4;
   if (price >= 0.005) return 5;
-  return 6;
+  return Math.min(12, Math.max(6, -Math.floor(Math.log10(price)) + 3));
 }
 
 export function computeAdaptiveStepDecimals(price: number, asset?: XPerpAssetKey): number {
   if (asset === 'BTC') return 0;
   if (asset === 'ETH' || asset === 'ZEC') {
-    if (asset === 'ZEC' && Number.isFinite(price) && price > 0 && price < 1) return 4;
+    if (asset === 'ZEC' && Number.isFinite(price) && price > 0 && price < 1) {
+      if (price >= 0.005) return 4;
+      return Math.min(13, Math.max(7, -Math.floor(Math.log10(price)) + 4));
+    }
     return 2;
   }
   if (!Number.isFinite(price) || price <= 0) return 5;
@@ -65,7 +70,8 @@ export function computeAdaptiveStepDecimals(price: number, asset?: XPerpAssetKey
   if (price >= 10) return 2;
   if (price >= 1) return 4;
   if (price >= 0.05) return 5;
-  return 6;
+  if (price >= 0.005) return 6;
+  return Math.min(13, Math.max(7, -Math.floor(Math.log10(price)) + 4));
 }
 
 export function computeAdaptiveAtrDecimals(atrUsd: number, asset?: XPerpAssetKey): number {
@@ -75,5 +81,5 @@ export function computeAdaptiveAtrDecimals(atrUsd: number, asset?: XPerpAssetKey
   if (atrUsd >= 0.5) return 3;
   if (atrUsd >= 0.05) return 4;
   if (atrUsd >= 0.005) return 5;
-  return 6;
+  return Math.min(12, Math.max(6, -Math.floor(Math.log10(atrUsd)) + 3));
 }

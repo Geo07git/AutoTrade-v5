@@ -458,7 +458,7 @@ export function computeSlStressTest(params: {
     atr15mPct,
   } = params;
 
-  const safePx = Math.max(1e-6, currentPrice);
+  const safePx = Math.max(1e-12, currentPrice);
   const safeMargin = Math.max(5, marginUSD || 25);
   const safeLev = Math.max(1, Math.min(20, leverage || 3));
   const notionalUSD = safeMargin * safeLev;
@@ -601,7 +601,7 @@ export function computePreTradeUnitEconomics(params: {
     botType,
   } = params;
 
-  const safePx = Math.max(1e-6, currentPrice);
+  const safePx = Math.max(1e-12, currentPrice);
   const safeGrids = Math.max(2, gridNum || 10);
   const safeMargin = Math.max(5, marginUSD || 25);
   const safeLev = Math.max(1, leverage || 3);
@@ -724,9 +724,9 @@ export function computeDirectionalGridModel(params: {
   const roundPx = (v: number): number => parseFloat(v.toFixed(pxDec));
   const roundGrid = (v: number): number => parseFloat(v.toFixed(gridDec));
 
-  const safeOpen = Math.max(1e-6, openPrice);
+  const safeOpen = Math.max(1e-12, openPrice);
   const safeGridNum = Math.max(2, Math.round(gridNum || 10));
-  const safeSpan = Math.max(1e-6, rangeSpanUSD);
+  const safeSpan = Math.max(1e-12, rangeSpanUSD);
   const safeAdversePct = Math.max(0.05, adverseBandOffsetPct);
   const safeTrailingPct = Math.max(safeAdversePct, adverseTrailingTriggerPct);
   const extGrids = Math.max(1, Math.round(favorableExtensionGrids));
@@ -782,22 +782,24 @@ export function computeDirectionalGridModel(params: {
   const gridStepPct = round4((gridStepUSD / safeOpen) * 100);
 
   const adverseLimitPx = direction === 'SHORT' ? maxPx : minPx;
+  const roomPrecision = Math.max(4, gridDec);
+  const roundRoom = (v: number): number => parseFloat(v.toFixed(roomPrecision));
   const adverseRoomUSD =
     direction === 'SHORT'
-      ? round4(Math.max(0, maxPx - safeOpen))
-      : round4(Math.max(0, safeOpen - minPx));
+      ? roundRoom(Math.max(0, maxPx - safeOpen))
+      : roundRoom(Math.max(0, safeOpen - minPx));
   const favorableRoomUSD =
     direction === 'SHORT'
-      ? round4(Math.max(0, safeOpen - minPx))
-      : round4(Math.max(0, maxPx - safeOpen));
+      ? roundRoom(Math.max(0, safeOpen - minPx))
+      : roundRoom(Math.max(0, maxPx - safeOpen));
   const adverseOffsetCapped =
     Math.abs(adverseRoomUSD - nominalAdverseOffsetUSD) >
     Math.max(Math.pow(10, -gridDec) * 1.5, actualSpan * 0.02);
   const effectiveAdverseOffsetPct = round3((adverseRoomUSD / safeOpen) * 100);
   const favorableRoomPctOfBand = round2((favorableRoomUSD / actualSpan) * 100);
   const adverseRoomPctOfBand = round2((adverseRoomUSD / actualSpan) * 100);
-  const favorableGridsApprox = round2(favorableRoomUSD / Math.max(1e-6, gridStepUSD));
-  const adverseGridsApprox = round2(adverseRoomUSD / Math.max(1e-6, gridStepUSD));
+  const favorableGridsApprox = round2(favorableRoomUSD / Math.max(1e-12, gridStepUSD));
+  const adverseGridsApprox = round2(adverseRoomUSD / Math.max(1e-12, gridStepUSD));
 
   const favorableExtensionUSD = parseFloat((gridStepUSD * extGrids).toFixed(stepDec));
 
@@ -886,17 +888,18 @@ export function computeDirectionalGridModel(params: {
   const adverseDirMult = direction === 'SHORT' ? 1 : -1;
   const favorableDirMult = direction === 'SHORT' ? -1 : 1;
 
+  const minPxFloor = Math.pow(10, -pxDec);
   const slPriceFullNotional = roundPx(
-    Math.max(1e-4, safeOpen * (1 + adverseDirMult * (slMovePctFullNotional / 100)))
+    Math.max(minPxFloor, safeOpen * (1 + adverseDirMult * (slMovePctFullNotional / 100)))
   );
   const slPriceEffectiveExposure = roundPx(
-    Math.max(1e-4, safeOpen * (1 + adverseDirMult * (slMovePctEffectiveExposure / 100)))
+    Math.max(minPxFloor, safeOpen * (1 + adverseDirMult * (slMovePctEffectiveExposure / 100)))
   );
   const tpPriceFullNotional = roundPx(
-    Math.max(1e-4, safeOpen * (1 + favorableDirMult * (tpMovePctFullNotional / 100)))
+    Math.max(minPxFloor, safeOpen * (1 + favorableDirMult * (tpMovePctFullNotional / 100)))
   );
   const tpPriceEffectiveExposure = roundPx(
-    Math.max(1e-4, safeOpen * (1 + favorableDirMult * (tpMovePctEffectiveExposure / 100)))
+    Math.max(minPxFloor, safeOpen * (1 + favorableDirMult * (tpMovePctEffectiveExposure / 100)))
   );
 
   const nominalRiskRewardRatio = round2(safeTpPct / safeSlPct);

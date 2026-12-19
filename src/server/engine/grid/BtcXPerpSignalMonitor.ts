@@ -1389,7 +1389,7 @@ function computeLegacyNeutralGridRangeForAsset(params: {
     rangeSpanUSD,
     decimals,
   } = params;
-  const safePrice = Math.max(1e-6, currentPrice);
+  const safePrice = Math.max(1e-12, currentPrice);
   const volShift = Math.min(0.08, Math.max(0, (atr1hUSD / safePrice) * 3));
   const belowRatio = direction === 'LONG' ? 0.36 + volShift * 0.4 : 0.64 - volShift * 0.4;
 
@@ -1524,7 +1524,7 @@ export function computeOptimalXPerpSizing(params: {
     ctVal,
     ctMult,
   } = params;
-  const safePrice = Math.max(1e-6, currentPrice);
+  const safePrice = Math.max(1e-12, currentPrice);
   const safeGrids = Math.max(2, gridNum || BTC_GRID_COUNT);
   const gridStepPct = parseFloat(((gridStepUSD / safePrice) * 100).toFixed(3));
   const safeCtMult = ctMult && Number.isFinite(ctMult) && ctMult > 0 ? ctMult : 1;
@@ -1641,7 +1641,7 @@ export function computeDynamicGridRangeForAsset(params: {
     };
   }
 
-  const safePrice = Math.max(1e-6, currentPrice);
+  const safePrice = Math.max(1e-12, currentPrice);
   const gridDec = computeAdaptiveGridDecimals(safePrice, asset);
   const stepDec = computeAdaptiveStepDecimals(safePrice, asset);
 
@@ -1686,7 +1686,7 @@ export function computeDynamicGridRangeForAsset(params: {
     } else if (safePrice >= 0.005) {
       rangeSpanUSD = Math.max(0.0001, parseFloat(rawSpan.toFixed(5)));
     } else {
-      rangeSpanUSD = Math.max(0.00001, parseFloat(rawSpan.toFixed(6)));
+      rangeSpanUSD = Math.max(Math.pow(10, -gridDec), parseFloat(rawSpan.toFixed(gridDec)));
     }
     if (preferred !== null) {
       gridNum = preferred;
@@ -2794,6 +2794,18 @@ export class BtcXPerpSignalMonitor {
     }
     this.stateFile = path.join(dataDir, this.assetSpec.stateFileName);
     this.state = this.loadState();
+    if (
+      this.assetSpec.asset === 'TOP_MOVER' &&
+      this.state.activeRecommendation &&
+      this.state.activeRecommendation.currentPrice > 0 &&
+      this.state.activeRecommendation.rangeSpanUSD > this.state.activeRecommendation.currentPrice * 0.45
+    ) {
+      this.reapplyConfigOverridesToActiveRecommendation(
+        sanitizePreferredGridNum(this.state.config.preferredGridNum),
+        sanitizePreferredDirectionMode(this.state.config.preferredDirectionMode)
+      );
+      this.saveState();
+    }
   }
 
   private getDisplayInstrument(instId?: string): string {
@@ -3122,7 +3134,7 @@ export class BtcXPerpSignalMonitor {
     const rec = this.state.activeRecommendation;
     if (!rec) return;
 
-    const safePrice = Math.max(1e-6, rec.currentPrice);
+    const safePrice = Math.max(1e-12, rec.currentPrice);
     const pxDec = this.getPriceDecimals(safePrice);
     const gridDec = this.getGridDecimals(safePrice);
     const stepDec = this.getStepDecimals(safePrice);
@@ -3179,7 +3191,12 @@ export class BtcXPerpSignalMonitor {
     let nextGridNum: number;
     let nextGridStepUSD: number;
 
-    if (directionOrTypeChanged) {
+    const abnormalPersistedSpan =
+      this.assetSpec.asset === 'TOP_MOVER' &&
+      safePrice > 0 &&
+      (rec.rangeSpanUSD > safePrice * 0.45 || rec.rangeSpanUSD <= 0);
+
+    if (directionOrTypeChanged || abnormalPersistedSpan) {
       const nextGeom = computeDynamicGridRangeForAsset({
         asset: this.assetSpec.asset,
         currentPrice: safePrice,
