@@ -14,6 +14,7 @@ import {
   GridSpacingType,
   ExchangePlatformId,
 } from '../shared/types';
+import { buildExternalNativeSymbolFromXPerpParams } from '../shared/xPerpFormat';
 import {
   Terminal,
   Activity,
@@ -503,6 +504,12 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
     gridNum?: number;
     runType?: '1' | '2';
     lever?: number;
+    botDirection?: 'neutral' | 'long' | 'short';
+    sz?: number;
+    stopLossPct?: number;
+    takeProfitPct?: number;
+    stopOnRangeBreakout?: boolean;
+    source?: 'XPERP_TAB' | 'RESEARCH';
   } | null>(null);
 
   // Kill Switch Confirmation Modal state (prevents accidental trigger)
@@ -4095,6 +4102,14 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
             controlToken={controlToken}
             onNotify={(banner) => setLocalBanner(banner)}
             onRefreshParent={onRefresh}
+            onSendToBuilder={(params) => {
+              setExternalNativeSymbol(buildExternalNativeSymbolFromXPerpParams(params));
+              setActiveTab('NATIVE_GRID');
+              setLocalBanner({
+                type: 'info',
+                text: `Parametrii (${params.chosenBotType} · ${params.botDirection.toUpperCase()}) pentru ${params.instId} (${params.minPx} - ${params.maxPx}, ${params.gridNum} grile, $${params.marginUSDT} @ ${params.lever}x) au fost transferați în builder (RAMURA 1).`,
+              });
+            }}
             btcSummary={status?.btcSignals}
             ethSummary={status?.ethSignals}
             zecSummary={status?.zecSignals}
@@ -4149,6 +4164,7 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
                 gridNum: params.gridNum,
                 runType: params.runType,
                 lever: params.lever,
+                source: 'RESEARCH',
                 ts: Date.now(),
               });
               setActiveTab('NATIVE_GRID');

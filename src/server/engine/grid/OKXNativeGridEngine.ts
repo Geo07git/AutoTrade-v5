@@ -929,6 +929,8 @@ export class OKXNativeGridEngine {
     stopTypeOnRisk?: '1' | '2';
     stopOnRangeBreakout?: boolean;
     stopOnTrendInvalidation?: boolean;
+    botDirection?: 'neutral' | 'long' | 'short';
+    direction?: 'neutral' | 'long' | 'short';
     environment?: 'LIVE';
     explicitLiveConfirm?: boolean;
     killSwitchEngaged?: boolean;
@@ -1069,6 +1071,12 @@ export class OKXNativeGridEngine {
         params.stopOnTrendInvalidation !== undefined
           ? Boolean(params.stopOnTrendInvalidation)
           : cfg.stopOnTrendInvalidation,
+      direction:
+        params.botDirection === 'long' || params.direction === 'long'
+          ? ('long' as const)
+          : params.botDirection === 'short' || params.direction === 'short'
+          ? ('short' as const)
+          : ('neutral' as const),
     };
 
     // Hand the validated geometry to the limit-order engine. `success: false` is deliberate and
@@ -1513,7 +1521,8 @@ export class OKXNativeGridEngine {
             algoId: algoIdStr,
             instId: String(r.instId),
             algoOrdType: 'contract_grid',
-            direction: 'neutral',
+            direction:
+              r.direction === 'long' ? 'long' : r.direction === 'short' ? 'short' : 'neutral',
             environment: 'LIVE',
             state: isStopped ? 'stopped' : 'running',
             minPx: parseFloat(r.minPx || '0') || 0,

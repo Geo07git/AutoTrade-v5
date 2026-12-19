@@ -13,6 +13,7 @@ import { spawn } from 'child_process';
 import cors from 'cors';
 import crypto from 'crypto';
 import { tradeBot } from './src/server/pipeline/TradeBot';
+import { handleXPerpBuilderParamsRequest } from './src/server/pipeline/xPerpBuilderParamsRoute';
 import { telegramService } from './src/server/telegram/TelegramService';
 import { flushAllStores } from './src/server/store';
 import { repoUpdate } from './src/server/repo/RepoUpdateService';
@@ -2464,6 +2465,18 @@ async function startServer() {
       res.status(500).json({
         success: false,
         error: err?.message || 'Eroare la execuția LIVE din modulul BTC/ETH/ZEC',
+      });
+    }
+  });
+
+  app.post('/api/bot/btc-signals/builder-params', requireControlAuth, (req, res) => {
+    try {
+      const out = handleXPerpBuilderParamsRequest(req.body, tradeBot);
+      return res.status(out.statusCode).json(out.body);
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || 'Eroare la calculul parametrilor pentru builder.',
       });
     }
   });

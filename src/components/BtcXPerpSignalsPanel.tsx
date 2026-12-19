@@ -66,10 +66,28 @@ import {
 } from '../shared/xPerpFormat';
 import { computeInventoryRisk } from '../server/engine/grid/gridRiskGeometry';
 
+export interface XPerpBuilderParams {
+  asset?: XPerpAssetKey;
+  instId: string;
+  minPx: number;
+  maxPx: number;
+  gridNum: number;
+  runType: '1' | '2';
+  lever: number;
+  marginUSDT: number;
+  botDirection: 'neutral' | 'long' | 'short';
+  chosenBotType: string;
+  stopLossPct: number;
+  takeProfitPct: number;
+  stopOnRangeBreakout: boolean;
+  warnings: string[];
+}
+
 interface BtcXPerpSignalsPanelProps {
   controlToken: string;
   onNotify: (banner: { type: 'success' | 'error' | 'info'; text: string }) => void;
   onRefreshParent?: () => void;
+  onSendToBuilder?: (params: XPerpBuilderParams) => void;
   btcSummary?: BtcSignalsStatusSummary | null;
   ethSummary?: BtcSignalsStatusSummary | null;
   zecSummary?: BtcSignalsStatusSummary | null;
@@ -230,6 +248,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
   controlToken,
   onNotify,
   onRefreshParent,
+  onSendToBuilder,
   btcSummary,
   ethSummary,
   zecSummary,
@@ -264,6 +283,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
   const [isAnalyzingNow, setIsAnalyzingNow] = useState<boolean>(false);
   const [isAnalyzingAll, setIsAnalyzingAll] = useState<boolean>(false);
   const [isExecutingLive, setIsExecutingLive] = useState<boolean>(false);
+  const [sendingBuilderAsset, setSendingBuilderAsset] = useState<XPerpAssetKey | null>(null);
   const [liveConfirmTarget, setLiveConfirmTarget] = useState<XPerpAssetKey | null>(null);
   const [liveMarginInput, setLiveMarginInput] = useState<string>('25');
   const [liveLeverageInput, setLiveLeverageInput] = useState<string>('3');
@@ -585,6 +605,64 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
       onNotify({ type: 'error', text: err?.message || 'Eroare de rețea la execuția LIVE.' });
     } finally {
       setIsExecutingLive(false);
+    }
+  };
+
+  const handleSendToBuilder = async (targetAsset: XPerpAssetKey) => {
+    setSendingBuilderAsset(targetAsset);
+    try {
+      const parsedGridInput = Number(gridNumInput);
+      const customGridNum =
+        targetAsset === selectedAsset &&
+        gridNumInput.trim() !== '' &&
+        Number.isFinite(parsedGridInput) &&
+        parsedGridInput >= 2 &&
+        parsedGridInput <= 120
+          ? Math.round(parsedGridInput)
+          : statusByAsset[targetAsset]?.config?.preferredGridNum ?? undefined;
+
+      const parsedMargin =
+        targetAsset === selectedAsset ? Number(liveMarginInput) : Number(rpiConfig?.liveMarginUSDT);
+      const parsedLeverage =
+        targetAsset === selectedAsset ? Number(liveLeverageInput) : Number(rpiConfig?.liveLeverage);
+
+      const res = await fetch('/api/bot/btc-signals/builder-params', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-bot-token': controlToken,
+        },
+        body: JSON.stringify({
+          asset: targetAsset,
+          ...(Number.isFinite(parsedMargin) && parsedMargin >= 5 ? { marginUSDT: parsedMargin } : {}),
+          ...(Number.isFinite(parsedLeverage) && parsedLeverage >= 1
+            ? { leverage: Math.round(parsedLeverage) }
+            : {}),
+          ...(customGridNum ? { gridNum: customGridNum } : {}),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.success || !data?.instId) {
+        onNotify({
+          type: 'error',
+          text: data?.error || `Nu s-au putut calcula parametrii pentru builder (${targetAsset}).`,
+        });
+        return;
+      }
+      if (Array.isArray(data.warnings) && data.warnings.length > 0) {
+        onNotify({
+          type: 'info',
+          text: `Avertismente (${data.instId}): ${data.warnings.join(' | ')}`,
+        });
+      }
+      onSendToBuilder?.(data as XPerpBuilderParams);
+    } catch (err: any) {
+      onNotify({
+        type: 'error',
+        text: err?.message || 'Eroare de rețea la pregătirea parametrilor pentru builder.',
+      });
+    } finally {
+      setSendingBuilderAsset(null);
     }
   };
 
@@ -1396,6 +1474,16 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                           className="px-2 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 font-semibold text-[11px] cursor-pointer"
                         >
                           Selectează
+                        </button>
+                        <button
+                          type="button"
+                          disabled={sendingBuilderAsset !== null}
+                          onClick={() => void handleSendToBuilder(row.asset)}
+                          title={`Trimite parametrii ${row.asset} (${row.recommendedBotType}) în builder-ul AUTO-LIMIT fără a lansa`}
+                          className="px-2 py-1 rounded bg-indigo-500/20 hover:bg-indigo-500/35 disabled:opacity-40 border border-indigo-400/50 text-indigo-200 font-bold text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Sliders className="w-3 h-3" />
+                          <span>{sendingBuilderAsset === row.asset ? '...' : 'Trimite în builder'}</span>
                         </button>
                         {liveConfirmTarget === row.asset ? (
                           <div className="inline-flex items-center gap-1">
@@ -3923,6 +4011,17 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                 >
                   <Copy className="w-3.5 h-3.5" />
                   <span>{copiedParams ? 'Copiat!' : 'Copiază parametri'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={!rec || sendingBuilderAsset !== null}
+                  onClick={() => void handleSendToBuilder(selectedAsset)}
+                  title="Transferă parametrii calculați în builder-ul AUTO-LIMIT (RAMURA 1) fără să lanseze nimic"
+                  className="px-3 py-1.5 rounded bg-indigo-500/20 hover:bg-indigo-500/35 disabled:opacity-40 border border-indigo-400/60 text-indigo-200 font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <Sliders className="w-3.5 h-3.5" />
+                  <span>{sendingBuilderAsset === selectedAsset ? 'Se încarcă...' : 'Trimite în builder'}</span>
                 </button>
 
                 {liveConfirmTarget === selectedAsset ? (

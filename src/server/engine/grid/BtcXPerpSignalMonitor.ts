@@ -4023,6 +4023,7 @@ export class BtcXPerpSignalMonitor {
     }
     const algoId = String(raw?.algoId || '');
     if (algoId) {
+      if (algoId.toLowerCase().startsWith('grid')) return true;
       if (this.state.activeBots.some((b) => b.algoId === algoId)) return true;
       if (this.state.recentClosedBots.some((b) => b.algoId === algoId)) return true;
       if ((this.state.attributionArchive || []).some((r) => r.algoId === algoId)) return true;
@@ -5930,6 +5931,16 @@ export class BtcXPerpSignalMonitor {
   }
 
   private async closeBotViaControlPort(bot: BtcMonitoredBot): Promise<{ ok: boolean; error?: string }> {
+    if (bot.algoId.toLowerCase().startsWith('grid') && this.onStopBotViaTradeBot) {
+      const stopped = await this.onStopBotViaTradeBot(
+        bot.algoId,
+        '1',
+        'Închis automat/manual din monitorul X-PERP',
+        bot.instId
+      );
+      if (stopped.success) return { ok: true };
+      return { ok: false, error: stopped.error || 'Oprirea botului AUTO-LIMIT a eșuat.' };
+    }
     if (!this.trailingControlPort) {
       return { ok: false, error: 'Control OKX indisponibil în modul read-only.' };
     }
@@ -6736,6 +6747,30 @@ export class BtcXPerpSignalMonitor {
 
     if (params.action === 'stop') {
       const stopType: '1' | '2' = params.stopType === '2' ? '2' : '1';
+      if (bot.algoId.toLowerCase().startsWith('grid') && this.onStopBotViaTradeBot) {
+        const stopRes = await this.onStopBotViaTradeBot(
+          bot.algoId,
+          stopType,
+          `Oprit manual din monitorul X-PERP (${stopType === '1' ? 'cu închidere poziție' : 'poziție păstrată'}).`,
+          bot.instId
+        );
+        if (!stopRes.success) {
+          return {
+            success: false,
+            error: stopRes.error || 'Oprirea botului AUTO-LIMIT a eșuat.',
+          };
+        }
+        this.onAuditEvent?.(
+          'GRID_RISK_TRIGGERED',
+          `[Control ${shortAsset}] Bot #${bot.algoId} oprit manual (${stopType === '1' ? 'cu închidere poziție' : 'poziție păstrată'}).`,
+          { algoId: bot.algoId, stopType }
+        );
+        await this.syncMonitoredBots();
+        return {
+          success: true,
+          message: `Bot #${bot.algoId} oprit cu succes (${stopType === '1' ? 'poziție închisă' : 'poziție păstrată'}).`,
+        };
+      }
       let ok = false;
       let errStr = '';
       try {

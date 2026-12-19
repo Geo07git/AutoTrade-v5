@@ -83,3 +83,92 @@ export function computeAdaptiveAtrDecimals(atrUsd: number, asset?: XPerpAssetKey
   if (atrUsd >= 0.005) return 5;
   return Math.min(12, Math.max(6, -Math.floor(Math.log10(atrUsd)) + 3));
 }
+
+export type XPerpBotDirection = 'neutral' | 'long' | 'short';
+
+export function mapBotTypeToDirection(chosenBotType?: string | null): XPerpBotDirection {
+  const normalized = String(chosenBotType || '').trim().toLowerCase();
+  if (normalized === 'long grid' || normalized === 'long') return 'long';
+  if (normalized === 'short grid' || normalized === 'short') return 'short';
+  return 'neutral';
+}
+
+export function roundBuilderTriggerPrice(px: number): number {
+  if (!Number.isFinite(px) || px <= 0) return 0;
+  const dec = px < 0.0001 ? 10 : px < 0.01 ? 8 : 6;
+  return parseFloat(px.toFixed(dec));
+}
+
+export function computeBuilderSlTpTriggerPrices(params: {
+  direction?: XPerpBotDirection;
+  minPx: number;
+  maxPx: number;
+  lever: number;
+  stopLossPct: number;
+  takeProfitPct: number;
+}): { slTriggerPx?: number; tpTriggerPx?: number } {
+  const minPx = Number(params.minPx) || 0;
+  const maxPx = Number(params.maxPx) || 0;
+  const effLever = Math.max(1, Number(params.lever) || 1);
+  const slPct = Math.max(0, Number(params.stopLossPct) || 8);
+  const tpPct = Math.max(0, Number(params.takeProfitPct) || 15);
+  const dir: XPerpBotDirection =
+    params.direction === 'long' || params.direction === 'short' ? params.direction : 'neutral';
+
+  if (dir === 'short') {
+    const slTriggerPx =
+      maxPx > 0 ? roundBuilderTriggerPrice(maxPx * (1 + slPct / 100 / effLever)) : undefined;
+    const tpTriggerPx =
+      minPx > 0
+        ? roundBuilderTriggerPrice(Math.max(0, minPx * (1 - tpPct / 100 / effLever)))
+        : undefined;
+    return { slTriggerPx, tpTriggerPx };
+  }
+
+  const slTriggerPx =
+    minPx > 0
+      ? roundBuilderTriggerPrice(Math.max(0, minPx * (1 - slPct / 100 / effLever)))
+      : undefined;
+  const tpTriggerPx =
+    maxPx > 0 ? roundBuilderTriggerPrice(maxPx * (1 + tpPct / 100 / effLever)) : undefined;
+  return { slTriggerPx, tpTriggerPx };
+}
+
+export interface XPerpBuilderTransferPayload {
+  instId: string;
+  minPx: number;
+  maxPx: number;
+  gridNum: number;
+  runType: '1' | '2';
+  lever: number;
+  marginUSDT: number;
+  botDirection: XPerpBotDirection;
+  chosenBotType: string;
+  stopLossPct: number;
+  takeProfitPct: number;
+  stopOnRangeBreakout: boolean;
+  warnings?: string[];
+}
+
+export function buildExternalNativeSymbolFromXPerpParams(
+  params: XPerpBuilderTransferPayload,
+  ts: number = Date.now()
+) {
+  return {
+    instId: params.instId,
+    minPx: params.minPx,
+    maxPx: params.maxPx,
+    gridNum: params.gridNum,
+    runType: params.runType,
+    lever: params.lever,
+    botDirection: params.botDirection,
+    sz: params.marginUSDT,
+    stopLossPct: params.stopLossPct,
+    takeProfitPct: params.takeProfitPct,
+    stopOnRangeBreakout: params.stopOnRangeBreakout,
+    source: 'XPERP_TAB' as const,
+    ts,
+  };
+}
+
+

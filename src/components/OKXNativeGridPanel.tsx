@@ -12,6 +12,10 @@ import {
 } from '../shared/types';
 import { formatPrice } from '../shared/formatters';
 import {
+  computeBuilderSlTpTriggerPrices,
+  type XPerpBotDirection,
+} from '../shared/xPerpFormat';
+import {
   Activity,
   AlertTriangle,
   CheckCircle2,
@@ -46,6 +50,12 @@ interface OKXNativeGridPanelProps {
     gridNum?: number;
     runType?: '1' | '2';
     lever?: number;
+    botDirection?: XPerpBotDirection;
+    sz?: number;
+    stopLossPct?: number;
+    takeProfitPct?: number;
+    stopOnRangeBreakout?: boolean;
+    source?: 'XPERP_TAB' | 'RESEARCH';
   } | null;
 }
 
@@ -106,6 +116,8 @@ export const OKXNativeGridPanel: React.FC<OKXNativeGridPanelProps> = ({
   const [maxPx, setMaxPx] = useState<number>(opportunities[0]?.maxPx || 0);
   const [gridNum, setGridNum] = useState<number>(opportunities[0]?.gridNum || 10);
   const [runType, setRunType] = useState<'1' | '2'>(opportunities[0]?.runType || '1');
+  const [botDirection, setBotDirection] = useState<XPerpBotDirection>('neutral');
+  const [fromXPerpTab, setFromXPerpTab] = useState<boolean>(false);
   const [lever, setLever] = useState<number>(opportunities[0]?.lever || 3);
   const [sz, setSz] = useState<number>(
     Math.max(
@@ -255,15 +267,17 @@ export const OKXNativeGridPanel: React.FC<OKXNativeGridPanelProps> = ({
       setMaxLeverage(autopilot.maxLeverage);
       setDefaultRunType(autopilot.defaultRunType);
       setDefaultStopType(autopilot.defaultStopType);
-      setStopLossPct(autopilot.stopLossPct);
-      setTakeProfitPct(autopilot.takeProfitPct);
-      setStopOnBreakout(Boolean(autopilot.stopOnRangeBreakout));
+      if (externalSelectedSymbol?.source !== 'XPERP_TAB') {
+        setStopLossPct(autopilot.stopLossPct);
+        setTakeProfitPct(autopilot.takeProfitPct);
+        setStopOnBreakout(Boolean(autopilot.stopOnRangeBreakout));
+        setSz((prev) => Math.max(5, hydratedBudget, Number(prev) || 0));
+      }
       setStopOnTrendInvalidation(Boolean(autopilot.stopOnTrendInvalidation));
       if (autopilot.defaultRangeVariant) {
         setDefaultRangeVariant(autopilot.defaultRangeVariant);
         setBuilderVariant(autopilot.defaultRangeVariant);
       }
-      setSz((prev) => Math.max(5, hydratedBudget, Number(prev) || 0));
     }
   }, [autopilot]);
 
@@ -585,6 +599,8 @@ export const OKXNativeGridPanel: React.FC<OKXNativeGridPanelProps> = ({
     setMaxPx(v.maxPx);
     setGridNum(v.gridNum);
     setRunType(opp.runType);
+    setBotDirection('neutral');
+    setFromXPerpTab(false);
     setLever(v.lever);
     setSz(targetInvestUSDT);
     setMinInvCheck({
@@ -656,6 +672,7 @@ export const OKXNativeGridPanel: React.FC<OKXNativeGridPanelProps> = ({
   useEffect(() => {
     if (externalSelectedSymbol?.instId) {
       if (externalSelectedSymbol.minPx && externalSelectedSymbol.maxPx) {
+        hasHydratedBuilder.current = true;
         setInstId(externalSelectedSymbol.instId);
         setManualSelectedInstId(externalSelectedSymbol.instId);
         setMinPx(externalSelectedSymbol.minPx);
@@ -663,26 +680,63 @@ export const OKXNativeGridPanel: React.FC<OKXNativeGridPanelProps> = ({
         if (externalSelectedSymbol.gridNum) setGridNum(externalSelectedSymbol.gridNum);
         if (externalSelectedSymbol.runType) setRunType(externalSelectedSymbol.runType);
         if (externalSelectedSymbol.lever) setLever(externalSelectedSymbol.lever);
+        setBotDirection(externalSelectedSymbol.botDirection || 'neutral');
+        if (
+          externalSelectedSymbol.sz !== undefined &&
+          Number.isFinite(Number(externalSelectedSymbol.sz)) &&
+          Number(externalSelectedSymbol.sz) >= 5
+        ) {
+          setSz(parseFloat(Number(externalSelectedSymbol.sz).toFixed(2)));
+        }
+        if (
+          externalSelectedSymbol.stopLossPct !== undefined &&
+          Number.isFinite(Number(externalSelectedSymbol.stopLossPct)) &&
+          Number(externalSelectedSymbol.stopLossPct) > 0
+        ) {
+          setStopLossPct(Number(externalSelectedSymbol.stopLossPct));
+        }
+        if (
+          externalSelectedSymbol.takeProfitPct !== undefined &&
+          Number.isFinite(Number(externalSelectedSymbol.takeProfitPct)) &&
+          Number(externalSelectedSymbol.takeProfitPct) > 0
+        ) {
+          setTakeProfitPct(Number(externalSelectedSymbol.takeProfitPct));
+        }
+        if (externalSelectedSymbol.stopOnRangeBreakout !== undefined) {
+          setStopOnBreakout(Boolean(externalSelectedSymbol.stopOnRangeBreakout));
+        }
+        const isFromXPerp = externalSelectedSymbol.source === 'XPERP_TAB';
+        setFromXPerpTab(isFromXPerp);
         if (builderSectionRef.current) {
           builderSectionRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
         }
         onNotify({
           type: 'success',
-          text: `Parametrii din Historical Research au fost aplicați în RAMURA 1 pentru ${externalSelectedSymbol.instId} (${externalSelectedSymbol.minPx} - ${externalSelectedSymbol.maxPx}, ${externalSelectedSymbol.gridNum} grile).`,
+          text: isFromXPerp
+            ? `Parametrii din tab X-PERP (${(externalSelectedSymbol.botDirection || 'neutral').toUpperCase()}) au fost aplicați în RAMURA 1 pentru ${externalSelectedSymbol.instId} (${externalSelectedSymbol.minPx} - ${externalSelectedSymbol.maxPx}, ${externalSelectedSymbol.gridNum} grile).`
+            : `Parametrii din Historical Research au fost aplicați în RAMURA 1 pentru ${externalSelectedSymbol.instId} (${externalSelectedSymbol.minPx} - ${externalSelectedSymbol.maxPx}, ${externalSelectedSymbol.gridNum} grile).`,
         });
       } else {
+        setFromXPerpTab(false);
         handleAnalyzeAndLoadSymbol(externalSelectedSymbol.instId, undefined, true);
       }
     }
   }, [externalSelectedSymbol?.ts]);
 
-  const handleCreateNativeBot = async (overrideParams?: Partial<NativeGridOpportunity>) => {
+  const handleCreateNativeBot = async (
+    overrideParams?: Partial<NativeGridOpportunity> & {
+      botDirection?: XPerpBotDirection;
+      direction?: XPerpBotDirection;
+    }
+  ) => {
     const targetInstId = overrideParams?.instId || instId;
     const targetMinPx = Number(overrideParams?.minPx ?? minPx) || 0;
     const targetMaxPx = Number(overrideParams?.maxPx ?? maxPx) || 0;
     const targetGridNum = Number(overrideParams?.gridNum ?? gridNum) || 10;
     const targetRunType = overrideParams?.runType || runType;
     const targetLever = Number(overrideParams?.lever ?? lever) || 3;
+    const targetDirection: XPerpBotDirection =
+      overrideParams?.botDirection || overrideParams?.direction || botDirection || 'neutral';
     const minReqSz = Math.max(
       5,
       Number(overrideParams?.minInvestmentUSDT ?? minInvCheck?.minInvestmentUSDT ?? 0) || 0
@@ -697,14 +751,14 @@ export const OKXNativeGridPanel: React.FC<OKXNativeGridPanelProps> = ({
     }
     const slPctVal = Number(stopLossPct) || 8;
     const tpPctVal = Number(takeProfitPct) || 15;
-    const targetSlPx =
-      targetMinPx > 0
-        ? parseFloat((targetMinPx * (1 - slPctVal / 100 / Math.max(1, targetLever))).toFixed(6))
-        : undefined;
-    const targetTpPx =
-      targetMaxPx > 0
-        ? parseFloat((targetMaxPx * (1 + tpPctVal / 100 / Math.max(1, targetLever))).toFixed(6))
-        : undefined;
+    const { slTriggerPx: targetSlPx, tpTriggerPx: targetTpPx } = computeBuilderSlTpTriggerPrices({
+      direction: targetDirection,
+      minPx: targetMinPx,
+      maxPx: targetMaxPx,
+      lever: targetLever,
+      stopLossPct: slPctVal,
+      takeProfitPct: tpPctVal,
+    });
 
     setIsCreating(true);
     try {
@@ -726,6 +780,8 @@ export const OKXNativeGridPanel: React.FC<OKXNativeGridPanelProps> = ({
           stopTypeOnRisk: defaultStopType,
           stopOnRangeBreakout: stopOnBreakout,
           stopOnTrendInvalidation,
+          botDirection: targetDirection,
+          direction: targetDirection,
           environment: 'LIVE',
           explicitLiveConfirm: true,
           executionVariant: 'AUTO_LIMIT',
@@ -836,6 +892,8 @@ export const OKXNativeGridPanel: React.FC<OKXNativeGridPanelProps> = ({
     setMaxPx(b.maxPx);
     setGridNum(b.gridNum);
     setRunType(b.runType);
+    setBotDirection(b.direction || 'neutral');
+    setFromXPerpTab(false);
     setLever(b.lever);
     setSz(safeSz);
     setDefaultStopType(b.stopTypeOnRisk || '1');
@@ -1011,10 +1069,17 @@ export const OKXNativeGridPanel: React.FC<OKXNativeGridPanelProps> = ({
     return evaluateOpportunityLive(o, vp).isEligible;
   });
 
-  const calcSlTriggerPx =
-    minPx > 0 ? parseFloat((minPx * (1 - (stopLossPct || 8) / 100 / Math.max(1, lever))).toFixed(6)) : 0;
-  const calcTpTriggerPx =
-    maxPx > 0 ? parseFloat((maxPx * (1 + (takeProfitPct || 15) / 100 / Math.max(1, lever))).toFixed(6)) : 0;
+  const { slTriggerPx: calcSlTriggerPxRaw, tpTriggerPx: calcTpTriggerPxRaw } =
+    computeBuilderSlTpTriggerPrices({
+      direction: botDirection,
+      minPx: Number(minPx) || 0,
+      maxPx: Number(maxPx) || 0,
+      lever: Number(lever) || 1,
+      stopLossPct: Number(stopLossPct) || 8,
+      takeProfitPct: Number(takeProfitPct) || 15,
+    });
+  const calcSlTriggerPx = calcSlTriggerPxRaw ?? 0;
+  const calcTpTriggerPx = calcTpTriggerPxRaw ?? 0;
 
   return (
     <div className="space-y-3 text-xs">
@@ -2047,6 +2112,7 @@ export const OKXNativeGridPanel: React.FC<OKXNativeGridPanelProps> = ({
                 const parsed = parseFloat(rawVal);
                 setMaxBudgetPerBot(parsed);
                 if (Number.isFinite(parsed) && parsed >= 5) {
+                  setFromXPerpTab(false);
                   setSz(
                     parseFloat(
                       Math.max(5, parsed, minInvCheck?.minInvestmentUSDT || 0).toFixed(2)
@@ -2093,6 +2159,7 @@ export const OKXNativeGridPanel: React.FC<OKXNativeGridPanelProps> = ({
                 const nextLev = parseInt(e.target.value, 10) || 3;
                 setMaxLeverage(nextLev);
                 setLever(nextLev);
+                setFromXPerpTab(false);
               }}
               className="w-full bg-zinc-900 border border-amber-500/40 rounded px-2 py-1 text-amber-300 font-bold mt-0.5"
             >
@@ -2140,9 +2207,10 @@ export const OKXNativeGridPanel: React.FC<OKXNativeGridPanelProps> = ({
                 step="0.5"
                 min={0.5}
                 value={stopLossPct}
-                onChange={(e) =>
-                  setStopLossPct(e.target.value === '' ? ('' as any) : parseFloat(e.target.value))
-                }
+                onChange={(e) => {
+                  setFromXPerpTab(false);
+                  setStopLossPct(e.target.value === '' ? ('' as any) : parseFloat(e.target.value));
+                }}
                 className="w-full bg-zinc-900 border border-rose-500/40 rounded px-1.5 py-1 text-rose-300 font-bold"
                 title="Stop Loss % din Marjă"
               />
@@ -2151,9 +2219,10 @@ export const OKXNativeGridPanel: React.FC<OKXNativeGridPanelProps> = ({
                 step="0.5"
                 min={0.5}
                 value={takeProfitPct}
-                onChange={(e) =>
-                  setTakeProfitPct(e.target.value === '' ? ('' as any) : parseFloat(e.target.value))
-                }
+                onChange={(e) => {
+                  setFromXPerpTab(false);
+                  setTakeProfitPct(e.target.value === '' ? ('' as any) : parseFloat(e.target.value));
+                }}
                 className="w-full bg-zinc-900 border border-emerald-500/40 rounded px-1.5 py-1 text-emerald-300 font-bold"
                 title="Take Profit % din Marjă"
               />
@@ -2208,7 +2277,10 @@ export const OKXNativeGridPanel: React.FC<OKXNativeGridPanelProps> = ({
               <input
                 type="checkbox"
                 checked={stopOnBreakout}
-                onChange={(e) => setStopOnBreakout(e.target.checked)}
+                onChange={(e) => {
+                  setFromXPerpTab(false);
+                  setStopOnBreakout(e.target.checked);
+                }}
                 className="accent-cyan-400"
               />
               <span>Oprește la spargerea intervalului (Range Breakout)</span>
@@ -2547,9 +2619,16 @@ export const OKXNativeGridPanel: React.FC<OKXNativeGridPanelProps> = ({
                 ⚡ LANSARE GRILĂ ORDINE LIMIT OKX
               </h3>
             </div>
-            <span className="px-2 py-0.5 rounded text-[10px] font-black bg-rose-600 text-white">
-              LIVE OKX
-            </span>
+            <div className="flex items-center space-x-1.5">
+              {fromXPerpTab && (
+                <span className="px-2 py-0.5 rounded text-[10px] font-black bg-indigo-600/80 border border-indigo-400 text-white">
+                  Sursă: tab X-PERP
+                </span>
+              )}
+              <span className="px-2 py-0.5 rounded text-[10px] font-black bg-rose-600 text-white">
+                LIVE OKX
+              </span>
+            </div>
           </div>
 
           <div className="space-y-2">
@@ -2578,6 +2657,7 @@ export const OKXNativeGridPanel: React.FC<OKXNativeGridPanelProps> = ({
                 value={instId}
                 onChange={(e) => {
                   const next = e.target.value;
+                  setFromXPerpTab(false);
                   setInstId(next);
                   setManualSelectedInstId(next);
                   const found = allOpportunities.find((o) => o.instId === next);
@@ -2722,9 +2802,10 @@ export const OKXNativeGridPanel: React.FC<OKXNativeGridPanelProps> = ({
                   type="number"
                   step="any"
                   value={minPx}
-                  onChange={(e) =>
-                    setMinPx(e.target.value === '' ? ('' as any) : parseFloat(e.target.value))
-                  }
+                  onChange={(e) => {
+                    setFromXPerpTab(false);
+                    setMinPx(e.target.value === '' ? ('' as any) : parseFloat(e.target.value));
+                  }}
                   className="w-full bg-black border border-emerald-500/50 rounded px-2 py-1 text-emerald-300 font-bold"
                 />
               </div>
@@ -2736,15 +2817,16 @@ export const OKXNativeGridPanel: React.FC<OKXNativeGridPanelProps> = ({
                   type="number"
                   step="any"
                   value={maxPx}
-                  onChange={(e) =>
-                    setMaxPx(e.target.value === '' ? ('' as any) : parseFloat(e.target.value))
-                  }
+                  onChange={(e) => {
+                    setFromXPerpTab(false);
+                    setMaxPx(e.target.value === '' ? ('' as any) : parseFloat(e.target.value));
+                  }}
                   className="w-full bg-black border border-rose-500/50 rounded px-2 py-1 text-rose-300 font-bold"
                 />
               </div>
             </div>
 
-            <div className="grid grid-cols-3 gap-2">
+            <div className="grid grid-cols-4 gap-2">
               <div>
                 <label className="text-[10px] text-zinc-400 block mb-0.5">
                   Nr. Grile (gridNum)
@@ -2754,11 +2836,12 @@ export const OKXNativeGridPanel: React.FC<OKXNativeGridPanelProps> = ({
                   min={2}
                   max={100}
                   value={gridNum}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    setFromXPerpTab(false);
                     setGridNum(
                       e.target.value === '' ? ('' as any) : parseInt(e.target.value, 10)
-                    )
-                  }
+                    );
+                  }}
                   className="w-full bg-black border border-zinc-700 rounded px-2 py-1 text-white font-bold"
                 />
               </div>
@@ -2768,7 +2851,10 @@ export const OKXNativeGridPanel: React.FC<OKXNativeGridPanelProps> = ({
                 </label>
                 <select
                   value={runType}
-                  onChange={(e) => setRunType(e.target.value === '2' ? '2' : '1')}
+                  onChange={(e) => {
+                    setFromXPerpTab(false);
+                    setRunType(e.target.value === '2' ? '2' : '1');
+                  }}
                   className="w-full bg-black border border-zinc-700 rounded px-2 py-1 text-white font-bold"
                 >
                   <option value="1">1: Aritmetic</option>
@@ -2777,11 +2863,40 @@ export const OKXNativeGridPanel: React.FC<OKXNativeGridPanelProps> = ({
               </div>
               <div>
                 <label className="text-[10px] text-zinc-400 block mb-0.5">
+                  Direcție (botDirection)
+                </label>
+                <select
+                  value={botDirection}
+                  onChange={(e) => {
+                    setFromXPerpTab(false);
+                    const nextDir = e.target.value;
+                    setBotDirection(
+                      nextDir === 'long' ? 'long' : nextDir === 'short' ? 'short' : 'neutral'
+                    );
+                  }}
+                  className={`w-full bg-black border rounded px-2 py-1 font-bold ${
+                    botDirection === 'long'
+                      ? 'border-emerald-500/50 text-emerald-300'
+                      : botDirection === 'short'
+                      ? 'border-rose-500/50 text-rose-300'
+                      : 'border-zinc-700 text-cyan-300'
+                  }`}
+                >
+                  <option value="neutral">NEUTRAL</option>
+                  <option value="long">LONG</option>
+                  <option value="short">SHORT</option>
+                </select>
+              </div>
+              <div>
+                <label className="text-[10px] text-zinc-400 block mb-0.5">
                   Levier Bot (lever)
                 </label>
                 <select
                   value={lever}
-                  onChange={(e) => setLever(parseInt(e.target.value, 10) || 3)}
+                  onChange={(e) => {
+                    setFromXPerpTab(false);
+                    setLever(parseInt(e.target.value, 10) || 3);
+                  }}
                   className="w-full bg-black border border-amber-500/50 rounded px-2 py-1 text-amber-300 font-bold"
                 >
                   {[1, 2, 3, 5, 7, 10, 15, 20].map((l) => (
@@ -2829,9 +2944,10 @@ export const OKXNativeGridPanel: React.FC<OKXNativeGridPanelProps> = ({
                         min={5}
                         step="0.5"
                         value={sz}
-                        onChange={(e) =>
-                          setSz(e.target.value === '' ? ('' as any) : parseFloat(e.target.value))
-                        }
+                        onChange={(e) => {
+                          setFromXPerpTab(false);
+                          setSz(e.target.value === '' ? ('' as any) : parseFloat(e.target.value));
+                        }}
                         className="w-full bg-zinc-900 border border-emerald-500/50 rounded px-2 py-1 text-emerald-300 font-black text-xs"
                       />
                     </div>
@@ -2850,7 +2966,10 @@ export const OKXNativeGridPanel: React.FC<OKXNativeGridPanelProps> = ({
                         <span className="text-zinc-400">Buget Setat Sus:</span>
                         <button
                           type="button"
-                          onClick={() => setSz(budgetTarget)}
+                          onClick={() => {
+                            setFromXPerpTab(false);
+                            setSz(budgetTarget);
+                          }}
                           className="text-cyan-300 hover:text-cyan-200 font-bold underline cursor-pointer"
                           title="Sincronizează cu Buget / Bot setat în bara de sus"
                         >
@@ -2913,6 +3032,20 @@ export const OKXNativeGridPanel: React.FC<OKXNativeGridPanelProps> = ({
             </div>
 
             <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2 text-[10px] bg-zinc-900/70 border border-zinc-800 rounded px-2 py-1">
+                <span className="text-zinc-400">Direcție pregătită pentru lansare:</span>
+                <span
+                  className={`font-black px-1.5 py-0.5 rounded border ${
+                    botDirection === 'long'
+                      ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300'
+                      : botDirection === 'short'
+                      ? 'bg-rose-500/20 border-rose-500/50 text-rose-300'
+                      : 'bg-cyan-500/15 border-cyan-500/40 text-cyan-300'
+                  }`}
+                >
+                  {botDirection.toUpperCase()}
+                </span>
+              </div>
               <button
                 type="button"
                 onClick={() => handleCreateNativeBot()}
@@ -2923,7 +3056,7 @@ export const OKXNativeGridPanel: React.FC<OKXNativeGridPanelProps> = ({
                 <span>
                   {isCreating
                     ? 'SE LANSEAZĂ GRILA PE OKX...'
-                    : '⚡ CREEAZĂ GRILĂ AUTO-LIMIT PE OKX (LIVE)'}
+                    : `⚡ CREEAZĂ GRILĂ AUTO-LIMIT (${botDirection.toUpperCase()}) PE OKX (LIVE)`}
                 </span>
               </button>
               <p className="text-[10px] text-zinc-400 text-center">
@@ -3124,7 +3257,9 @@ export const OKXNativeGridPanel: React.FC<OKXNativeGridPanelProps> = ({
                       </td>
                       <td className="py-2 px-2 tabular-nums">
                         <div className="font-bold text-amber-300">${Number(b.sz || 0).toFixed(2)}</div>
-                        <div className="text-[10px] text-zinc-400">{b.lever || 1}x NEUTRAL</div>
+                        <div className="text-[10px] text-zinc-400">
+                          {b.lever || 1}x {(b.direction || 'neutral').toUpperCase()}
+                        </div>
                       </td>
                       <td className="py-2 px-2 tabular-nums">
                         <div className="font-bold text-white">${formatPrice(b.currentPx)}</div>

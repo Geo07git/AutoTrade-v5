@@ -15,6 +15,7 @@ import {
   GridBotInstance,
   GridAutopilotConfig,
   NativeGridAutopilotConfig,
+  OKXNativeGridBot,
   OKXFeeTierInfo,
   AnafTaxSummary,
   BtcSignalsConfig,
@@ -28,6 +29,7 @@ import {
   XPerpAttributionRecord,
   XPerpAttributionSummary,
   XPerpBotAutoProtectionState,
+  XPerpBotTypeRecommendation,
   XPerpDirectionOverrideMode,
   XPerpLiveExecutionRecord,
   XPerpPortfolioRiskSnapshot,
@@ -48,6 +50,7 @@ import {
   evaluateLiveEligibility,
   evaluateRpiFactor,
   getVolatilityLeverageCap,
+  isXPerpInstrumentForAsset,
   rankXPerpCandidates,
   sanitizeAutoManagementConfig,
   sanitizePreferredDirectionMode,
@@ -61,7 +64,12 @@ import {
   computeSlStressTest,
 } from '../engine/grid/xPerpAnalytics';
 import { applyPortfolioPeerComparison } from '../engine/grid/CapitalEfficiencyMonitor';
-import { extractBaseSymbolFromXPerp, formatXPerpDisplayInstrument } from '../../shared/xPerpFormat';
+import {
+  extractBaseSymbolFromXPerp,
+  formatXPerpDisplayInstrument,
+  mapBotTypeToDirection,
+} from '../../shared/xPerpFormat';
+import type { XPerpLaunchParams } from './xPerpBuilderParamsRoute';
 import { NeutralGridAnalyzer } from '../engine/grid/NeutralGridAnalyzer';
 import { GridOptimizer } from '../engine/grid/GridOptimizer';
 import { GridJournal } from '../engine/grid/GridJournal';
@@ -412,21 +420,67 @@ export class TradeBot {
           refreshIfStale?: boolean;
         }
       ) => this.okxAdapter.getRpiSnapshot(instId, opts),
-      getNativeContractGridBots: (
+      getNativeContractGridBots: async (
         mode?: 'pending' | 'history',
         isDemo?: boolean,
         includeAllDirections?: boolean,
         instId?: string
-      ) => this.okxAdapter.getNativeContractGridBots(mode, isDemo, includeAllDirections, instId),
-      getNativeContractGridDetails: (algoId: string, isDemo?: boolean) =>
-        this.okxAdapter.getNativeContractGridDetails(algoId, isDemo),
-      getNativeContractGridPositions: (algoId: string, isDemo?: boolean) =>
-        this.okxAdapter.getNativeContractGridPositions(algoId, isDemo),
-      getNativeContractGridSubOrders: (
+      ) => {
+        const remote = await this.okxAdapter
+          .getNativeContractGridBots(mode, isDemo, includeAllDirections, instId)
+          .catch(() => []);
+        if (isDemo) return remote;
+        const targetMode = mode || 'pending';
+        const seen = new Set(remote.map((r: any) => String(r?.algoId || '')));
+        const localRows = this.getNativeGridBotsSnapshot()
+          .filter((nb) => {
+            if (!nb?.algoId || !nb.algoId.toLowerCase().startsWith('grid')) return false;
+            if (nb.environment !== 'LIVE') return false;
+            const isActive = nb.state === 'running' || nb.state === 'stopping' || nb.state === 'pending_signal';
+            if (targetMode === 'pending' && !isActive) return false;
+            if (targetMode === 'history' && nb.state !== 'stopped') return false;
+            if (!includeAllDirections && nb.direction !== 'neutral') return false;
+            if (instId && nb.instId !== instId) return false;
+            return !seen.has(String(nb.algoId));
+          })
+          .map((nb) => this.buildRawOkxRowFromNativeBot(nb));
+        return [...remote, ...localRows];
+      },
+      getNativeContractGridDetails: async (algoId: string, isDemo?: boolean) => {
+        if (String(algoId || '').toLowerCase().startsWith('grid')) {
+          const nb = this.getNativeGridBotsSnapshot().find((b) => String(b.algoId) === String(algoId));
+          return nb ? this.buildRawOkxRowFromNativeBot(nb) : null;
+        }
+        return this.okxAdapter.getNativeContractGridDetails(algoId, isDemo);
+      },
+      getNativeContractGridPositions: async (algoId: string, isDemo?: boolean) => {
+        if (String(algoId || '').toLowerCase().startsWith('grid')) {
+          return [];
+        }
+        return this.okxAdapter.getNativeContractGridPositions(algoId, isDemo);
+      },
+      getNativeContractGridSubOrders: async (
         algoId: string,
         type?: 'live' | 'filled',
         isDemo?: boolean
-      ) => this.okxAdapter.getNativeContractGridSubOrders(algoId, type, isDemo),
+      ) => {
+        if (String(algoId || '').toLowerCase().startsWith('grid')) {
+          const gridBot = this.gridEngine.getBot(algoId);
+          if (!gridBot || !Array.isArray(gridBot.levels)) return [];
+          const wantStatus = type === 'filled' ? 'FILLED_HOLDING' : 'OPEN_ORDER';
+          return gridBot.levels
+            .filter((lvl) => lvl.status === wantStatus)
+            .map((lvl) => ({
+              algoId,
+              instId: gridBot.symbol,
+              px: String(lvl.price),
+              sz: String(lvl.qtyContracts),
+              side: lvl.side.toLowerCase(),
+              state: wantStatus.toLowerCase(),
+            }));
+        }
+        return this.okxAdapter.getNativeContractGridSubOrders(algoId, type, isDemo);
+      },
       getCapitalAvailability: (requiredMarginUSD: number, forceRefresh?: boolean) =>
         this.getXPerpCapitalAvailability(requiredMarginUSD, forceRefresh),
       getFeeRates: () => {
@@ -1915,6 +1969,42 @@ export class TradeBot {
     });
   }
 
+  private buildRawOkxRowFromNativeBot(nb: OKXNativeGridBot) {
+    const gridBot = this.gridEngine.getBot(nb.algoId);
+    const feeUSD = gridBot ? -Math.abs(gridBot.totalFeesUSDT || 0) : 0;
+    return {
+      algoId: nb.algoId,
+      instId: nb.instId,
+      algoOrdType: nb.algoOrdType || 'contract_grid',
+      direction: nb.direction || gridBot?.config?.botDirection || 'neutral',
+      state: nb.state === 'pending_signal' ? 'running' : nb.state,
+      minPx: String(nb.minPx),
+      maxPx: String(nb.maxPx),
+      gridNum: String(nb.gridNum),
+      runType: nb.runType || '1',
+      lever: String(nb.lever),
+      investment: String(nb.sz),
+      sz: String(nb.sz),
+      investmentCcy: 'USDT',
+      last: nb.currentPx > 0 ? String(nb.currentPx) : '',
+      openPx: gridBot?.initialCenterPrice ? String(gridBot.initialCenterPrice) : '',
+      liqPx: nb.liqPx > 0 ? String(nb.liqPx) : '0',
+      fee: String(feeUSD),
+      gridProfit: String(nb.gridProfit || 0),
+      floatProfit: String(nb.floatProfit || 0),
+      totalPnl: String(nb.totalPnl || 0),
+      arbitrageNum: String(nb.arbitrageNum || 0),
+      tpRatio: nb.takeProfitPct ? String(nb.takeProfitPct / 100) : '',
+      slRatio: nb.stopLossPct ? String(nb.stopLossPct / 100) : '',
+      tpTriggerPx: nb.tpTriggerPx ? String(nb.tpTriggerPx) : '',
+      slTriggerPx: nb.slTriggerPx ? String(nb.slTriggerPx) : '',
+      stopType: nb.stopTypeOnRisk || '1',
+      cTime: String(nb.cTime || Date.now()),
+      uTime: String(nb.uTime || Date.now()),
+      closeReasonLabel: nb.stopReason,
+    };
+  }
+
   /**
    * Bots that count towards the desk totals for a mode: every row the engine still holds
    * (soft-deleted included) unioned with the append-only archive, live rows winning on
@@ -2524,6 +2614,37 @@ export class TradeBot {
    * to change — and a caller that ignores `codes` still gets an honest `error` string.
    */
   public async createNativeGridBot(params: any) {
+    const rawInstId = String(params?.instId || '').trim();
+    const normalizedInst = rawInstId
+      ? this.okxAdapter.normalizeSymbol
+        ? this.okxAdapter.normalizeSymbol(rawInstId)
+        : rawInstId
+      : '';
+    if (normalizedInst) {
+      const duplicateGridBot = this.gridEngine
+        .getRunningBots()
+        .find((b) => b.executionMode === 'LIVE' && b.symbol === normalizedInst);
+      const duplicateNativeBot = !duplicateGridBot
+        ? this.nativeGridEngine
+            .getAllBots()
+            .find((b) => b.state === 'running' && b.instId === normalizedInst)
+        : undefined;
+      if (duplicateGridBot || duplicateNativeBot) {
+        const dupId = duplicateGridBot?.botId || duplicateNativeBot?.algoId || 'activ';
+        const dupReason = `Există deja un bot AUTO-LIMIT activ LIVE (#${dupId}) pe ${normalizedInst}.`;
+        this.logAudit('RISK_REJECTED', `[GridGateway] Duplicate LIVE bot blocked on ${normalizedInst}`, {
+          instId: normalizedInst,
+          existingBotId: dupId,
+        });
+        return {
+          success: false,
+          avoided: true,
+          error: dupReason,
+          codes: ['INTENT_DUPLICATE'],
+        };
+      }
+    }
+
     const res = await this.getGridCommandGateway().openWithGeometry(
       this.decidedGeometryFromParams(params),
       {
@@ -2560,6 +2681,14 @@ export class TradeBot {
         intentId: res.intentId,
       };
     }
+    const targetMonitor = isXPerpInstrumentForAsset('BTC', bot.instId)
+      ? this.btcSignalMonitor
+      : isXPerpInstrumentForAsset('ETH', bot.instId)
+      ? this.ethSignalMonitor
+      : isXPerpInstrumentForAsset('ZEC', bot.instId)
+      ? this.zecSignalMonitor
+      : this.topMoverSignalMonitor;
+    void targetMonitor.syncMonitoredBots().catch(() => {});
     return { success: true, bot, codes: res.codes, intentId: res.intentId };
   }
 
@@ -3222,6 +3351,70 @@ export class TradeBot {
         });
       }
     }
+
+    const seenAlgoIds = new Set(out.map((b) => String(b.algoId)));
+    for (const nb of this.getNativeGridBotsSnapshot()) {
+      if (!nb?.algoId || seenAlgoIds.has(String(nb.algoId))) continue;
+      if (nb.environment !== 'LIVE' || (nb.state !== 'running' && nb.state !== 'stopping')) continue;
+      if (!String(nb.instId || '').includes('_UM_XPERP')) continue;
+      const asset: XPerpAssetKey = isXPerpInstrumentForAsset('BTC', nb.instId)
+        ? 'BTC'
+        : isXPerpInstrumentForAsset('ETH', nb.instId)
+        ? 'ETH'
+        : isXPerpInstrumentForAsset('ZEC', nb.instId)
+        ? 'ZEC'
+        : 'TOP_MOVER';
+      const bandPosPct =
+        nb.currentPx > 0 && nb.maxPx > nb.minPx
+          ? parseFloat(
+              Math.max(0, Math.min(100, ((nb.currentPx - nb.minPx) / (nb.maxPx - nb.minPx)) * 100)).toFixed(1)
+            )
+          : null;
+      const resolvedBase =
+        asset === 'TOP_MOVER' ? extractBaseSymbolFromXPerp(nb.instId) || undefined : asset;
+      out.push({
+        algoId: nb.algoId,
+        instId: nb.instId,
+        direction: nb.direction || 'neutral',
+        state: nb.state === 'stopping' ? 'stopping' : 'running',
+        minPx: nb.minPx,
+        maxPx: nb.maxPx,
+        gridNum: nb.gridNum,
+        lever: nb.lever,
+        investedMarginUSD: nb.sz,
+        investmentCcy: 'USDT',
+        currentPx: nb.currentPx,
+        liqPx: nb.liqPx > 0 ? nb.liqPx : undefined,
+        gridProfitUSD: nb.gridProfit || 0,
+        floatProfitUSD: nb.floatProfit || 0,
+        totalPnlUSD: nb.totalPnl || 0,
+        totalPnlPct: nb.totalPnlPct || 0,
+        arbitrageNum: nb.arbitrageNum || 0,
+        tpMarginPct: nb.takeProfitPct,
+        slMarginPct: nb.stopLossPct,
+        tpTriggerPx: nb.tpTriggerPx,
+        slTriggerPx: nb.slTriggerPx,
+        bandPositionPct: bandPosPct,
+        tpProgressPct: null,
+        slProgressPct: null,
+        limitStatus:
+          nb.currentPx > 0 && nb.currentPx < nb.minPx
+            ? 'OUT_LOW'
+            : nb.currentPx > 0 && nb.currentPx > nb.maxPx
+            ? 'OUT_HIGH'
+            : bandPosPct !== null && bandPosPct <= 10
+            ? 'NEAR_MIN'
+            : bandPosPct !== null && bandPosPct >= 90
+            ? 'NEAR_MAX'
+            : 'INSIDE',
+        cTime: nb.cTime || Date.now(),
+        uTime: nb.uTime || Date.now(),
+        asset,
+        baseSymbol: resolvedBase,
+        displayInstrument: formatXPerpDisplayInstrument(nb.instId, topMoverDisplay),
+      });
+    }
+
     return applyPortfolioPeerComparison(out);
   }
 
@@ -3700,71 +3893,40 @@ export class TradeBot {
       return { success: false, avoided: true, error: reason, decision };
     }
 
-    const volLevCap = getVolatilityLeverageCap(rec.volatilityRegime?.regime);
-    const defaultMargin =
-      targetAsset === 'TOP_MOVER' && rec.recommendedMarginUSD
-        ? Math.max(rpiCfg.liveMarginUSDT, rec.recommendedMarginUSD)
-        : rpiCfg.liveMarginUSDT;
-    const defaultLev =
-      targetAsset === 'TOP_MOVER' && rec.recommendedLeverage
-        ? Math.min(volLevCap, Math.max(rpiCfg.liveLeverage, rec.recommendedLeverage))
-        : Math.min(volLevCap, rpiCfg.liveLeverage);
-    const marginUSDT = Math.max(5, Number(options?.marginUSDT ?? defaultMargin) || 25);
-    const leverage = Math.max(1, Math.min(20, Math.round(Number(options?.leverage ?? defaultLev) || 3)));
-    const totalNotionalUSD = marginUSDT * leverage;
-    const minNotionalPerGridUSD = 5.0;
-    const manualGridOverride =
-      options?.gridNum !== undefined && Number.isFinite(Number(options.gridNum))
-        ? Math.max(2, Math.min(120, Math.round(Number(options.gridNum))))
-        : monitor.getConfig().preferredGridNum ?? null;
-    let effectiveGridNum = manualGridOverride ?? Math.max(4, rec.gridNum || 10);
-    if (
-      manualGridOverride === null &&
-      effectiveGridNum > 6 &&
-      totalNotionalUSD / effectiveGridNum < minNotionalPerGridUSD
-    ) {
-      const maxEvenGrids = Math.floor(totalNotionalUSD / minNotionalPerGridUSD / 2) * 2;
-      effectiveGridNum = Math.max(6, Math.min(effectiveGridNum, maxEvenGrids));
+    const launchParams = this.resolveXPerpLaunchParams(targetAsset, {
+      marginUSDT: options?.marginUSDT,
+      leverage: options?.leverage,
+      gridNum: options?.gridNum,
+      livePriceOverride: livePriceNow,
+    });
+    if (!launchParams) {
+      const reason = `Nu există recomandare activă pentru ${targetAsset}. Rulează analiza mai întâi.`;
+      const decision = recordDecision('AVOIDED', reason);
+      return { success: false, avoided: true, error: reason, decision };
     }
-    const botDirection: 'neutral' | 'long' | 'short' =
-      chosenBotType === 'Long Grid'
-        ? 'long'
-        : chosenBotType === 'Short Grid'
-        ? 'short'
-        : 'neutral';
 
-    let calibratedStopLossPct = rec.slMarginPct || rec.slStressTest?.recommendedSlPct || 2.5;
-    if (
-      rec.indicators?.atr1hPct !== undefined &&
-      (rec.slStressTest?.simulatedLeverage !== leverage || !rec.slMarginPct)
-    ) {
-      const liveSlStress = computeSlStressTest({
-        asset: targetAsset,
-        currentPrice: livePriceNow || rec.currentPrice,
-        minPx: rec.minPx,
-        maxPx: rec.maxPx,
-        gridNum: effectiveGridNum,
-        botType: chosenBotType,
-        openPositionOnCreation: Boolean(rec.openPositionOnCreation),
-        marginUSD: marginUSDT,
-        leverage,
-        atr1hPct: rec.indicators.atr1hPct,
-        atr15mPct: rec.indicators.atr15mPct ?? rec.indicators.atr1hPct * 0.45,
-      });
-      calibratedStopLossPct = liveSlStress.recommendedSlPct || calibratedStopLossPct;
-    }
+    const {
+      marginUSDT,
+      lever: leverage,
+      gridNum: effectiveGridNum,
+      botDirection,
+      chosenBotType: resolvedBotType,
+      stopLossPct: calibratedStopLossPct,
+      takeProfitPct: resolvedTakeProfitPct,
+      stopOnRangeBreakout,
+    } = launchParams;
 
     const createRes = await this.createNativeGridBot({
-      instId: rec.instId,
-      minPx: rec.minPx,
-      maxPx: rec.maxPx,
+      instId: launchParams.instId,
+      minPx: launchParams.minPx,
+      maxPx: launchParams.maxPx,
       gridNum: effectiveGridNum,
-      runType: '1',
+      runType: launchParams.runType,
       lever: leverage,
       sz: marginUSDT,
       stopLossPct: calibratedStopLossPct,
-      takeProfitPct: rec.tpMarginPct,
-      stopOnRangeBreakout: true,
+      takeProfitPct: resolvedTakeProfitPct,
+      stopOnRangeBreakout,
       botDirection,
       direction: botDirection,
       executionVariant: 'AUTO_LIMIT',
@@ -3784,7 +3946,7 @@ export class TradeBot {
       return { success: false, error: reason, decision };
     }
 
-    const reason = `Bot LIVE ${chosenBotType} deschis pe ${rec.instId} ($${marginUSDT.toFixed(2)} @ ${leverage}x · ${effectiveGridNum} grile | Scor ${freshFinalScore}, RPI ${freshRpiEval.adjustment >= 0 ? '+' : ''}${freshRpiEval.adjustment}).`;
+    const reason = `Bot LIVE ${resolvedBotType} deschis pe ${launchParams.instId} ($${marginUSDT.toFixed(2)} @ ${leverage}x · ${effectiveGridNum} grile | Scor ${freshFinalScore}, RPI ${freshRpiEval.adjustment >= 0 ? '+' : ''}${freshRpiEval.adjustment}).`;
     const decision = recordDecision('OPENED_LIVE', reason, {
       algoId: createRes.bot.algoId,
       rpiAdjustment: freshRpiEval.adjustment,
@@ -3794,10 +3956,151 @@ export class TradeBot {
     this.logAudit('CANDIDATE_SELECTED', `[BTC/ETH/ZEC LIVE] ${reason}`, {
       algoId: createRes.bot.algoId,
       targetAsset,
-      botType: chosenBotType,
+      botType: resolvedBotType,
       freshRpi,
     });
     return { success: true, bot: createRes.bot, decision };
+  }
+
+  private resolveXPerpLaunchParams(
+    asset: XPerpAssetKey,
+    options?: {
+      marginUSDT?: number;
+      leverage?: number;
+      gridNum?: number;
+      livePriceOverride?: number;
+    }
+  ): XPerpLaunchParams | null {
+    const monitor = this.getSignalMonitor(asset);
+    const fullStatus = monitor.getFullStatus();
+    const rec = fullStatus.activeRecommendation;
+    if (!rec) return null;
+
+    const rpiCfg = sanitizeRpiConfig(this.btcSignalMonitor.getConfig().rpi);
+    const chosenBotType: XPerpBotTypeRecommendation = rec.recommendedBotType || 'Neutral Grid';
+    const warnings: string[] = [];
+
+    const volLevCap = getVolatilityLeverageCap(rec.volatilityRegime?.regime);
+    const defaultMargin =
+      asset === 'TOP_MOVER' && rec.recommendedMarginUSD
+        ? Math.max(rpiCfg.liveMarginUSDT, rec.recommendedMarginUSD)
+        : rpiCfg.liveMarginUSDT;
+    const defaultLev =
+      asset === 'TOP_MOVER' && rec.recommendedLeverage
+        ? Math.min(volLevCap, Math.max(rpiCfg.liveLeverage, rec.recommendedLeverage))
+        : Math.min(volLevCap, rpiCfg.liveLeverage);
+    const marginUSDT = Math.max(5, Number(options?.marginUSDT ?? defaultMargin) || 25);
+    const rawRequestedLev =
+      options?.leverage !== undefined && Number.isFinite(Number(options.leverage))
+        ? Number(options.leverage)
+        : defaultLev;
+    const leverage = Math.max(1, Math.min(20, Math.round(rawRequestedLev || 3)));
+    if (options?.leverage !== undefined && leverage > volLevCap) {
+      warnings.push(
+        `Levierul cerut (${leverage}x) depășește plafonul de volatilitate ${rec.volatilityRegime?.regime || 'HIGH'} (${volLevCap}x).`
+      );
+    }
+
+    const totalNotionalUSD = marginUSDT * leverage;
+    const minNotionalPerGridUSD = 5.0;
+    const manualGridOverride =
+      options?.gridNum !== undefined && Number.isFinite(Number(options.gridNum))
+        ? Math.max(2, Math.min(120, Math.round(Number(options.gridNum))))
+        : monitor.getConfig().preferredGridNum ?? null;
+    let effectiveGridNum = manualGridOverride ?? Math.max(4, rec.gridNum || 10);
+    if (
+      manualGridOverride === null &&
+      effectiveGridNum > 6 &&
+      totalNotionalUSD / effectiveGridNum < minNotionalPerGridUSD
+    ) {
+      const maxEvenGrids = Math.floor(totalNotionalUSD / minNotionalPerGridUSD / 2) * 2;
+      const adjustedGridNum = Math.max(6, Math.min(effectiveGridNum, maxEvenGrids));
+      if (adjustedGridNum !== effectiveGridNum) {
+        warnings.push(
+          `Numărul de grile a fost ajustat automat de la ${effectiveGridNum} la ${adjustedGridNum} pentru min. $5 noțional/grilă ($${totalNotionalUSD.toFixed(0)} total).`
+        );
+      }
+      effectiveGridNum = adjustedGridNum;
+    }
+
+    const botDirection = mapBotTypeToDirection(chosenBotType);
+    const refPx = options?.livePriceOverride || fullStatus.currentPrice || rec.currentPrice;
+
+    let calibratedStopLossPct = rec.slMarginPct || rec.slStressTest?.recommendedSlPct || 2.5;
+    if (
+      rec.indicators?.atr1hPct !== undefined &&
+      (rec.slStressTest?.simulatedLeverage !== leverage || !rec.slMarginPct)
+    ) {
+      const liveSlStress = computeSlStressTest({
+        asset,
+        currentPrice: refPx,
+        minPx: rec.minPx,
+        maxPx: rec.maxPx,
+        gridNum: effectiveGridNum,
+        botType: chosenBotType,
+        openPositionOnCreation: Boolean(rec.openPositionOnCreation),
+        marginUSD: marginUSDT,
+        leverage,
+        atr1hPct: rec.indicators.atr1hPct,
+        atr15mPct: rec.indicators.atr15mPct ?? rec.indicators.atr1hPct * 0.45,
+      });
+      calibratedStopLossPct = liveSlStress.recommendedSlPct || calibratedStopLossPct;
+    }
+
+    if (rec.riskStatus === 'INVALIDATED') {
+      warnings.push('Recomandarea curentă are status INVALIDATED (prețul a ieșit din bandă).');
+    }
+    if (Array.isArray(rec.riskReasons) && rec.riskReasons.length > 0) {
+      warnings.push(...rec.riskReasons);
+    }
+    if (rec.probabilityStatus && rec.probabilityStatus !== 'CALIBRATED') {
+      warnings.push(
+        `Probabilitate necalibrată (${rec.probabilityStatus}) — semnal exclusiv informativ.`
+      );
+    }
+
+    return {
+      instId: rec.instId,
+      minPx: rec.minPx,
+      maxPx: rec.maxPx,
+      gridNum: effectiveGridNum,
+      runType: '1',
+      lever: leverage,
+      marginUSDT,
+      botDirection,
+      chosenBotType,
+      stopLossPct: calibratedStopLossPct,
+      takeProfitPct: rec.tpMarginPct || 5,
+      stopOnRangeBreakout: true,
+      warnings,
+    };
+  }
+
+  public getXPerpBuilderParams(options?: {
+    asset?: XPerpAssetKey;
+    marginUSDT?: number;
+    leverage?: number;
+    gridNum?: number;
+  }):
+    | { success: true; asset: XPerpAssetKey; params: XPerpLaunchParams }
+    | { success: false; error: string; asset?: XPerpAssetKey } {
+    const targetAsset: XPerpAssetKey =
+      options?.asset && ['BTC', 'ETH', 'ZEC', 'TOP_MOVER'].includes(options.asset)
+        ? options.asset
+        : this.getXPerpRankingOverview().ranking[0]?.asset || 'BTC';
+    const params = this.resolveXPerpLaunchParams(targetAsset, {
+      marginUSDT: options?.marginUSDT,
+      leverage: options?.leverage,
+      gridNum: options?.gridNum,
+    });
+    if (!params) {
+      return {
+        success: false,
+        asset: targetAsset,
+        error: `Nu există recomandare activă pentru ${targetAsset}. Rulează analiza mai întâi.`,
+      };
+    }
+    return { success: true, asset: targetAsset, params };
   }
 
   public async reverseActiveXPerpBot(params: {
