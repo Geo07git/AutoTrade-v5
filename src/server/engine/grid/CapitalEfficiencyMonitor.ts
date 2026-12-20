@@ -12,6 +12,7 @@ import {
   XPerpCemState,
   XPerpCemTransitionStatus,
   XPerpCemUnpairedTrend,
+  XPerpDataIntegrityStatus,
 } from '../../../shared/types';
 
 export const CEM_DEFAULT_INTERVAL_MS = 5 * 60_000;
@@ -324,6 +325,16 @@ export function computeBotCemEconomicsBasis(params: {
   if (!Number.isFinite(bot.totalPnlUSD)) reasons.push('totalPnlUSD indisponibil');
   if (!Number.isFinite(bot.gridProfitUSD)) reasons.push('gridProfitUSD indisponibil');
   if (!Number.isFinite(bot.floatProfitUSD)) reasons.push('floatProfitUSD indisponibil');
+  const presence = bot.rawTelemetryPresence;
+  if (presence) {
+    if (presence.syncErrored || presence.detailsErrored) {
+      reasons.push(presence.syncErrorMessage || 'eroare colectare date OKX');
+    }
+    if (!presence.hasGridProfit) reasons.push('gridProfit brut lipsă din sursa OKX');
+    if (!presence.hasFloatProfit) reasons.push('floatProfit (Unpaired PnL) lipsă din sursa OKX');
+    if (!presence.hasTotalPnl) reasons.push('totalPnl lipsă din sursa OKX');
+    if (!presence.hasMargin) reasons.push('marjă investită lipsă din sursa OKX');
+  }
 
   const endTime = bot.state === 'running' ? nowMs : bot.uTime || nowMs;
   const cTime = typeof bot.cTime === 'number' && Number.isFinite(bot.cTime) && bot.cTime > 0 ? bot.cTime : endTime;
@@ -1010,6 +1021,24 @@ export function evaluateBotCapitalEfficiency(params: {
       capitalUtilizationScore,
       peerRelativeScore,
     },
+    dataIntegrityStatus: ((): XPerpDataIntegrityStatus => {
+      const p = bot.rawTelemetryPresence;
+      if (p?.syncErrored || p?.detailsErrored) return 'ERROR';
+      if (!isFreshTelemetry) return 'STALE';
+      if (recommendation === 'DATA_UNAVAILABLE') return 'DATA_UNAVAILABLE';
+      if ((basis.arbitragesPerHour ?? 0) === 0 && (bot.gridProfitUSD || 0) === 0) return 'IDLE';
+      return 'ACTIVE';
+    })(),
+    observationAgeMs:
+      bot.rawTelemetryPresence?.observedAt !== undefined
+        ? Math.max(0, nowMs - bot.rawTelemetryPresence.observedAt)
+        : !isFreshTelemetry && bot.uTime
+        ? Math.max(0, nowMs - bot.uTime)
+        : 0,
+    measurementWindowMs:
+      samples.length >= 2 ? Math.max(0, samples[samples.length - 1].ts - samples[0].ts) : null,
+    lastValidTelemetryAt:
+      samples.length > 0 ? samples[samples.length - 1].ts : prevState?.lastEvaluatedAt ?? null,
   };
 
   const prevCloseStreak = prevState?.consecutiveCloseCandidateCount ?? 0;

@@ -29,11 +29,13 @@ import {
   XPerpBotTypeRecommendation,
   XPerpCemSnapshot,
   XPerpCemState,
+  XPerpDataIntegrityStatus,
   XPerpDirectionOverrideMode,
   XPerpDirectionalGridCalculation,
   XPerpIaAsgAuditSnapshot,
   XPerpInventoryAdvisoryState,
   XPerpLiveEligibilityStatus,
+  XPerpMonitoringObservation,
   XPerpPostMortemCheck,
   XPerpPostMortemExitType,
   XPerpPostMortemVerdict,
@@ -76,6 +78,14 @@ import {
   evaluateCemRetrospectiveQuality,
   evaluatePortfolioCapitalEfficiency,
 } from './CapitalEfficiencyMonitor';
+import {
+  MONITORING_STALE_DEFAULT_MS,
+  appendMonitoringObservation,
+  buildMonitoringObservation,
+  buildRawTelemetryPresence,
+  computeBotMonitoringTelemetry,
+  summarizeFilledSubOrders,
+} from './gridEconomicRecoveryMonitor';
 import {
   computeAdaptiveAtrDecimals,
   computeAdaptiveGridDecimals,
@@ -773,6 +783,7 @@ interface PersistedBtcSignalsState {
   botEntryContexts?: Record<string, XPerpBotEntryContext>;
   inventoryAdvisoryStates?: Record<string, XPerpInventoryAdvisoryState>;
   cemStates?: Record<string, XPerpCemState>;
+  monitoringObservationsByAlgoId?: Record<string, XPerpMonitoringObservation[]>;
   botRiskLimitStates?: Record<string, { maxLossMarginPct: number; updatedAt: number }>;
   cooldownUntilByInstId?: Record<string, number>;
   attributionArchive?: XPerpAttributionRecord[];
@@ -2824,6 +2835,7 @@ export class BtcXPerpSignalMonitor {
     }
     this.stateFile = path.join(dataDir, this.assetSpec.stateFileName);
     this.state = this.loadState();
+    this.reconcileCachedTelemetryOnRead(Date.now());
     if (
       this.assetSpec.asset === 'TOP_MOVER' &&
       this.state.activeRecommendation &&
@@ -2900,6 +2912,7 @@ export class BtcXPerpSignalMonitor {
       botEntryContexts: {},
       inventoryAdvisoryStates: {},
       cemStates: {},
+      monitoringObservationsByAlgoId: {},
       botRiskLimitStates: {},
       cooldownUntilByInstId: {},
       attributionArchive: [],
@@ -3023,6 +3036,10 @@ export class BtcXPerpSignalMonitor {
           parsed.cemStates && typeof parsed.cemStates === 'object'
             ? parsed.cemStates
             : {},
+        monitoringObservationsByAlgoId:
+          parsed.monitoringObservationsByAlgoId && typeof parsed.monitoringObservationsByAlgoId === 'object'
+            ? parsed.monitoringObservationsByAlgoId
+            : {},
         botRiskLimitStates:
           parsed.botRiskLimitStates && typeof parsed.botRiskLimitStates === 'object'
             ? parsed.botRiskLimitStates
@@ -3037,6 +3054,76 @@ export class BtcXPerpSignalMonitor {
       };
     } catch {
       return defaults;
+    }
+  }
+
+  /**
+   * Re-evaluates cached activeBots monitoringTelemetry against `nowMs` and `MONITORING_STALE_DEFAULT_MS`
+   * so persisted session telemetry is NEVER presented as ACTIVE after server restart or delayed sync,
+   * while preserving `lastValidValue` separately as historical reference.
+   */
+  private reconcileCachedTelemetryOnRead(
+    nowMs: number = Date.now(),
+    syncErrored: boolean = Boolean(this.lastBotSyncError),
+    syncErrorMessage: string | undefined = this.lastBotSyncError
+  ): void {
+    if (!Array.isArray(this.state.activeBots) || this.state.activeBots.length === 0) return;
+    if (!this.state.monitoringObservationsByAlgoId || typeof this.state.monitoringObservationsByAlgoId !== 'object') {
+      this.state.monitoringObservationsByAlgoId = {};
+    }
+    for (const cachedBot of this.state.activeBots) {
+      const obs = this.state.monitoringObservationsByAlgoId[cachedBot.algoId] || [];
+      const observedAt =
+        cachedBot.rawTelemetryPresence?.observedAt ??
+        cachedBot.monitoringTelemetry?.lastObservedAt ??
+        cachedBot.uTime ??
+        this.state.lastBotSyncAt ??
+        0;
+      const isFresh =
+        !syncErrored &&
+        observedAt > 0 &&
+        Math.max(0, nowMs - observedAt) <= MONITORING_STALE_DEFAULT_MS;
+      cachedBot.monitoringTelemetry = computeBotMonitoringTelemetry({
+        bot: cachedBot,
+        observations: obs,
+        autoManagement: this.state.config.autoManagement,
+        isFreshTelemetry: isFresh,
+        syncErrored,
+        syncErrorMessage: syncErrored ? syncErrorMessage : cachedBot.rawTelemetryPresence?.syncErrorMessage,
+        lastBotSyncAt: this.state.lastBotSyncAt,
+        nowMs,
+      });
+    }
+  }
+
+  /**
+   * Records an explicit per-bot `{ error: true, ts }` marker in `monitoringObservationsByAlgoId`
+   * and updates `monitoringTelemetry` to ERROR without erasing historical `lastValidValue`.
+   */
+  private recordBotSyncOutageError(errorMessage: string, errNow: number = Date.now()): void {
+    if (!this.state.monitoringObservationsByAlgoId || typeof this.state.monitoringObservationsByAlgoId !== 'object') {
+      this.state.monitoringObservationsByAlgoId = {};
+    }
+    for (const cachedBot of this.state.activeBots) {
+      const prevObs = this.state.monitoringObservationsByAlgoId[cachedBot.algoId] || [];
+      const errObs = buildMonitoringObservation({
+        bot: cachedBot,
+        isFreshTelemetry: false,
+        syncErrored: true,
+        nowMs: errNow,
+      });
+      const nextObs = appendMonitoringObservation(prevObs, errObs);
+      this.state.monitoringObservationsByAlgoId[cachedBot.algoId] = nextObs;
+      cachedBot.monitoringTelemetry = computeBotMonitoringTelemetry({
+        bot: cachedBot,
+        observations: nextObs,
+        autoManagement: this.state.config.autoManagement,
+        isFreshTelemetry: false,
+        syncErrored: true,
+        syncErrorMessage: errorMessage,
+        lastBotSyncAt: this.state.lastBotSyncAt,
+        nowMs: errNow,
+      });
     }
   }
 
@@ -3768,7 +3855,8 @@ export class BtcXPerpSignalMonitor {
     };
   }
 
-  public getStatusSummary(): BtcSignalsStatusSummary {
+  public getStatusSummary(nowMs: number = Date.now()): BtcSignalsStatusSummary {
+    this.reconcileCachedTelemetryOnRead(nowMs, Boolean(this.lastBotSyncError), this.lastBotSyncError);
     const rec = this.state.activeRecommendation;
     const dynBase =
       this.assetSpec.asset === 'TOP_MOVER'
@@ -3788,6 +3876,31 @@ export class BtcXPerpSignalMonitor {
       this.assetSpec.asset === 'TOP_MOVER'
         ? sanitizeTopMoverSelection(this.state.config.topMoverSelection)
         : undefined;
+
+    const botStatuses: XPerpDataIntegrityStatus[] = this.state.activeBots
+      .map((b) => b.monitoringTelemetry?.overallIntegrityStatus)
+      .filter((s): s is XPerpDataIntegrityStatus => Boolean(s));
+    let botMonitoringStatus: XPerpDataIntegrityStatus | undefined;
+    if (botStatuses.length > 0) {
+      if (botStatuses.includes('ERROR')) botMonitoringStatus = 'ERROR';
+      else if (botStatuses.includes('STALE')) botMonitoringStatus = 'STALE';
+      else if (botStatuses.includes('DATA_UNAVAILABLE')) botMonitoringStatus = 'DATA_UNAVAILABLE';
+      else if (botStatuses.every((s) => s === 'IDLE')) botMonitoringStatus = 'IDLE';
+      else botMonitoringStatus = 'ACTIVE';
+    } else if (this.lastBotSyncError && this.state.activeBots.length > 0) {
+      botMonitoringStatus = 'ERROR';
+    }
+
+    const botAges = this.state.activeBots
+      .map((b) => b.monitoringTelemetry?.observationAgeMs)
+      .filter((a): a is number => typeof a === 'number' && Number.isFinite(a));
+    const monitoringObservationAgeMs =
+      botAges.length > 0
+        ? Math.max(...botAges)
+        : this.state.lastBotSyncAt > 0
+        ? Math.max(0, nowMs - this.state.lastBotSyncAt)
+        : null;
+
     return {
       asset: this.assetSpec.asset,
       baseSymbol: dynBase,
@@ -3819,6 +3932,8 @@ export class BtcXPerpSignalMonitor {
       cooldownUntilByInstId: this.getActiveCooldownMap(),
       lastAnalysisAt: this.state.lastAnalysisAt,
       lastBotSyncAt: this.state.lastBotSyncAt,
+      botMonitoringStatus,
+      monitoringObservationAgeMs,
     };
   }
 
@@ -3849,7 +3964,8 @@ export class BtcXPerpSignalMonitor {
     return null;
   }
 
-  public getFullStatus(): BtcSignalsFullStatus {
+  public getFullStatus(nowMs: number = Date.now()): BtcSignalsFullStatus {
+    this.reconcileCachedTelemetryOnRead(nowMs, Boolean(this.lastBotSyncError), this.lastBotSyncError);
     const archive = this.getAttributionArchive();
     const rec = this.state.activeRecommendation;
     const dynBase =
@@ -4097,7 +4213,25 @@ export class BtcXPerpSignalMonitor {
     return 0;
   }
 
-  private mapRawBot(raw: any, fallbackPrice: number): BtcMonitoredBot {
+  private mapRawBot(
+    raw: any,
+    fallbackPrice: number,
+    telemetryMeta?: {
+      observedAt?: number;
+      detailsFetched?: boolean;
+      detailsErrored?: boolean;
+      syncErrored?: boolean;
+      syncErrorMessage?: string;
+    }
+  ): BtcMonitoredBot {
+    const rawTelemetryPresence = buildRawTelemetryPresence({
+      raw,
+      observedAt: telemetryMeta?.observedAt ?? Date.now(),
+      detailsFetched: telemetryMeta?.detailsFetched ?? false,
+      detailsErrored: telemetryMeta?.detailsErrored ?? false,
+      syncErrored: telemetryMeta?.syncErrored ?? false,
+      syncErrorMessage: telemetryMeta?.syncErrorMessage,
+    });
     const algoId = String(raw.algoId || '');
     const instId = String(raw.instId || this.state.instId);
     const rawDir = String(raw.direction || 'neutral').toLowerCase();
@@ -4314,6 +4448,7 @@ export class BtcXPerpSignalMonitor {
       rangeShiftDirection: this.state.botRangeHistory?.[algoId]?.shiftDirection ?? raw.rangeShiftDirection,
       previousMinPx: this.state.botRangeHistory?.[algoId]?.prevMinPx ?? raw.previousMinPx,
       previousMaxPx: this.state.botRangeHistory?.[algoId]?.prevMaxPx ?? raw.previousMaxPx,
+      rawTelemetryPresence,
       cTime: parseInt(raw.cTime || String(Date.now()), 10) || Date.now(),
       uTime: parseInt(raw.uTime || String(Date.now()), 10) || Date.now(),
     };
@@ -4453,10 +4588,10 @@ export class BtcXPerpSignalMonitor {
       if (!this.okxPort.hasCredentials()) {
         this.lastBotSyncError =
           'Cheile API OKX nu sunt configurate. Configurează API Key, Secret și Passphrase în tabul [5: CONEXIUNE OKX EEA].';
+        this.recordBotSyncOutageError(this.lastBotSyncError, Date.now());
         await this.evaluateClosedBotsPostMortem(new Map());
         const cap = await this.checkCapitalAvailability(false);
         await this.checkAndHandleSignalInvalidation(this.hasActiveRunningBot(), cap.hasFreeCapital);
-        this.state.lastBotSyncAt = Date.now();
         this.saveState();
         this.scheduleRefreshIfMissingProposal();
         return { activeBots: this.state.activeBots, newlyClosedBots: [] };
@@ -4467,9 +4602,9 @@ export class BtcXPerpSignalMonitor {
         this.lastBotSyncError =
           authStatus?.message ||
           'Autentificarea OKX este suspendată (Cod 50105 / cheie invalidă). Verifică acreditările în tabul [5: CONEXIUNE OKX EEA].';
+        this.recordBotSyncOutageError(this.lastBotSyncError, Date.now());
         const cap = await this.checkCapitalAvailability(false);
         await this.checkAndHandleSignalInvalidation(this.hasActiveRunningBot(), cap.hasFreeCapital);
-        this.state.lastBotSyncAt = Date.now();
         this.saveState();
         this.scheduleRefreshIfMissingProposal();
         return { activeBots: this.state.activeBots, newlyClosedBots: [] };
@@ -4483,9 +4618,9 @@ export class BtcXPerpSignalMonitor {
 
       if (pendingError && pendingRaw.length === 0) {
         this.lastBotSyncError = pendingError;
+        this.recordBotSyncOutageError(pendingError, Date.now());
         const cap = await this.checkCapitalAvailability(false);
         await this.checkAndHandleSignalInvalidation(this.hasActiveRunningBot(), cap.hasFreeCapital);
-        this.state.lastBotSyncAt = Date.now();
         this.saveState();
         this.scheduleRefreshIfMissingProposal();
         return { activeBots: this.state.activeBots, newlyClosedBots: [] };
@@ -4569,7 +4704,11 @@ export class BtcXPerpSignalMonitor {
           this.okxPort.registerRpiSymbols?.([botInst]);
         }
         const fallbackPx = await getFallbackPriceForInst(botInst, algoId);
-        const mapped = this.mapRawBot(merged, fallbackPx);
+        const mapped = this.mapRawBot(merged, fallbackPx, {
+          observedAt: Date.now(),
+          detailsFetched: Boolean(details),
+          detailsErrored,
+        });
         if (mapped.state === 'running' || mapped.state === 'stopping') {
           activeBots.push(mapped);
           if (details || (!detailsErrored && (raw.totalPnl !== undefined || raw.gridProfit !== undefined))) {
@@ -4601,7 +4740,11 @@ export class BtcXPerpSignalMonitor {
           this.okxPort.registerRpiSymbols?.([botInst]);
         }
         const fallbackPx = await getFallbackPriceForInst(botInst, trackedId);
-        const mapped = this.mapRawBot(details, fallbackPx);
+        const mapped = this.mapRawBot(details, fallbackPx, {
+          observedAt: Date.now(),
+          detailsFetched: true,
+          detailsErrored: false,
+        });
         if (mapped.state === 'running' || mapped.state === 'stopping') {
           activeBots.push(mapped);
           freshTelemetryIds.add(trackedId);
@@ -4705,6 +4848,39 @@ export class BtcXPerpSignalMonitor {
       // Independent, strictly READ-ONLY Capital Efficiency Monitor (CEM) evaluation across active bots
       this.evaluateCapitalEfficiencyForActiveBots(activeBots, freshTelemetryIds);
 
+      // Strictly READ-ONLY TB5 Data Integrity + Economic Recovery + Temporal + Productivity + SL Clarification + IA-ASG/CEM reconciliation
+      if (!this.state.monitoringObservationsByAlgoId || typeof this.state.monitoringObservationsByAlgoId !== 'object') {
+        this.state.monitoringObservationsByAlgoId = {};
+      }
+      const monitoringNowMs = Date.now();
+      for (const bot of activeBots) {
+        const isFreshBot = freshTelemetryIds.has(bot.algoId);
+        const hasSyncErr = Boolean(
+          bot.rawTelemetryPresence?.syncErrored || bot.rawTelemetryPresence?.detailsErrored
+        );
+        const isFreshMonitoringPoll =
+          isFreshBot || (!hasSyncErr && pendingAlgoIds.has(bot.algoId));
+        const obs = buildMonitoringObservation({
+          bot,
+          isFreshTelemetry: isFreshMonitoringPoll,
+          syncErrored: hasSyncErr,
+          nowMs: monitoringNowMs,
+        });
+        const prevObs = this.state.monitoringObservationsByAlgoId[bot.algoId] || [];
+        const nextObs = appendMonitoringObservation(prevObs, obs);
+        this.state.monitoringObservationsByAlgoId[bot.algoId] = nextObs;
+        bot.monitoringTelemetry = computeBotMonitoringTelemetry({
+          bot,
+          observations: nextObs,
+          autoManagement: this.state.config.autoManagement,
+          isFreshTelemetry: isFreshMonitoringPoll,
+          syncErrored: hasSyncErr,
+          syncErrorMessage: bot.rawTelemetryPresence?.syncErrorMessage,
+          lastBotSyncAt: monitoringNowMs,
+          nowMs: monitoringNowMs,
+        });
+      }
+
       const mergedClosedBots = Array.from(closedMap.values())
         .map((cb) => this.enrichClosedBotMetadata(cb))
         .sort((a, b) => b.uTime - a.uTime);
@@ -4780,6 +4956,8 @@ export class BtcXPerpSignalMonitor {
       return { activeBots, newlyClosedBots };
     } catch (err: any) {
       this.lastBotSyncError = err?.message || 'Eroare la sincronizarea boților BTC OKX';
+      this.recordBotSyncOutageError(this.lastBotSyncError, Date.now());
+      this.saveState();
       return { activeBots: this.state.activeBots, newlyClosedBots: [] };
     } finally {
       this.isSyncingBots = false;
@@ -5674,6 +5852,11 @@ export class BtcXPerpSignalMonitor {
         if (!activeIds.has(id)) delete this.state.cemStates[id];
       }
     }
+    if (this.state.monitoringObservationsByAlgoId) {
+      for (const id of Object.keys(this.state.monitoringObservationsByAlgoId)) {
+        if (!activeIds.has(id)) delete this.state.monitoringObservationsByAlgoId[id];
+      }
+    }
     if (this.state.botAutoProtectStates) {
       for (const id of Object.keys(this.state.botAutoProtectStates)) {
         if (!activeIds.has(id)) delete this.state.botAutoProtectStates[id];
@@ -5862,16 +6045,30 @@ export class BtcXPerpSignalMonitor {
 
   private async enrichBotExactOkxPositionsAndOrders(bot: BtcMonitoredBot): Promise<void> {
     if (!bot?.algoId) return;
+    const posQueried = Boolean(this.okxPort.getNativeContractGridPositions);
+    const subQueried = Boolean(this.okxPort.getNativeContractGridSubOrders);
+    let positionsErrored = false;
+    let liveErrored = false;
+    let filledErrored = false;
     try {
       const [posRes, liveOrdRes, filledOrdRes] = await Promise.all([
         this.okxPort.getNativeContractGridPositions
-          ? this.okxPort.getNativeContractGridPositions(bot.algoId, false).catch(() => [])
+          ? this.okxPort.getNativeContractGridPositions(bot.algoId, false).catch(() => {
+              positionsErrored = true;
+              return [];
+            })
           : Promise.resolve([]),
         this.okxPort.getNativeContractGridSubOrders
-          ? this.okxPort.getNativeContractGridSubOrders(bot.algoId, 'live', false).catch(() => [])
+          ? this.okxPort.getNativeContractGridSubOrders(bot.algoId, 'live', false).catch(() => {
+              liveErrored = true;
+              return [];
+            })
           : Promise.resolve([]),
         this.okxPort.getNativeContractGridSubOrders
-          ? this.okxPort.getNativeContractGridSubOrders(bot.algoId, 'filled', false).catch(() => [])
+          ? this.okxPort.getNativeContractGridSubOrders(bot.algoId, 'filled', false).catch(() => {
+              filledErrored = true;
+              return [];
+            })
           : Promise.resolve([]),
       ]);
       if (Array.isArray(posRes) && posRes.length > 0) {
@@ -5904,12 +6101,30 @@ export class BtcXPerpSignalMonitor {
         if (Number.isFinite(imr) && imr >= 0) bot.exactImrUSD = parseFloat(imr.toFixed(4));
         if (Number.isFinite(mmr) && mmr >= 0) bot.exactMmrUSD = parseFloat(mmr.toFixed(4));
       }
-      if (Array.isArray(liveOrdRes) && (liveOrdRes.length > 0 || this.okxPort.getNativeContractGridSubOrders)) {
+      if (!liveErrored && Array.isArray(liveOrdRes) && (liveOrdRes.length > 0 || subQueried)) {
         bot.liveGridOrderCount = liveOrdRes.length;
       }
-      if (Array.isArray(filledOrdRes) && (filledOrdRes.length > 0 || this.okxPort.getNativeContractGridSubOrders)) {
+      if (!filledErrored && Array.isArray(filledOrdRes) && (filledOrdRes.length > 0 || subQueried)) {
         bot.filledGridOrderCount = filledOrdRes.length;
       }
+      if (bot.rawTelemetryPresence) {
+        bot.rawTelemetryPresence.positionsQueried = posQueried;
+        bot.rawTelemetryPresence.positionsErrored = positionsErrored;
+        bot.rawTelemetryPresence.subOrdersLiveQueried = subQueried;
+        bot.rawTelemetryPresence.subOrdersLiveErrored = liveErrored;
+        bot.rawTelemetryPresence.subOrdersFilledQueried = subQueried;
+        bot.rawTelemetryPresence.subOrdersFilledErrored = filledErrored;
+        bot.rawTelemetryPresence.filledSubOrdersWindowTruncated =
+          !filledErrored && Array.isArray(filledOrdRes) && filledOrdRes.length >= 100;
+      }
+      bot.filledSubOrderSummary = summarizeFilledSubOrders({
+        filledOrders: !subQueried || filledErrored ? null : filledOrdRes,
+        queried: subQueried,
+        errored: filledErrored,
+        arbitrageNum: bot.arbitrageNum,
+        hasArbitrageNum: Boolean(bot.rawTelemetryPresence?.hasArbitrageNum),
+        lastArbitrageAt: this.state.botArbitrageTracking?.[bot.algoId]?.lastArbitrageAt,
+      });
     } catch {}
   }
 
@@ -7313,10 +7528,12 @@ export class BtcXPerpSignalMonitor {
         refreshed.exactMmrUSD = cachedBot.exactMmrUSD;
         refreshed.liveGridOrderCount = cachedBot.liveGridOrderCount;
         refreshed.filledGridOrderCount = cachedBot.filledGridOrderCount;
+        refreshed.filledSubOrderSummary = cachedBot.filledSubOrderSummary;
         refreshed.inventoryAdvisory = cachedBot.inventoryAdvisory;
         refreshed.iaAsgSnapshots = cachedBot.iaAsgSnapshots;
         refreshed.capitalEfficiency = cachedBot.capitalEfficiency;
         refreshed.cemSnapshots = cachedBot.cemSnapshots;
+        refreshed.monitoringTelemetry = cachedBot.monitoringTelemetry;
 
         this.applyBotLimitAdvisory(refreshed);
         this.trackBotRangeShiftAndWithdraw(refreshed);

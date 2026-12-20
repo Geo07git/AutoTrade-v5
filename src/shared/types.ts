@@ -2363,6 +2363,9 @@ export interface BtcMonitoredBot {
   iaAsgSnapshots?: XPerpIaAsgAuditSnapshot[];
   capitalEfficiency?: XPerpCemAssessment;
   cemSnapshots?: XPerpCemSnapshot[];
+  rawTelemetryPresence?: XPerpRawTelemetryPresence;
+  filledSubOrderSummary?: XPerpFilledSubOrderSummary;
+  monitoringTelemetry?: XPerpBotMonitoringTelemetry;
   cTime: number;
   uTime: number;
   confirmedClosedAt?: number;
@@ -2624,6 +2627,227 @@ export interface XPerpCemAssessment {
     capitalUtilizationScore: number | null;
     peerRelativeScore: number | null;
   };
+  dataIntegrityStatus?: XPerpDataIntegrityStatus;
+  observationAgeMs?: number | null;
+  measurementWindowMs?: number | null;
+  lastValidTelemetryAt?: number | null;
+}
+
+export type XPerpDataIntegrityStatus =
+  | 'ACTIVE'
+  | 'IDLE'
+  | 'DATA_UNAVAILABLE'
+  | 'STALE'
+  | 'ERROR';
+
+export interface XPerpRawTelemetryPresence {
+  observedAt: number;
+  hasPrice: boolean;
+  hasMargin: boolean;
+  hasGridProfit: boolean;
+  hasFloatProfit: boolean;
+  hasTotalPnl: boolean;
+  hasFee: boolean;
+  hasFundingFee: boolean;
+  hasArbitrageNum: boolean;
+  detailsFetched: boolean;
+  detailsErrored: boolean;
+  syncErrored: boolean;
+  syncErrorMessage?: string;
+  positionsQueried: boolean;
+  positionsErrored: boolean;
+  subOrdersLiveQueried: boolean;
+  subOrdersLiveErrored: boolean;
+  subOrdersFilledQueried: boolean;
+  subOrdersFilledErrored: boolean;
+  filledSubOrdersWindowTruncated?: boolean;
+}
+
+export interface XPerpFilledSubOrderSummary {
+  totalExecutions: number | null;
+  buyExecutions: number | null;
+  sellExecutions: number | null;
+  completeCycles: number | null;
+  completeCyclesStatus: 'VERIFIED' | 'DATA_UNAVAILABLE';
+  completeCyclesSource?: 'SUB_ORDERS_GROUP_MATCH' | 'OKX_ARBITRAGE_NUM' | 'UNAVAILABLE';
+  lastExecutionAt: number | null;
+  isTruncated?: boolean;
+  sourceStatus: XPerpDataIntegrityStatus;
+  reason?: string;
+}
+
+export interface XPerpMetricIntegrityEntry {
+  status: XPerpDataIntegrityStatus;
+  value: number | null;
+  lastValidValue: number | null;
+  lastValidAt: number | null;
+  lastObservedAt: number | null;
+  ageMs: number | null;
+  measurementWindowMs: number | null;
+  isUsingHistoricalValue: boolean;
+  reason?: string;
+}
+
+export type XPerpEconomicRecoveryTrend =
+  | 'RECOVERING'
+  | 'STABLE'
+  | 'DETERIORATING'
+  | 'DATA_UNAVAILABLE';
+
+export type XPerpRecoveryRatioState = 'AVAILABLE' | 'NO_UNPAIRED_LOSS' | 'DATA_UNAVAILABLE';
+
+export interface XPerpEconomicRecoveryReport {
+  isReadOnly: true;
+  dataStatus: XPerpDataIntegrityStatus;
+  grossGridProfitUSD: number | null;
+  accumulatedFeesUSD: number | null;
+  netGridProfitUSD: number | null;
+  unpairedPnlUSD: number | null;
+  accumulatedFundingUSD: number | null;
+  netRealizablePnlUSD: number | null;
+  netRealizablePnlPct: number | null;
+  estimatedExitCostUSD: number | null;
+  accountingBasisNote: string;
+  recoveryRatioPct: number | null;
+  recoveryRatioState: XPerpRecoveryRatioState;
+  recoveryRatioDeltaPp: number | null;
+  recoveryTrend: XPerpEconomicRecoveryTrend;
+  recoveryTrendReason: string;
+  gridMinusUnpairedLossUSD: number | null;
+  netGridProfitRatePerHourUSD: number | null;
+  unpairedPnlRatePerHourUSD: number | null;
+  observationCount: number;
+  effectiveDurationMs: number;
+  lastValidAt: number | null;
+}
+
+export type XPerpTemporalWindowKey = '5m' | '15m' | '30m' | '60m' | '4h';
+
+export type XPerpTemporalConfidence = 'LOW' | 'MEDIUM' | 'HIGH' | 'INSUFFICIENT_DATA';
+
+export interface XPerpTemporalWindowMetrics {
+  windowKey: XPerpTemporalWindowKey;
+  windowLabel: string;
+  windowMs: number;
+  status: 'OK' | 'INSUFFICIENT_DATA' | 'STALE';
+  confidence: XPerpTemporalConfidence;
+  observationCount: number;
+  effectiveDurationMs: number;
+  measuredGridProfitNetUSD: number | null;
+  extrapolatedGridProfitNetPerHourUSD: number | null;
+  measuredUnpairedPnlUSD: number | null;
+  extrapolatedUnpairedPnlPerHourUSD: number | null;
+  measuredNetRealizablePnlUSD: number | null;
+  extrapolatedNetRealizablePnlPerHourUSD: number | null;
+  recoveryRatioDeltaPp: number | null;
+  measuredExecutions: number | null;
+  extrapolatedExecutionsPerHour: number | null;
+  gridProductivityNetPerExecUSD: number | null;
+  reason?: string;
+}
+
+export interface XPerpGridProductivityReport {
+  dataStatus: XPerpDataIntegrityStatus;
+  totalExecutions: number | null;
+  buyExecutions: number | null;
+  sellExecutions: number | null;
+  completeCycles: number | null;
+  completeCyclesStatus: 'VERIFIED' | 'DATA_UNAVAILABLE';
+  completeCyclesSource?: 'SUB_ORDERS_GROUP_MATCH' | 'OKX_ARBITRAGE_NUM' | 'UNAVAILABLE';
+  grossGridProfitUSD: number | null;
+  accumulatedFeesUSD: number | null;
+  netGridProfitUSD: number | null;
+  netGridProfitPerHourUSD: number | null;
+  lastExecutionAt: number | null;
+  timeSinceLastExecutionMs: number | null;
+  arbPerHour: number | null;
+  isTruncated?: boolean;
+  reason?: string;
+}
+
+export interface XPerpSlTierItem {
+  kind: 'NATIVE_OKX' | 'ADAPTIVE_TB5' | 'RISK_CALCULATED';
+  label: string;
+  source: string;
+  slMarginPct: number | null;
+  triggerPx: number | null;
+  estimatedLossUSD: number | null;
+  syncStatus: string;
+  syncStatusLabel: string;
+  updatedAt: number | null;
+  note?: string;
+}
+
+export interface XPerpSlClarification {
+  nativeOkx: XPerpSlTierItem;
+  adaptiveTb5: XPerpSlTierItem;
+  riskCalculated: XPerpSlTierItem;
+  slBeforeBand: boolean | null;
+  activeLevelsUntilSl: number | null;
+  unusedLevelsAtSl: number | null;
+  slTooCloseToPrice: boolean | null;
+  slNeedsUpdate: boolean;
+  riskGeometryEstimated: boolean;
+  riskGeometryUnavailableReason?: string;
+}
+
+export interface XPerpIaAsgCemReconciliation {
+  isInformativeOnly: true;
+  alignmentStatus:
+    | 'ALIGNED_HEALTHY'
+    | 'ALIGNED_EXIT_RISK'
+    | 'DIVERGENT_CONDITIONAL_HOLD'
+    | 'DATA_UNAVAILABLE';
+  summaryBadge: string;
+  iaAsgAction: XPerpInventoryAction | 'DATA_UNAVAILABLE';
+  iaAsgIpi: number | null;
+  cemRecommendation: XPerpCemRecommendation | 'DATA_UNAVAILABLE';
+  cemScore: number | null;
+  explanation: string;
+}
+
+export interface XPerpMonitoringObservation {
+  ts: number;
+  valid: boolean;
+  stale: boolean;
+  error: boolean;
+  px: number | null;
+  grossGridProfitUSD: number | null;
+  feeUSD: number | null;
+  netGridProfitUSD: number | null;
+  floatProfitUSD: number | null;
+  fundingFeeUSD: number | null;
+  totalPnlUSD: number | null;
+  netRealizablePnlUSD: number | null;
+  netRealizablePnlPct: number | null;
+  recoveryRatioPct: number | null;
+  arbitrageNum: number | null;
+  arbPerHour?: number | null;
+  netGridProfitPerHourUSD?: number | null;
+  totalExecutions: number | null;
+  execTruncated?: boolean;
+}
+
+export interface XPerpBotMonitoringTelemetry {
+  computedAt: number;
+  lastObservedAt: number | null;
+  observationAgeMs: number | null;
+  measurementWindowMs: number | null;
+  overallIntegrityStatus: XPerpDataIntegrityStatus;
+  dataIntegrity: {
+    gridExecutions: XPerpMetricIntegrityEntry;
+    gridProfit: XPerpMetricIntegrityEntry;
+    unpairedPnl: XPerpMetricIntegrityEntry;
+    arbPerHour: XPerpMetricIntegrityEntry;
+    gridProductivity: XPerpMetricIntegrityEntry;
+    cem: XPerpMetricIntegrityEntry;
+    cemHistory: XPerpMetricIntegrityEntry;
+  };
+  economicRecovery: XPerpEconomicRecoveryReport;
+  temporalWindows: XPerpTemporalWindowMetrics[];
+  gridProductivity: XPerpGridProductivityReport;
+  slClarification: XPerpSlClarification;
+  iaAsgCemReconciliation: XPerpIaAsgCemReconciliation;
 }
 
 export interface XPerpCemState {
@@ -2791,6 +3015,8 @@ export interface BtcSignalsStatusSummary {
   cooldownUntilByInstId?: Record<string, number>;
   lastAnalysisAt: number;
   lastBotSyncAt: number;
+  botMonitoringStatus?: XPerpDataIntegrityStatus;
+  monitoringObservationAgeMs?: number | null;
 }
 
 export interface BtcSignalsFullStatus {
