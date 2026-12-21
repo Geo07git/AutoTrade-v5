@@ -34,6 +34,7 @@ import {
   XPerpLiveExecutionRecord,
   XPerpPortfolioRiskSnapshot,
   XPerpTrailingTpState,
+  UpDownScannerReport,
 } from '../../shared/types';
 import { IExecutionAdapter } from '../exchange/IExecutionAdapter';
 import {
@@ -58,6 +59,7 @@ import {
   type XPerpCapitalAvailability,
   type XPerpTrailingControlPort,
 } from '../engine/grid/BtcXPerpSignalMonitor';
+import { UpDownMovementScannerService } from '../engine/grid/upDownMovementScanner';
 import {
   computeAttributionSummary,
   computePortfolioCorrelationAndExposure,
@@ -207,6 +209,7 @@ export class TradeBot {
   private ethSignalMonitor: BtcXPerpSignalMonitor;
   private zecSignalMonitor: BtcXPerpSignalMonitor;
   private topMoverSignalMonitor: BtcXPerpSignalMonitor;
+  private upDownScanner: UpDownMovementScannerService;
   private lastXPerpRankingChangeKey: string = '';
   private lastXPerpLiveDecision?: XPerpLiveExecutionRecord;
 
@@ -489,6 +492,8 @@ export class TradeBot {
       },
       findTopGainerXPerpCandidate: (opts?: { maxPriceUSDT?: number; excludeBaseAssets?: string[] }) =>
         this.okxAdapter.findTopGainerXPerpCandidate(opts),
+      getTradableXPerpScanPool: (opts?: { maxCandidates?: number; minTurnover24hUSDT?: number }) =>
+        this.okxAdapter.getTradableXPerpScanPool(opts),
       registerRpiSymbols: (instIds: string[]) => this.okxAdapter.registerRpiSymbols(instIds),
       getAutoLimitBotLevels: (algoId: string) => {
         const b = this.gridEngine.getBot(algoId);
@@ -603,6 +608,15 @@ export class TradeBot {
       onAuditEvent: xPerpAuditHook,
       onBotClosedEvent: onAnyXPerpBotClosed,
       onStopBotViaTradeBot: xPerpStopViaTradeBot,
+    });
+
+    this.upDownScanner = new UpDownMovementScannerService({
+      getTradableXPerpScanPool: (opts) => this.okxAdapter.getTradableXPerpScanPool(opts),
+      getKlines: (symbol, interval, limit) => this.okxAdapter.getKlines(symbol, interval, limit),
+      getFeeRates: () => {
+        const info = this.okxAdapter.getCachedFeeTierInfo();
+        return { makerFeeRate: info.makerFeeRate, takerFeeRate: info.takerFeeRate };
+      },
     });
 
     // DeepSeek autonomous agent — decision layer on top of the OKX native grid engine.
@@ -3523,6 +3537,12 @@ export class TradeBot {
       this.zecSignalMonitor.syncMonitoredBots(),
       this.topMoverSignalMonitor.syncMonitoredBots(),
     ]);
+  }
+
+  public async getUpDownMovementScanner(options?: {
+    forceRefresh?: boolean;
+  }): Promise<UpDownScannerReport> {
+    return this.upDownScanner.scan(options);
   }
 
   public updateBtcSignalsConfig(

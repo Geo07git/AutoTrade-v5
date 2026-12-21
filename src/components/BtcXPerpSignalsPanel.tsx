@@ -29,6 +29,9 @@ import {
   XPerpTemporalConfidence,
   XPerpTopMoverSelectionMode,
   XPerpVolatilityRegime,
+  UpDownRankingMode,
+  UpDownScannerInstrumentResult,
+  UpDownScannerReport,
 } from '../shared/types';
 import {
   Activity,
@@ -338,6 +341,13 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
   const [trailingDrafts, setTrailingDrafts] = useState<
     Record<string, { initialTpPct: string; pullbackPp: string }>
   >({});
+  const [upDownReport, setUpDownReport] = useState<UpDownScannerReport | null>(null);
+  const [upDownLoading, setUpDownLoading] = useState<boolean>(false);
+  const [upDownError, setUpDownError] = useState<string | null>(null);
+  const [upDownRankingMode, setUpDownRankingMode] = useState<UpDownRankingMode>('GRID_CANDIDATE');
+  const [upDownExpandedRows, setUpDownExpandedRows] = useState<Record<string, boolean>>({});
+  const [upDownCollapsed, setUpDownCollapsed] = useState<boolean>(false);
+  const [selectingScannerInstId, setSelectingScannerInstId] = useState<string | null>(null);
   const [savingTrailingAlgoId, setSavingTrailingAlgoId] = useState<string | null>(null);
   const [savingProfitLockAlgoId, setSavingProfitLockAlgoId] = useState<string | null>(null);
   const [botControlDrafts, setBotControlDrafts] = useState<
@@ -468,6 +478,25 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
     [selectedAsset, applyServerOverview]
   );
 
+  const fetchUpDownScanner = useCallback(async (forceRefresh = false) => {
+    setUpDownLoading(true);
+    setUpDownError(null);
+    try {
+      const qs = forceRefresh ? '?refresh=1' : '';
+      const res = await fetch(`/api/bot/btc-signals/updown-scanner${qs}`);
+      const data = await res.json();
+      if (data?.success && data.report) {
+        setUpDownReport(data.report);
+      } else {
+        setUpDownError(data?.error || 'Eroare la scanarea UP/DOWN _UM_XPERP.');
+      }
+    } catch (err: any) {
+      setUpDownError(err?.message || 'Eroare de rețea la scannerul UP/DOWN.');
+    } finally {
+      setUpDownLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
     void fetchStatus(true, selectedAsset);
     const interval = setInterval(() => {
@@ -475,6 +504,15 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
     }, 10_000);
     return () => clearInterval(interval);
   }, [fetchStatus, selectedAsset]);
+
+  useEffect(() => {
+    if (selectedAsset !== 'TOP_MOVER') return;
+    void fetchUpDownScanner(false);
+    const interval = setInterval(() => {
+      void fetchUpDownScanner(false);
+    }, 60_000);
+    return () => clearInterval(interval);
+  }, [selectedAsset, fetchUpDownScanner]);
 
   useEffect(() => {
     if (rpiConfig) {
@@ -713,6 +751,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
     preferredGridNum?: number | null;
     preferredDirectionMode?: XPerpDirectionOverrideMode;
     topMoverSelection?: XPerpTopMoverSelectionMode;
+    selectedTopMoverInstId?: string | null;
     trackedAlgoIds?: string[];
     stopOnConfirmedCounterSignal?: boolean;
     cooldownMinutes?: number;
@@ -763,8 +802,10 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
             : patch.preferredDirectionMode;
         const notifyMsg =
           patch.topMoverSelection !== undefined
-            ? `TOP 24H comutat pe ${
-                patch.topMoverSelection === 'TOP_LOSER'
+            ? `TOP MOVERS comutat pe ${
+                patch.topMoverSelection === 'SCANNER'
+                  ? `Scanner (${patch.selectedTopMoverInstId || 'selectat'})`
+                  : patch.topMoverSelection === 'TOP_LOSER'
                   ? 'Cădere 24h (#3 · LONG)'
                   : patch.topMoverSelection === 'BACKUP'
                   ? 'Varianta de Rezervă (#2)'
@@ -812,6 +853,18 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
       onNotify({ type: 'error', text: err?.message || 'Eroare de rețea la salvare.' });
     } finally {
       setIsSavingConfig(false);
+    }
+  };
+
+  const handleSelectScannerInstrument = async (item: UpDownScannerInstrumentResult) => {
+    setSelectingScannerInstId(item.instId);
+    try {
+      await handleUpdateConfig({
+        topMoverSelection: 'SCANNER',
+        selectedTopMoverInstId: item.instId,
+      });
+    } finally {
+      setSelectingScannerInstId(null);
     }
   };
 
@@ -4272,12 +4325,16 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
               const btnLabel =
                 assetKey === 'TOP_MOVER'
                   ? sum?.baseSymbol
-                    ? `${sum.baseSymbol}-USD · TOP 24H${
-                        sum.topMoverSelection === 'TOP_LOSER'
-                          ? ' (Cădere)'
-                          : sum.topMoverSelection === 'BACKUP'
-                          ? ' (Rez.)'
-                          : ' ≤$0.20'
+                    ? `${sum.baseSymbol}-USD · ${
+                        sum.topMoverSelection === 'SCANNER'
+                          ? 'SCANNER'
+                          : `TOP 24H${
+                              sum.topMoverSelection === 'TOP_LOSER'
+                                ? ' (Cădere)'
+                                : sum.topMoverSelection === 'BACKUP'
+                                ? ' (Rez.)'
+                                : ' ≤$0.20'
+                            }`
                       }`
                     : 'TOP 24H ≤$0.20'
                   : `${assetKey}-USD UM X-PERP`;
@@ -4476,6 +4533,14 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                         </button>
                       );
                     })}
+                    {status.topMoverSelection === 'SCANNER' && status.selectedTopMoverInstId && (
+                      <span
+                        className="px-2 py-0.5 rounded text-[11px] font-mono font-bold bg-amber-400 text-black whitespace-nowrap"
+                        title={`Activ din Scanner UP/DOWN: ${status.selectedTopMoverInstId}`}
+                      >
+                        Scanner: {extractBaseSymbolFromXPerp(status.selectedTopMoverInstId)}
+                      </span>
+                    )}
                   </div>
                 </>
               )}
@@ -4521,6 +4586,788 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
           </div>
         )}
       </section>
+
+      {/* =================================================================== */}
+      {/* TB5 UP/DOWN MOVEMENT SCANNER (_UM_XPERP · READ-ONLY IN TOP MOVERS) */}
+      {/* =================================================================== */}
+      {selectedAsset === 'TOP_MOVER' && (
+        <section className="bg-zinc-950 border border-zinc-800 rounded p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-800 pb-2.5">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <Activity className="w-4 h-4 text-cyan-400 shrink-0" />
+              <h3 className="font-bold text-sm text-white">
+                Scanner UP/DOWN (_UM_XPERP · 5h · 1m + 5m)
+              </h3>
+              <span className="font-mono text-[11px] text-emerald-300">
+                READ-ONLY · Fără execuție automată
+              </span>
+              {upDownReport && (
+                <span className="font-mono text-[11px] text-zinc-400 tabular-nums">
+                  · Grid valide {upDownReport.gridValidCount ?? upDownReport.gridCandidates?.length ?? 0}/
+                  {upDownReport.scannedCount} · Eligibile {upDownReport.eligibleCount}/
+                  {upDownReport.scannedCount} (univers {upDownReport.universeCount}) · Refresh{' '}
+                  {upDownReport.refreshIntervalSec}s · {formatRoTime(upDownReport.generatedAt)}
+                </span>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <div
+                role="group"
+                aria-label="Clasament Scanner UP/DOWN"
+                className="inline-flex items-center bg-black border border-zinc-800 rounded p-0.5 gap-0.5"
+              >
+                {(
+                  [
+                    { id: 'GRID_CANDIDATE', label: 'GRID CANDIDATE' },
+                    { id: 'BEST_OPTIM', label: 'BEST OPTIM' },
+                    { id: 'FREQUENCY', label: 'FREQUENCY' },
+                    { id: 'AMPLITUDE', label: 'AMPLITUDE' },
+                  ] as Array<{ id: UpDownRankingMode; label: string }>
+                ).map((tab) => {
+                  const active = upDownRankingMode === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => setUpDownRankingMode(tab.id)}
+                      className={`px-2.5 py-1 rounded text-[11px] font-mono font-bold cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
+                        active
+                          ? 'bg-cyan-400 text-black'
+                          : 'text-zinc-400 hover:text-white hover:bg-zinc-900'
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <button
+                type="button"
+                disabled={upDownLoading}
+                onClick={() => void fetchUpDownScanner(true)}
+                className="px-2.5 py-1 rounded bg-zinc-900 hover:bg-zinc-800 disabled:opacity-50 border border-zinc-700 text-zinc-200 font-bold text-[11px] flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <RefreshCw className={`w-3 h-3 text-cyan-400 ${upDownLoading ? 'animate-spin' : ''}`} />
+                <span>{upDownLoading ? 'Scanează...' : 'Rescanează 5h'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setUpDownCollapsed((prev) => !prev)}
+                className="px-2 py-1 rounded bg-black hover:bg-zinc-900 border border-zinc-800 text-zinc-400 text-[11px] font-mono flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+              >
+                {upDownCollapsed ? (
+                  <>
+                    <ChevronRight className="w-3.5 h-3.5" />
+                    <span>Extinde</span>
+                  </>
+                ) : (
+                  <>
+                    <ChevronDown className="w-3.5 h-3.5" />
+                    <span>Restrânge</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+
+          {upDownError && (
+            <div className="bg-rose-950/30 border border-rose-500/40 rounded p-2 text-xs text-rose-300 flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>{upDownError}</span>
+            </div>
+          )}
+
+          {!upDownCollapsed && (
+            <>
+              {upDownLoading && !upDownReport ? (
+                <div className="py-6 text-center text-xs font-mono text-zinc-400">
+                  Se analizează ultimele 5h (300 lumânări 1m + 60 lumânări 5m finalizate) pentru _UM_XPERP...
+                </div>
+              ) : (() => {
+                const bestChoice = upDownReport?.theBestChoice;
+                const rankedRows =
+                  upDownRankingMode === 'GRID_CANDIDATE'
+                    ? upDownReport?.gridCandidates || []
+                    : upDownRankingMode === 'FREQUENCY'
+                    ? upDownReport?.byFrequency || []
+                    : upDownRankingMode === 'AMPLITUDE'
+                    ? upDownReport?.byAmplitude || []
+                    : upDownReport?.bestOptim || [];
+
+                return (
+                  <div className="space-y-3">
+                    {/* =================================================== */}
+                    {/* THE BEST CHOICE — Single Valid Candidate Summary      */}
+                    {/* =================================================== */}
+                    {bestChoice && (
+                      <div className="border border-zinc-800 rounded bg-black p-3.5 space-y-3">
+                        {bestChoice.status === 'VALID' && bestChoice.candidate ? (() => {
+                          const bc = bestChoice.candidate;
+                          const bcEval = bc.gridCandidate;
+                          const bcDec = computeAdaptivePriceDecimals(bc.currentPrice || 0, 'TOP_MOVER');
+                          const isBcSelected =
+                            status?.topMoverSelection === 'SCANNER' &&
+                            status?.selectedTopMoverInstId === bc.instId;
+                          const isBcSelecting = selectingScannerInstId === bc.instId;
+
+                          return (
+                            <>
+                              <div className="flex flex-wrap items-start justify-between gap-3 border-b border-zinc-800 pb-3">
+                                <div className="space-y-1">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <Award className="w-4 h-4 text-emerald-400 shrink-0" />
+                                    <span className="font-mono text-[11px] font-bold uppercase tracking-wider text-emerald-400">
+                                      THE BEST CHOICE
+                                    </span>
+                                    <span className="text-base font-black text-white">
+                                      {bc.baseSymbol}
+                                    </span>
+                                    <span className="font-mono text-xs text-zinc-400">
+                                      ({bc.instId})
+                                    </span>
+                                    <span className="font-mono text-xs text-zinc-200 tabular-nums">
+                                      {formatUsd(bc.currentPrice, bcDec)}
+                                    </span>
+                                    <span
+                                      className={`font-mono text-xs font-bold tabular-nums ${
+                                        bc.priceChange24hPct >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                                      }`}
+                                    >
+                                      {bc.priceChange24hPct >= 0 ? '+' : ''}
+                                      {bc.priceChange24hPct.toFixed(1)}%
+                                    </span>
+                                    {isBcSelected && (
+                                      <span className="font-mono text-[11px] font-bold text-amber-300">
+                                        [ACTIV ÎN TOP MOVERS]
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="font-mono text-[11px] text-zinc-400">
+                                    Toate cele 5 filtre eliminatorii trecute · Fee tier maker round-trip{' '}
+                                    <span className="text-zinc-200 tabular-nums">
+                                      {bcEval ? `${bcEval.makerRoundTripFeePct.toFixed(3)}%` : '0.040%'}
+                                    </span>{' '}
+                                    · Cost est.{' '}
+                                    <span className="text-zinc-200 tabular-nums">
+                                      {bcEval ? `${bcEval.estimatedRoundTripCostPct.toFixed(3)}%` : '—'}
+                                    </span>{' '}
+                                    · Direcția LONG/SHORT se stabilește exclusiv în fluxul TOP MOVERS.
+                                  </div>
+                                </div>
+
+                                <div className="flex items-center gap-3 shrink-0">
+                                  <div className="text-right font-mono tabular-nums">
+                                    <div className="text-[10px] uppercase tracking-wider text-zinc-400">
+                                      GRID CANDIDATE
+                                    </div>
+                                    <div className="text-xl font-black text-emerald-400 leading-tight">
+                                      {(bestChoice.gridCandidateScore ?? 0).toFixed(1)}
+                                      <span className="text-xs font-normal text-zinc-500"> / 100</span>
+                                    </div>
+                                    <div className="text-[10px] text-cyan-300">
+                                      Net post-fee: {bcEval ? `${bcEval.netSwingAmplitudeAfterFeesPct.toFixed(2)}%` : '—'}/swing
+                                    </div>
+                                  </div>
+
+                                  <button
+                                    type="button"
+                                    disabled={
+                                      isSavingConfig ||
+                                      isAnalyzingNow ||
+                                      Boolean(selectingScannerInstId) ||
+                                      isBcSelected
+                                    }
+                                    onClick={() => void handleSelectScannerInstrument(bc)}
+                                    className={`px-3 py-1.5 rounded text-xs font-bold cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0 transition-colors ${
+                                      isBcSelected
+                                        ? 'bg-amber-400 text-black'
+                                        : 'bg-emerald-400 hover:bg-emerald-300 text-black'
+                                    }`}
+                                  >
+                                    {isBcSelecting
+                                      ? 'Se încarcă...'
+                                      : isBcSelected
+                                      ? 'Selectat în TOP MOVERS'
+                                      : 'Selectează & Analizează'}
+                                  </button>
+                                </div>
+                              </div>
+
+                              <div className="grid grid-cols-1 lg:grid-cols-3 gap-3 text-[11px] font-mono">
+                                {/* Col 1: Contributions */}
+                                <div className="border border-zinc-800 rounded bg-zinc-950/80 p-2.5 space-y-1.5">
+                                  <div className="font-bold text-cyan-300 flex items-center justify-between">
+                                    <span>Contribuții piloni (fără dublare)</span>
+                                    <span className="text-zinc-500">0–100</span>
+                                  </div>
+                                  <div className="space-y-1">
+                                    {bestChoice.contributions.map((contrib) => (
+                                      <div
+                                        key={contrib.key}
+                                        className="flex items-center justify-between gap-2 tabular-nums border-b border-zinc-900 pb-1 last:border-b-0 last:pb-0"
+                                      >
+                                        <span className="text-zinc-300 truncate" title={contrib.note}>
+                                          {contrib.label} ({contrib.weightPct}%)
+                                        </span>
+                                        <span className="text-zinc-200 shrink-0">
+                                          {contrib.normalizedScore.toFixed(0)} ·{' '}
+                                          <strong className="text-emerald-300">
+                                            +{contrib.weightedPoints.toFixed(1)}
+                                          </strong>
+                                        </span>
+                                      </div>
+                                    ))}
+                                    {bcEval && bcEval.penaltiesApplied > 0 && (
+                                      <div className="flex items-center justify-between gap-2 pt-1 text-amber-300 tabular-nums border-t border-zinc-800">
+                                        <span>Penalizări totale</span>
+                                        <strong>-{bcEval.penaltiesApplied.toFixed(1)} pct</strong>
+                                      </div>
+                                    )}
+                                  </div>
+                                </div>
+
+                                {/* Col 2: Reasons & Risks */}
+                                <div className="border border-zinc-800 rounded bg-zinc-950/80 p-2.5 space-y-2">
+                                  <div className="space-y-1">
+                                    <div className="font-bold text-emerald-300">Motive selecție</div>
+                                    {bestChoice.selectionReasons.map((reason, rIdx) => (
+                                      <div key={rIdx} className="text-zinc-300 leading-snug">
+                                        • {reason}
+                                      </div>
+                                    ))}
+                                  </div>
+                                  <div className="space-y-1 pt-1.5 border-t border-zinc-900">
+                                    <div className="font-bold text-amber-300">Riscuri identificate</div>
+                                    {bestChoice.risks.length > 0 ? (
+                                      bestChoice.risks.map((risk, rIdx) => (
+                                        <div key={rIdx} className="text-amber-200/90 leading-snug">
+                                          ! {risk}
+                                        </div>
+                                      ))
+                                    ) : (
+                                      <div className="text-emerald-400">Fără riscuri majore semnalate.</div>
+                                    )}
+                                  </div>
+                                </div>
+
+                                {/* Col 3: Filters + Alternatives */}
+                                <div className="border border-zinc-800 rounded bg-zinc-950/80 p-2.5 space-y-2">
+                                  <div className="space-y-1">
+                                    <div className="font-bold text-white">Filtre eliminatorii (5/5)</div>
+                                    {bestChoice.filters.map((flt) => (
+                                      <div key={flt.key} className="flex items-start gap-1.5 leading-snug">
+                                        {flt.passed ? (
+                                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
+                                        ) : (
+                                          <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
+                                        )}
+                                        <span className={flt.passed ? 'text-zinc-300' : 'text-rose-300'}>
+                                          <strong className="text-zinc-200">{flt.label}:</strong> {flt.detail}
+                                        </span>
+                                      </div>
+                                    ))}
+                                  </div>
+
+                                  <div className="space-y-1 pt-1.5 border-t border-zinc-900">
+                                    <div className="font-bold text-cyan-300">
+                                      Alternative următoare ({bestChoice.alternatives.length})
+                                    </div>
+                                    {bestChoice.alternatives.length === 0 ? (
+                                      <div className="text-zinc-500">
+                                        Nu există alte instrumente care trec toate filtrele în acest ciclu.
+                                      </div>
+                                    ) : (
+                                      <div className="space-y-1">
+                                        {bestChoice.alternatives.map((alt, altIdx) => {
+                                          const matchedAlt = upDownReport?.gridCandidates?.find(
+                                            (g) => g.instId === alt.instId
+                                          );
+                                          const isAltSelected =
+                                            status?.topMoverSelection === 'SCANNER' &&
+                                            status?.selectedTopMoverInstId === alt.instId;
+                                          return (
+                                            <div
+                                              key={alt.instId}
+                                              className="flex items-center justify-between gap-2 tabular-nums border-b border-zinc-900 pb-1 last:border-b-0 last:pb-0"
+                                            >
+                                              <div className="truncate">
+                                                <span className="text-zinc-500">#{altIdx + 2}</span>{' '}
+                                                <strong className="text-white">{alt.baseSymbol}</strong>{' '}
+                                                <span className="text-emerald-300 font-bold">
+                                                  {alt.gridCandidateScore.toFixed(1)}
+                                                </span>{' '}
+                                                <span className="text-zinc-500">
+                                                  (Opt {alt.bestOptimScore.toFixed(0)} · Net{' '}
+                                                  {alt.netSwingAmplitudeAfterFeesPct.toFixed(2)}%)
+                                                </span>
+                                              </div>
+                                              {matchedAlt && (
+                                                <button
+                                                  type="button"
+                                                  disabled={
+                                                    isSavingConfig ||
+                                                    isAnalyzingNow ||
+                                                    Boolean(selectingScannerInstId) ||
+                                                    isAltSelected
+                                                  }
+                                                  onClick={() => void handleSelectScannerInstrument(matchedAlt)}
+                                                  className="px-2 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 text-zinc-200 font-bold text-[10px] whitespace-nowrap shrink-0 cursor-pointer"
+                                                >
+                                                  {isAltSelected ? 'Activ' : 'Selectează'}
+                                                </button>
+                                              )}
+                                            </div>
+                                          );
+                                        })}
+                                      </div>
+                                    )}
+                                  </div>
+                                </div>
+                              </div>
+                            </>
+                          );
+                        })() : (
+                          <div className="space-y-2.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 pb-2">
+                              <div className="flex items-center gap-2">
+                                <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+                                <span className="font-mono text-xs font-black uppercase tracking-wider text-rose-400">
+                                  THE BEST CHOICE: NO VALID CANDIDATE
+                                </span>
+                              </div>
+                              <span className="font-mono text-[11px] text-zinc-400">
+                                0 instrumente valide · Nu se forțează niciun candidat
+                              </span>
+                            </div>
+                            <div className="text-xs text-zinc-300">
+                              {bestChoice.noValidReason ||
+                                'Niciun instrument _UM_XPERP nu a trecut toate cele 5 filtre eliminatorii.'}
+                            </div>
+                            {bestChoice.risks.length > 0 && (
+                              <div className="font-mono text-[11px] text-amber-300/90 space-y-0.5">
+                                {bestChoice.risks.map((r, i) => (
+                                  <div key={i}>• {r}</div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {/* =================================================== */}
+                    {/* RANKING TABLE (GRID CANDIDATE default + original 3) */}
+                    {/* =================================================== */}
+                    {(!upDownReport || rankedRows.length === 0) ? (
+                      <div className="bg-black border border-zinc-800 rounded p-3 text-xs text-zinc-400 space-y-1">
+                        <div className="font-bold text-zinc-200">
+                          {upDownRankingMode === 'GRID_CANDIDATE'
+                            ? 'NO VALID CANDIDATE — Niciun instrument _UM_XPERP nu trece momentan toate filtrele eliminatorii GRID CANDIDATE.'
+                            : 'Niciun instrument _UM_XPERP nu îndeplinește momentan criteriile minime de eligibilitate UP/DOWN (fără completare artificială).'}
+                        </div>
+                        {upDownRankingMode === 'GRID_CANDIDATE' && (upDownReport?.eligibleCount || 0) > 0 && (
+                          <div className="font-mono text-[11px] text-cyan-300">
+                            Există {upDownReport?.eligibleCount} instrumente în clasamentele BEST OPTIM / FREQUENCY / AMPLITUDE, dar nu îndeplinesc toate filtrele obligatorii Grid (lichiditate, spread, range viabil sau amplitudine netă post-comisioane).
+                          </div>
+                        )}
+                        {upDownReport?.ineligibleSample && upDownReport.ineligibleSample.length > 0 && (
+                          <div className="font-mono text-[11px] text-zinc-500">
+                            Excluse recent:{' '}
+                            {upDownReport.ineligibleSample
+                              .slice(0, 4)
+                              .map((s) => `${s.baseSymbol} (${s.reasons[0] || 'neeligibil'})`)
+                              .join(' · ')}
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="space-y-2">
+                        {rankedRows.length < (upDownReport.minDisplayTarget || 5) && (
+                          <div className="text-[11px] font-mono text-amber-300">
+                            Afișate {rankedRows.length} instrumente reale (sub pragul dorit de{' '}
+                            {upDownReport.minDisplayTarget || 5} — fără completare artificială).
+                          </div>
+                        )}
+
+                        <div className="overflow-x-auto border border-zinc-800 rounded bg-black">
+                          <table className="w-full text-left border-collapse text-xs tabular-nums">
+                            <thead>
+                              <tr className="border-b border-zinc-800 text-[11px] font-mono text-zinc-400 bg-zinc-950/80">
+                                <th className="py-2 px-2.5">#</th>
+                                <th className="py-2 px-2.5">Instrument</th>
+                                <th className="py-2 px-2.5 text-right">Preț / 24h</th>
+                                <th className="py-2 px-2.5 text-right">ZigZag 1m (5h)</th>
+                                <th className="py-2 px-2.5 text-right">Amp Med / Net</th>
+                                <th className="py-2 px-2.5 text-right">Conf 5m / Zgomot</th>
+                                <th className="py-2 px-2.5 text-right">Range p5–p95 / Resp.</th>
+                                <th className="py-2 px-2.5 text-right">
+                                  {upDownRankingMode === 'GRID_CANDIDATE'
+                                    ? 'GRID CANDIDATE'
+                                    : upDownRankingMode === 'FREQUENCY'
+                                    ? 'Scor Frecvență'
+                                    : upDownRankingMode === 'AMPLITUDE'
+                                    ? 'Scor Amplit.'
+                                    : 'BEST OPTIM'}
+                                </th>
+                                <th className="py-2 px-2.5">Execuție</th>
+                                <th className="py-2 px-2.5 text-right">Acțiune</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {rankedRows.slice(0, 10).map((row, idx) => {
+                                const dec = computeAdaptivePriceDecimals(row.currentPrice || 0, 'TOP_MOVER');
+                                const zz = row.zigzag;
+                                const c5 = row.confirm5m;
+                                const lim = row.limits;
+                                const gc = row.gridCandidate;
+                                const isExpanded = Boolean(upDownExpandedRows[row.instId]);
+                                const isSelectedInTopMover =
+                                  status?.topMoverSelection === 'SCANNER' &&
+                                  status?.selectedTopMoverInstId === row.instId;
+                                const isSelectingThis = selectingScannerInstId === row.instId;
+                                const isBestChoiceRow =
+                                  bestChoice?.status === 'VALID' &&
+                                  bestChoice.candidate?.instId === row.instId;
+                                const activeScore =
+                                  upDownRankingMode === 'GRID_CANDIDATE'
+                                    ? gc?.score ?? 0
+                                    : upDownRankingMode === 'FREQUENCY'
+                                    ? row.scores.frequency
+                                    : upDownRankingMode === 'AMPLITUDE'
+                                    ? row.scores.amplitude
+                                    : row.scores.bestOptim;
+
+                                return (
+                                  <React.Fragment key={row.instId}>
+                                    <tr
+                                      className={`border-b border-zinc-900 transition-colors ${
+                                        isSelectedInTopMover
+                                          ? 'bg-amber-500/10'
+                                          : isBestChoiceRow && upDownRankingMode === 'GRID_CANDIDATE'
+                                          ? 'bg-emerald-500/5 hover:bg-emerald-500/10'
+                                          : 'hover:bg-zinc-900/50'
+                                      }`}
+                                    >
+                                      <td className="py-2 px-2.5 font-mono text-zinc-400">
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setUpDownExpandedRows((prev) => ({
+                                              ...prev,
+                                              [row.instId]: !prev[row.instId],
+                                            }))
+                                          }
+                                          className="inline-flex items-center gap-1 hover:text-white cursor-pointer"
+                                          title="Detalii pivoți ZigZag, contribuții GRID CANDIDATE și filtre"
+                                        >
+                                          {isExpanded ? (
+                                            <ChevronDown className="w-3.5 h-3.5 text-cyan-400" />
+                                          ) : (
+                                            <ChevronRight className="w-3.5 h-3.5 text-zinc-500" />
+                                          )}
+                                          <span>{idx + 1}</span>
+                                        </button>
+                                      </td>
+
+                                      <td className="py-2 px-2.5">
+                                        <div className="font-bold text-white flex items-center gap-1.5">
+                                          <span>{row.baseSymbol}</span>
+                                          {isBestChoiceRow && (
+                                            <span className="text-[10px] font-mono text-emerald-400">
+                                              [BEST]
+                                            </span>
+                                          )}
+                                          {isSelectedInTopMover && (
+                                            <span className="text-[10px] font-mono text-amber-300">
+                                              [ACTIV]
+                                            </span>
+                                          )}
+                                        </div>
+                                        <div className="font-mono text-[10px] text-zinc-500">
+                                          Vol {formatCompactUsd(row.turnover24hUSDT)} · Spr{' '}
+                                          {row.spreadPct !== null ? `${row.spreadPct.toFixed(2)}%` : '—'}
+                                        </div>
+                                      </td>
+
+                                      <td className="py-2 px-2.5 text-right font-mono">
+                                        <div className="text-zinc-200">{formatUsd(row.currentPrice, dec)}</div>
+                                        <div
+                                          className={`text-[10px] font-bold ${
+                                            row.priceChange24hPct >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                                          }`}
+                                        >
+                                          {row.priceChange24hPct >= 0 ? '+' : ''}
+                                          {row.priceChange24hPct.toFixed(1)}%
+                                        </div>
+                                      </td>
+
+                                      <td className="py-2 px-2.5 text-right font-mono">
+                                        <div className="text-white font-bold">
+                                          {zz?.confirmedReversalsCount ?? 0} inv.
+                                        </div>
+                                        <div className="text-[10px] text-zinc-400">
+                                          {zz?.upMovesCount ?? 0}↑ / {zz?.downMovesCount ?? 0}↓ · prag{' '}
+                                          {zz ? `${zz.thresholdPct.toFixed(2)}%` : '—'}
+                                        </div>
+                                      </td>
+
+                                      <td className="py-2 px-2.5 text-right font-mono">
+                                        <div className="text-cyan-300 font-bold">
+                                          {zz ? `${zz.avgAmplitudePct.toFixed(2)}%` : '—'}
+                                        </div>
+                                        <div className="text-[10px] text-zinc-400">
+                                          {gc
+                                            ? `Net ${gc.netSwingAmplitudeAfterFeesPct.toFixed(2)}% · Σ ${
+                                                zz ? `${zz.cumulativeAmplitudePct.toFixed(1)}%` : '—'
+                                              }`
+                                            : `Σ ${zz ? `${zz.cumulativeAmplitudePct.toFixed(1)}%` : '—'}`}
+                                        </div>
+                                      </td>
+
+                                      <td className="py-2 px-2.5 text-right font-mono">
+                                        <div className="text-zinc-200">
+                                          {c5?.directionChanges5m ?? 0} inv ·{' '}
+                                          {c5 ? `${Math.round(c5.directionConsistency * 100)}%` : '—'}
+                                        </div>
+                                        <div
+                                          className={`text-[10px] ${
+                                            (c5?.noiseIndicator ?? 100) <= 45
+                                              ? 'text-emerald-400'
+                                              : (c5?.noiseIndicator ?? 100) <= 70
+                                              ? 'text-amber-300'
+                                              : 'text-rose-400'
+                                          }`}
+                                        >
+                                          Zgomot {c5 ? `${c5.noiseIndicator.toFixed(0)}/100` : '—'}
+                                        </div>
+                                      </td>
+
+                                      <td className="py-2 px-2.5 text-right font-mono">
+                                        <div className="text-zinc-200">
+                                          {lim
+                                            ? `${formatUsd(lim.stableLower, dec)} – ${formatUsd(lim.stableUpper, dec)}`
+                                            : '—'}
+                                        </div>
+                                        <div className="text-[10px] text-zinc-400">
+                                          {lim ? `${lim.rangeAmplitudePct.toFixed(2)}%` : '—'} · Resp{' '}
+                                          {lim?.supportRejectionsCount ?? 0}S/{lim?.resistanceRejectionsCount ?? 0}R
+                                        </div>
+                                      </td>
+
+                                      <td className="py-2 px-2.5 text-right font-mono">
+                                        <div
+                                          className={`font-black text-sm ${
+                                            activeScore >= 65
+                                              ? 'text-emerald-400'
+                                              : activeScore >= 45
+                                              ? 'text-amber-300'
+                                              : 'text-zinc-300'
+                                          }`}
+                                        >
+                                          {activeScore.toFixed(1)}
+                                        </div>
+                                        <div className="text-[10px] text-zinc-500">
+                                          {upDownRankingMode === 'GRID_CANDIDATE'
+                                            ? `Opt ${row.scores.bestOptim.toFixed(0)} · Frq ${row.scores.frequency.toFixed(0)}`
+                                            : `GC ${gc ? gc.score.toFixed(0) : '—'} · Stab ${row.scores.stability.toFixed(0)}`}
+                                        </div>
+                                      </td>
+
+                                      <td className="py-2 px-2.5 font-mono text-[10px]">
+                                        <div
+                                          className={
+                                            row.compatibility.autoLimitSupported
+                                              ? 'text-emerald-300 font-bold'
+                                              : 'text-rose-300 font-bold'
+                                          }
+                                        >
+                                          {row.compatibility.autoLimitSupported
+                                            ? 'AUTO-LIMIT OK'
+                                            : 'INCOMPATIBIL'}
+                                        </div>
+                                        <div className="text-zinc-500">
+                                          {gc
+                                            ? gc.passedAllFilters
+                                              ? '5/5 filtre · 51000'
+                                              : `${gc.filters.filter((f) => f.passed).length}/5 filtre`
+                                            : 'Native Grid: 51000'}
+                                        </div>
+                                      </td>
+
+                                      <td className="py-2 px-2.5 text-right">
+                                        <button
+                                          type="button"
+                                          disabled={
+                                            isSavingConfig ||
+                                            isAnalyzingNow ||
+                                            Boolean(selectingScannerInstId) ||
+                                            isSelectedInTopMover
+                                          }
+                                          onClick={() => void handleSelectScannerInstrument(row)}
+                                          className={`px-2.5 py-1 rounded text-[11px] font-bold cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0 transition-colors ${
+                                            isSelectedInTopMover
+                                              ? 'bg-amber-400 text-black'
+                                              : 'bg-cyan-500 hover:bg-cyan-400 text-black'
+                                          }`}
+                                        >
+                                          {isSelectingThis
+                                            ? 'Se încarcă...'
+                                            : isSelectedInTopMover
+                                            ? 'Selectat în TOP MOVERS'
+                                            : 'Selectează & Analizează'}
+                                        </button>
+                                      </td>
+                                    </tr>
+
+                                    {isExpanded && (
+                                      <tr className="bg-zinc-950/90 border-b border-zinc-800">
+                                        <td colSpan={10} className="p-3">
+                                          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-[11px] font-mono">
+                                            <div className="border border-zinc-800 rounded p-2.5 bg-black space-y-1">
+                                              <div className="font-bold text-cyan-300">
+                                                ZigZag 1m ({row.candlesUsed1m} lumânări finalizate)
+                                              </div>
+                                              <div className="text-zinc-300">
+                                                ATR(14) 1m: {zz?.atr1mPct.toFixed(3)}% · Mediană TR:{' '}
+                                                {zz?.medianTr1mPct.toFixed(3)}% · Prag adaptiv:{' '}
+                                                {zz?.thresholdPct.toFixed(3)}%
+                                              </div>
+                                              <div className="text-zinc-400">
+                                                Mediană swing: {zz?.medianAmplitudePct.toFixed(2)}% · Max swing:{' '}
+                                                {zz?.maxSwingAmplitudePct.toFixed(2)}% · Durată medie:{' '}
+                                                {zz?.avgSwingDurationMin.toFixed(1)} min
+                                              </div>
+                                              <div className="text-zinc-400">
+                                                Ultima direcție confirmată:{' '}
+                                                <span className="text-white font-bold">
+                                                  {zz?.lastConfirmedDirection ?? '—'}
+                                                </span>{' '}
+                                                · Picior neconfirmat:{' '}
+                                                {zz?.unconfirmedLeg.direction || '—'} (
+                                                {zz ? `${zz.unconfirmedLeg.movePctFromPivot.toFixed(2)}%` : '—'})
+                                              </div>
+                                              {zz && zz.confirmedPivots.length > 0 && (
+                                                <div className="text-zinc-500 pt-1 border-t border-zinc-900">
+                                                  Ultimii pivoți:{' '}
+                                                  {zz.confirmedPivots
+                                                    .slice(-4)
+                                                    .map(
+                                                      (p) =>
+                                                        `${p.type === 'HIGH' ? 'H' : 'L'} ${formatUsd(
+                                                          p.price,
+                                                          dec
+                                                        )} (${new Date(p.ts).toLocaleTimeString('ro-RO', {
+                                                          hour: '2-digit',
+                                                          minute: '2-digit',
+                                                        })})`
+                                                    )
+                                                    .join(' → ')}
+                                                </div>
+                                              )}
+                                            </div>
+
+                                            <div className="border border-zinc-800 rounded p-2.5 bg-black space-y-1">
+                                              <div className="font-bold text-amber-300">
+                                                Limite Range & Confirmare 5m ({row.candlesUsed5m} bar)
+                                              </div>
+                                              {lim && (
+                                                <>
+                                                  <div className="text-zinc-300">
+                                                    Absolut: {formatUsd(lim.absoluteLow, dec)} –{' '}
+                                                    {formatUsd(lim.absoluteHigh, dec)} (
+                                                    {lim.absoluteRangePct.toFixed(2)}%)
+                                                  </div>
+                                                  <div className="text-zinc-400">
+                                                    Stabil (p5–p95): {formatUsd(lim.stableLower, dec)} –{' '}
+                                                    {formatUsd(lim.stableUpper, dec)} · Mid{' '}
+                                                    {formatUsd(lim.midpoint, dec)} · Poziție{' '}
+                                                    {lim.currentPricePositionPct.toFixed(1)}%
+                                                  </div>
+                                                  <div className="text-zinc-400">
+                                                    Teste: {lim.supportTestsCount}S / {lim.resistanceTestsCount}R ·
+                                                    Respingeri confirmate: {lim.supportRejectionsCount}S /{' '}
+                                                    {lim.resistanceRejectionsCount}R · Expansiune:{' '}
+                                                    {lim.rangeExpansionRatio.toFixed(2)}x
+                                                  </div>
+                                                </>
+                                              )}
+                                              {c5 && (
+                                                <div className="text-zinc-500 pt-1 border-t border-zinc-900">
+                                                  5m: {c5.directionChanges5m} schimbări · Amp Σ{' '}
+                                                  {c5.amplitude5mPct.toFixed(2)}% · Ratio 1m/5m{' '}
+                                                  {c5.confirmationRatio1mTo5m.toFixed(2)}
+                                                </div>
+                                              )}
+                                            </div>
+
+                                            <div className="border border-zinc-800 rounded p-2.5 bg-black space-y-1">
+                                              <div className="font-bold text-emerald-300">
+                                                GRID CANDIDATE & Compatibilitate ({row.instId})
+                                              </div>
+                                              <div className="text-zinc-300">
+                                                Tick {row.compatibility.tickSize} · MinSz{' '}
+                                                {row.compatibility.minOrderQty} · ctVal {row.compatibility.ctVal} ·
+                                                Min notional ${row.compatibility.minNotionalUSD.toFixed(2)}
+                                              </div>
+                                              {gc && (
+                                                <>
+                                                  <div className="text-cyan-300">
+                                                    Scor GRID CANDIDATE: <strong>{gc.score.toFixed(1)}</strong> ·
+                                                    Cost round-trip {gc.estimatedRoundTripCostPct.toFixed(2)}% · Net
+                                                    swing {gc.netSwingAmplitudeAfterFeesPct.toFixed(2)}%
+                                                  </div>
+                                                  <div className="text-zinc-400">
+                                                    Contribuții:{' '}
+                                                    {gc.contributions
+                                                      .map((c) => `${c.key.slice(0, 4)} +${c.weightedPoints.toFixed(1)}`)
+                                                      .join(' · ')}
+                                                  </div>
+                                                  <div className="text-zinc-400">
+                                                    Filtre:{' '}
+                                                    {gc.filters
+                                                      .map((f) => `${f.passed ? '✓' : '✗'} ${f.label}`)
+                                                      .join(' · ')}
+                                                  </div>
+                                                </>
+                                              )}
+                                              {row.scores.penaltyReasons.length > 0 || (gc && gc.penaltyReasons.length > 0) ? (
+                                                <div className="text-amber-300">
+                                                  Penalizări:{' '}
+                                                  {[...(gc?.penaltyReasons || []), ...row.scores.penaltyReasons]
+                                                    .filter((v, i, arr) => arr.indexOf(v) === i)
+                                                    .join(' · ')}
+                                                </div>
+                                              ) : (
+                                                <div className="text-emerald-400">
+                                                  Fără penalizări de trend, expansiune sau comisioane.
+                                                </div>
+                                              )}
+                                              <div className="text-zinc-500 pt-1 border-t border-zinc-900">
+                                                {row.compatibility.reasons.join(' ')}
+                                              </div>
+                                            </div>
+                                          </div>
+                                        </td>
+                                      </tr>
+                                    )}
+                                  </React.Fragment>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+            </>
+          )}
+        </section>
+      )}
 
       {/* =================================================================== */}
       {/* SUB-TAB 1 (DEFAULT): DATE DESCHIDERE BOT + SUPRAVEGHERE BOȚI ACTIVI */}

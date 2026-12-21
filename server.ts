@@ -1887,6 +1887,27 @@ async function startServer() {
     }
   });
 
+  app.get('/api/bot/btc-signals/updown-scanner', async (req, res) => {
+    try {
+      const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+      const report = await tradeBot.getUpDownMovementScanner({ forceRefresh });
+      const topMoverStatus = tradeBot.getBtcSignalsFullStatus('TOP_MOVER');
+      res.json({
+        success: true,
+        isReadOnly: true,
+        report,
+        topMoverSelection: topMoverStatus.topMoverSelection || 'PRIMARY',
+        selectedTopMoverInstId: topMoverStatus.selectedTopMoverInstId ?? null,
+        activeInstId: topMoverStatus.instId || null,
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Eroare la scanarea mișcărilor UP/DOWN _UM_XPERP',
+      });
+    }
+  });
+
   app.post('/api/bot/btc-signals/analyze', requireControlAuth, async (req, res) => {
     try {
       const rawAsset = String(req.body?.asset ?? req.query.asset ?? '').trim().toUpperCase();
@@ -2014,13 +2035,32 @@ async function startServer() {
       }
       if (body.topMoverSelection !== undefined) {
         const selUp = String(body.topMoverSelection ?? '').trim().toUpperCase();
-        if (selUp !== 'PRIMARY' && selUp !== 'BACKUP' && selUp !== 'TOP_LOSER') {
+        if (
+          selUp !== 'PRIMARY' &&
+          selUp !== 'BACKUP' &&
+          selUp !== 'TOP_LOSER' &&
+          selUp !== 'SCANNER'
+        ) {
           return res.status(400).json({
             success: false,
-            error: 'topMoverSelection trebuie să fie PRIMARY, BACKUP sau TOP_LOSER.',
+            error: 'topMoverSelection trebuie să fie PRIMARY, BACKUP, TOP_LOSER sau SCANNER.',
           });
         }
         patch.topMoverSelection = selUp;
+      }
+      if (body.selectedTopMoverInstId !== undefined) {
+        if (body.selectedTopMoverInstId === null || body.selectedTopMoverInstId === '') {
+          patch.selectedTopMoverInstId = null;
+        } else {
+          const instClean = String(body.selectedTopMoverInstId).trim().toUpperCase();
+          if (!/^[A-Z0-9]{1,20}-USD_UM_XPERP(?:-\d{4,8})?$/.test(instClean)) {
+            return res.status(400).json({
+              success: false,
+              error: 'selectedTopMoverInstId trebuie să fie un contract valid _UM_XPERP (ex. DOGE-USD_UM_XPERP).',
+            });
+          }
+          patch.selectedTopMoverInstId = instClean;
+        }
       }
       if (body.trackedAlgoIds !== undefined) {
         if (!Array.isArray(body.trackedAlgoIds)) {

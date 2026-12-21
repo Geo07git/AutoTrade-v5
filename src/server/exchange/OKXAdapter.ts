@@ -1803,6 +1803,7 @@ export class OKXAdapter implements IExecutionAdapter {
             close: parseFloat(k[4]),
             // Use k[5] or k[6], but ensure we at least return a valid candle even if volume is 0
             volume: parseFloat(k[5]) || parseFloat(k[6]) || 0,
+            isConfirmed: k[8] !== undefined ? String(k[8]) === '1' : undefined,
           }))
           .reverse();
         if (this.klinesCache.size > 400) this.klinesCache.clear();
@@ -2489,6 +2490,136 @@ export class OKXAdapter implements IExecutionAdapter {
     };
     this.topGainerCache = { key: cacheKey, at: Date.now(), result };
     return result;
+  }
+
+  /**
+   * Read-only snapshot of live crypto `_UM_XPERP` contracts with ticker liquidity, spread,
+   * and lot/tick filter metadata for scanners. Reuses existing bulk instruments & ticker caches.
+   */
+  public async getTradableXPerpScanPool(options?: {
+    maxCandidates?: number;
+    minTurnover24hUSDT?: number;
+  }): Promise<{
+    universeCount: number;
+    candidates: Array<{
+      instId: string;
+      baseSymbol: string;
+      currentPrice: number;
+      priceChange24hPct: number;
+      turnover24hUSDT: number;
+      spreadPct: number | null;
+      minOrderQty: number;
+      tickSize: number;
+      ctVal: number;
+      instCategory: string;
+      state: string;
+    }>;
+  }> {
+    const maxCandidates = Math.max(5, Math.min(60, Number(options?.maxCandidates) || 24));
+    const minTurnover24hUSDT = Math.max(0, Number(options?.minTurnover24hUSDT ?? 50_000));
+
+    if (
+      this.instrumentFilters.size === 0 ||
+      this.instrumentCatalogMeta.size === 0 ||
+      Date.now() - this.lastBulkInstrumentsLoadTime > 30 * 60 * 1000
+    ) {
+      await this.loadAllInstrumentsBulk();
+    }
+
+    const tickerRows = await this.getCachedFuturesTickers();
+    if (!Array.isArray(tickerRows) || tickerRows.length === 0) {
+      return { universeCount: 0, candidates: [] };
+    }
+
+    let universeCount = 0;
+    const pool: Array<{
+      instId: string;
+      baseSymbol: string;
+      currentPrice: number;
+      priceChange24hPct: number;
+      turnover24hUSDT: number;
+      spreadPct: number | null;
+      minOrderQty: number;
+      tickSize: number;
+      ctVal: number;
+      instCategory: string;
+      state: string;
+      intradayActivityScore: number;
+    }> = [];
+
+    for (const row of tickerRows) {
+      const instId = String(row?.instId || '');
+      if (!instId || !instId.includes('_UM_XPERP')) continue;
+
+      const meta = this.instrumentCatalogMeta.get(instId);
+      if (meta && !isTradableXPerp({ state: meta.state, instId, instCategory: meta.instCategory })) {
+        continue;
+      }
+      universeCount += 1;
+
+      const baseSymbol = extractBaseSymbolFromXPerp(instId);
+      if (!baseSymbol) continue;
+
+      const last = parseFloat(row?.last || '0');
+      const open24h = parseFloat(row?.open24h || '0');
+      if (!Number.isFinite(last) || last <= 0) continue;
+
+      const high24h = parseFloat(row?.high24h || '0');
+      const low24h = parseFloat(row?.low24h || '0');
+      const bidPx = parseFloat(row?.bidPx || '0');
+      const askPx = parseFloat(row?.askPx || '0');
+      const spreadPct =
+        Number.isFinite(bidPx) && bidPx > 0 && Number.isFinite(askPx) && askPx >= bidPx
+          ? parseFloat((((askPx - bidPx) / last) * 100).toFixed(4))
+          : null;
+
+      const priceChange24hPct =
+        Number.isFinite(open24h) && open24h > 0 ? ((last - open24h) / open24h) * 100 : 0;
+
+      const filter = this.instrumentFilters.get(instId);
+      const ctVal = filter?.ctVal && filter.ctVal > 0 ? filter.ctVal : 1;
+      const minOrderQty = filter?.minOrderQty && filter.minOrderQty > 0 ? filter.minOrderQty : 1;
+      const tickSize = filter?.tickSize && filter.tickSize > 0 ? filter.tickSize : 0.0001;
+      const vol24h = parseFloat(row?.vol24h || '0') || 0;
+      const volCcy24h = parseFloat(row?.volCcy24h || '0') || 0;
+
+      let turnover24hUSDT = 0;
+      if (vol24h > 0 && ctVal > 0) turnover24hUSDT = vol24h * ctVal * last;
+      else if (volCcy24h > 0) turnover24hUSDT = volCcy24h * last;
+
+      if (turnover24hUSDT < minTurnover24hUSDT) continue;
+      if (spreadPct !== null && spreadPct > 2.5) continue;
+
+      const range24hPct =
+        Number.isFinite(high24h) && Number.isFinite(low24h) && low24h > 0 && high24h >= low24h
+          ? ((high24h - low24h) / low24h) * 100
+          : Math.abs(priceChange24hPct);
+
+      // Rank pre-filter pool by liquidity + active range balance (avoids scanning illiquid dead contracts)
+      const liqWeight = Math.log10(Math.max(10_000, turnover24hUSDT));
+      const intradayActivityScore = liqWeight * 10 + Math.min(25, range24hPct * 1.2);
+
+      pool.push({
+        instId,
+        baseSymbol,
+        currentPrice: last,
+        priceChange24hPct: parseFloat(priceChange24hPct.toFixed(2)),
+        turnover24hUSDT: parseFloat(turnover24hUSDT.toFixed(2)),
+        spreadPct,
+        minOrderQty,
+        tickSize,
+        ctVal,
+        instCategory: meta?.instCategory ?? '1',
+        state: meta?.state ?? 'live',
+        intradayActivityScore,
+      });
+    }
+
+    pool.sort((a, b) => b.intradayActivityScore - a.intradayActivityScore);
+    return {
+      universeCount,
+      candidates: pool.slice(0, maxCandidates).map(({ intradayActivityScore: _s, ...rest }) => rest),
+    };
   }
 
   /**

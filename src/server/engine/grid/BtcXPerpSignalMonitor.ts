@@ -118,6 +118,25 @@ export interface BtcReadOnlyOkxPort {
     turnover24hUSDT: number;
     backupCandidates?: XPerpTopMoverCandidate[];
   } | null>;
+  getTradableXPerpScanPool?: (options?: {
+    maxCandidates?: number;
+    minTurnover24hUSDT?: number;
+  }) => Promise<{
+    universeCount: number;
+    candidates: Array<{
+      instId: string;
+      baseSymbol: string;
+      currentPrice: number;
+      priceChange24hPct: number;
+      turnover24hUSDT: number;
+      spreadPct: number | null;
+      minOrderQty: number;
+      tickSize: number;
+      ctVal: number;
+      instCategory: string;
+      state: string;
+    }>;
+  }>;
   registerRpiSymbols?: (symbols: string[]) => void;
   getKlines(symbol: string, interval: string, limit?: number): Promise<Kline[]>;
   getTickerPrice(symbol: string): Promise<number | null>;
@@ -512,7 +531,17 @@ export function sanitizeTopMoverSelection(raw: unknown): XPerpTopMoverSelectionM
   const upper = String(raw ?? '').trim().toUpperCase();
   if (upper === 'BACKUP') return 'BACKUP';
   if (upper === 'TOP_LOSER') return 'TOP_LOSER';
+  if (upper === 'SCANNER') return 'SCANNER';
   return 'PRIMARY';
+}
+
+export function sanitizeSelectedTopMoverInstId(raw: unknown): string | null {
+  const clean = String(raw ?? '').trim().toUpperCase();
+  if (!clean) return null;
+  if (/^[A-Z0-9]{1,20}-USD_UM_XPERP(?:-\d{4,8})?$/.test(clean)) {
+    return clean;
+  }
+  return null;
 }
 
 export function extractTopMoverSlots(candidates: XPerpTopMoverCandidate[]): {
@@ -623,6 +652,7 @@ export const DEFAULT_BTC_SIGNALS_CONFIG: BtcSignalsConfig = {
   preferredGridNum: null,
   preferredDirectionMode: 'AUTO',
   topMoverSelection: 'PRIMARY',
+  selectedTopMoverInstId: null,
   trackedAlgoIds: [],
   stopOnConfirmedCounterSignal: false,
   cooldownMinutes: 240,
@@ -2980,7 +3010,12 @@ export class BtcXPerpSignalMonitor {
           ...(parsed.config || {}),
           preferredGridNum: sanitizePreferredGridNum(parsed.config?.preferredGridNum),
           preferredDirectionMode: sanitizePreferredDirectionMode(parsed.config?.preferredDirectionMode),
-          topMoverSelection: sanitizeTopMoverSelection(parsed.config?.topMoverSelection),
+          topMoverSelection:
+            sanitizeTopMoverSelection(parsed.config?.topMoverSelection) === 'SCANNER' &&
+            !sanitizeSelectedTopMoverInstId(parsed.config?.selectedTopMoverInstId)
+              ? 'PRIMARY'
+              : sanitizeTopMoverSelection(parsed.config?.topMoverSelection),
+          selectedTopMoverInstId: sanitizeSelectedTopMoverInstId(parsed.config?.selectedTopMoverInstId),
           trackedAlgoIds: sanitizeTrackedAlgoIds(parsed.config?.trackedAlgoIds),
           stopOnConfirmedCounterSignal: Boolean(parsed.config?.stopOnConfirmedCounterSignal),
           cooldownMinutes: sanitizeCooldownMinutes(parsed.config?.cooldownMinutes),
@@ -3249,6 +3284,10 @@ export class BtcXPerpSignalMonitor {
       preferredGridNum: sanitizePreferredGridNum(this.state.config.preferredGridNum),
       preferredDirectionMode: sanitizePreferredDirectionMode(this.state.config.preferredDirectionMode),
       topMoverSelection: sanitizeTopMoverSelection(this.state.config.topMoverSelection),
+      selectedTopMoverInstId:
+        this.assetSpec.asset === 'TOP_MOVER'
+          ? sanitizeSelectedTopMoverInstId(this.state.config.selectedTopMoverInstId)
+          : null,
       trackedAlgoIds: [...(this.state.config.trackedAlgoIds || [])],
       telegramPreferences: { ...this.state.config.telegramPreferences },
       rpi: sanitizeRpiConfig(this.state.config.rpi),
@@ -3687,10 +3726,36 @@ export class BtcXPerpSignalMonitor {
         updates.preferredDirectionMode !== undefined
           ? sanitizePreferredDirectionMode(updates.preferredDirectionMode)
           : sanitizePreferredDirectionMode(this.state.config.preferredDirectionMode),
-      topMoverSelection:
-        updates.topMoverSelection !== undefined
-          ? sanitizeTopMoverSelection(updates.topMoverSelection)
-          : sanitizeTopMoverSelection(this.state.config.topMoverSelection),
+      topMoverSelection: (() => {
+        const requestedSel =
+          updates.topMoverSelection !== undefined
+            ? sanitizeTopMoverSelection(updates.topMoverSelection)
+            : sanitizeTopMoverSelection(this.state.config.topMoverSelection);
+        const requestedInst =
+          updates.selectedTopMoverInstId !== undefined
+            ? sanitizeSelectedTopMoverInstId(updates.selectedTopMoverInstId)
+            : sanitizeSelectedTopMoverInstId(this.state.config.selectedTopMoverInstId);
+        if (updates.selectedTopMoverInstId !== undefined && requestedInst && updates.topMoverSelection === undefined) {
+          return 'SCANNER';
+        }
+        if (requestedSel === 'SCANNER' && !requestedInst) {
+          return 'PRIMARY';
+        }
+        return requestedSel;
+      })(),
+      selectedTopMoverInstId: (() => {
+        const requestedSel =
+          updates.topMoverSelection !== undefined
+            ? sanitizeTopMoverSelection(updates.topMoverSelection)
+            : sanitizeTopMoverSelection(this.state.config.topMoverSelection);
+        if (updates.selectedTopMoverInstId !== undefined) {
+          return sanitizeSelectedTopMoverInstId(updates.selectedTopMoverInstId);
+        }
+        if (updates.topMoverSelection !== undefined && requestedSel !== 'SCANNER') {
+          return null;
+        }
+        return sanitizeSelectedTopMoverInstId(this.state.config.selectedTopMoverInstId);
+      })(),
       trackedAlgoIds:
         updates.trackedAlgoIds !== undefined
           ? sanitizeTrackedAlgoIds(updates.trackedAlgoIds)
@@ -3735,23 +3800,39 @@ export class BtcXPerpSignalMonitor {
     next.enabled = Boolean(next.enabled);
 
     this.state.config = next;
-    if (
-      this.assetSpec.asset === 'TOP_MOVER' &&
-      updates.topMoverSelection !== undefined &&
-      Array.isArray(this.state.topMoverCandidates) &&
-      this.state.topMoverCandidates.length > 0
-    ) {
+    if (this.assetSpec.asset === 'TOP_MOVER') {
       const targetMode = sanitizeTopMoverSelection(next.topMoverSelection);
-      const targetCandidate = selectTopMoverCandidate(this.state.topMoverCandidates, targetMode);
-      if (targetCandidate && targetCandidate.instId !== this.state.instId) {
-        this.state.instId = targetCandidate.instId;
-        this.state.dynamicPriceChange24hPct = targetCandidate.priceChange24hPct;
-        if (targetCandidate.currentPrice > 0) {
-          this.state.currentPrice = targetCandidate.currentPrice;
+      const scannerInstId = sanitizeSelectedTopMoverInstId(next.selectedTopMoverInstId);
+      if (targetMode === 'SCANNER' && scannerInstId) {
+        if (scannerInstId !== this.state.instId) {
+          this.state.instId = scannerInstId;
+          this.state.dynamicPriceChange24hPct = null;
+          this.state.currentPrice = 0;
+          this.state.directionHysteresisState = undefined;
+          this.state.marketRegimeState = undefined;
+          this.state.lastDispatchedSignalSignature = '';
+          this.state.lastDispatchedSignalId = '';
+          this.state.lastInvalidatedSignalId = '';
+          this.state.lastDispatchedBotType = undefined;
+          this.state.lastDispatchedDirection = undefined;
+          this.okxPort.registerRpiSymbols?.([scannerInstId]);
         }
-        this.state.directionHysteresisState = undefined;
-        this.state.marketRegimeState = undefined;
-        this.okxPort.registerRpiSymbols?.([targetCandidate.instId]);
+      } else if (
+        updates.topMoverSelection !== undefined &&
+        Array.isArray(this.state.topMoverCandidates) &&
+        this.state.topMoverCandidates.length > 0
+      ) {
+        const targetCandidate = selectTopMoverCandidate(this.state.topMoverCandidates, targetMode);
+        if (targetCandidate && targetCandidate.instId !== this.state.instId) {
+          this.state.instId = targetCandidate.instId;
+          this.state.dynamicPriceChange24hPct = targetCandidate.priceChange24hPct;
+          if (targetCandidate.currentPrice > 0) {
+            this.state.currentPrice = targetCandidate.currentPrice;
+          }
+          this.state.directionHysteresisState = undefined;
+          this.state.marketRegimeState = undefined;
+          this.okxPort.registerRpiSymbols?.([targetCandidate.instId]);
+        }
       }
     }
     if (
@@ -3909,6 +3990,10 @@ export class BtcXPerpSignalMonitor {
       dynamicMaxPriceUSDT:
         this.assetSpec.asset === 'TOP_MOVER' ? DYNAMIC_TOP_MOVER_MAX_PRICE_USDT : undefined,
       topMoverSelection: topMoverMode,
+      selectedTopMoverInstId:
+        this.assetSpec.asset === 'TOP_MOVER'
+          ? sanitizeSelectedTopMoverInstId(this.state.config.selectedTopMoverInstId)
+          : undefined,
       topMoverBackupCandidate: this.assetSpec.asset === 'TOP_MOVER' ? topMoverBackup : undefined,
       topMoverLoserCandidate: this.assetSpec.asset === 'TOP_MOVER' ? topMoverLoser : undefined,
       enabled: this.state.config.enabled,
@@ -3994,6 +4079,10 @@ export class BtcXPerpSignalMonitor {
       dynamicMaxPriceUSDT:
         this.assetSpec.asset === 'TOP_MOVER' ? DYNAMIC_TOP_MOVER_MAX_PRICE_USDT : undefined,
       topMoverSelection: topMoverMode,
+      selectedTopMoverInstId:
+        this.assetSpec.asset === 'TOP_MOVER'
+          ? sanitizeSelectedTopMoverInstId(this.state.config.selectedTopMoverInstId)
+          : undefined,
       topMoverCandidates: this.assetSpec.asset === 'TOP_MOVER' ? topMoverList : undefined,
       topMoverBackupCandidate: this.assetSpec.asset === 'TOP_MOVER' ? topMoverBackup : undefined,
       topMoverLoserCandidate: this.assetSpec.asset === 'TOP_MOVER' ? topMoverLoser : undefined,
@@ -4022,6 +4111,10 @@ export class BtcXPerpSignalMonitor {
 
   private async resolveBtcInstrument(): Promise<string> {
     if (this.assetSpec.asset === 'TOP_MOVER') {
+      const selection = sanitizeTopMoverSelection(this.state.config.topMoverSelection);
+      const scannerInstId = sanitizeSelectedTopMoverInstId(this.state.config.selectedTopMoverInstId);
+
+      // Refresh TOP_MOVER candidates list silently in background so UI switcher #1/#2/#3 stays up-to-date
       try {
         const candidate = await this.okxPort.findTopGainerXPerpCandidate?.({
           maxPriceUSDT: DYNAMIC_TOP_MOVER_MAX_PRICE_USDT,
@@ -4060,51 +4153,87 @@ export class BtcXPerpSignalMonitor {
           this.state.topMoverCandidates = allCandidates;
           this.okxPort.registerRpiSymbols?.(allCandidates.map((c) => c.instId));
 
-          const selection = sanitizeTopMoverSelection(this.state.config.topMoverSelection);
-          const chosen = selectTopMoverCandidate(allCandidates, selection) ?? primaryEntry;
-
-          const prevInstId = this.state.instId;
-          const prevBase = extractBaseSymbolFromXPerp(prevInstId);
-          const nextBase = chosen.baseSymbol || extractBaseSymbolFromXPerp(chosen.instId);
-          this.state.instId = chosen.instId;
-          this.state.dynamicPriceChange24hPct = chosen.priceChange24hPct;
-          if (chosen.currentPrice > 0) {
-            this.state.currentPrice = chosen.currentPrice;
+          // Only apply auto-selected #1/#2/#3 when NOT locked to an explicit SCANNER instrument
+          if (selection !== 'SCANNER' || !scannerInstId) {
+            const chosen = selectTopMoverCandidate(allCandidates, selection) ?? primaryEntry;
+            const prevInstId = this.state.instId;
+            const prevBase = extractBaseSymbolFromXPerp(prevInstId);
+            const nextBase = chosen.baseSymbol || extractBaseSymbolFromXPerp(chosen.instId);
+            this.state.instId = chosen.instId;
+            this.state.dynamicPriceChange24hPct = chosen.priceChange24hPct;
+            if (chosen.currentPrice > 0) {
+              this.state.currentPrice = chosen.currentPrice;
+            }
+            if (prevBase && nextBase && prevBase !== nextBase) {
+              this.state.directionHysteresisState = undefined;
+              this.state.marketRegimeState = undefined;
+              this.state.lastDispatchedSignalSignature = '';
+              this.state.lastDispatchedSignalId = '';
+              this.state.lastInvalidatedSignalId = '';
+              this.state.lastDispatchedBotType = undefined;
+              this.state.lastDispatchedDirection = undefined;
+              this.lastLoggedRpiState = undefined;
+              this.lastLoggedRapidWithdrawal = false;
+              const roleLabel =
+                chosen.candidateRole === 'TOP_LOSER'
+                  ? ' [Cădere 24h #3 · LONG]'
+                  : chosen.isBackup
+                  ? ' [Rezervă #2]'
+                  : '';
+              this.onAuditEvent?.(
+                'SCAN_COMPLETED',
+                `[TOP MOVER] Rotație instrument 24h ≤$${DYNAMIC_TOP_MOVER_MAX_PRICE_USDT.toFixed(2)}${roleLabel}: ${prevBase} -> ${nextBase} (${chosen.instId} · $${chosen.currentPrice} · ${chosen.priceChange24hPct >= 0 ? '+' : ''}${chosen.priceChange24hPct}%)`,
+                {
+                  prevInstId,
+                  nextInstId: chosen.instId,
+                  baseSymbol: nextBase,
+                  currentPrice: chosen.currentPrice,
+                  priceChange24hPct: chosen.priceChange24hPct,
+                  selection,
+                  candidateRole: chosen.candidateRole,
+                  isBackup: Boolean(chosen.isBackup),
+                }
+              );
+            }
+            return chosen.instId;
           }
-          if (prevBase && nextBase && prevBase !== nextBase) {
-            this.state.directionHysteresisState = undefined;
-            this.state.marketRegimeState = undefined;
-            this.state.lastDispatchedSignalSignature = '';
-            this.state.lastDispatchedSignalId = '';
-            this.state.lastInvalidatedSignalId = '';
-            this.state.lastDispatchedBotType = undefined;
-            this.state.lastDispatchedDirection = undefined;
-            this.lastLoggedRpiState = undefined;
-            this.lastLoggedRapidWithdrawal = false;
-            const roleLabel =
-              chosen.candidateRole === 'TOP_LOSER'
-                ? ' [Cădere 24h #3 · LONG]'
-                : chosen.isBackup
-                ? ' [Rezervă #2]'
-                : '';
-            this.onAuditEvent?.(
-              'SCAN_COMPLETED',
-              `[TOP MOVER] Rotație instrument 24h ≤$${DYNAMIC_TOP_MOVER_MAX_PRICE_USDT.toFixed(2)}${roleLabel}: ${prevBase} -> ${nextBase} (${chosen.instId} · $${chosen.currentPrice} · ${chosen.priceChange24hPct >= 0 ? '+' : ''}${chosen.priceChange24hPct}%)`,
-              {
-                prevInstId,
-                nextInstId: chosen.instId,
-                baseSymbol: nextBase,
-                currentPrice: chosen.currentPrice,
-                priceChange24hPct: chosen.priceChange24hPct,
-                selection,
-                candidateRole: chosen.candidateRole,
-                isBackup: Boolean(chosen.isBackup),
-              }
-            );
-          }
-          return chosen.instId;
         }
       } catch {}
+
+      // Explicit SCANNER coin selection: preserve selectedTopMoverInstId cleanly without overwriting
+      if (selection === 'SCANNER' && scannerInstId) {
+        let resolvedScannerInst = scannerInstId;
+        try {
+          const liveId = await this.okxPort.resolveLiveInstrumentId(scannerInstId);
+          const reqBase = extractBaseSymbolFromXPerp(scannerInstId);
+          const liveBase = extractBaseSymbolFromXPerp(liveId);
+          if (liveId && liveId.includes('_UM_XPERP') && (!reqBase || liveBase === reqBase)) {
+            resolvedScannerInst = liveId;
+          }
+        } catch {}
+
+        this.state.instId = resolvedScannerInst;
+        this.okxPort.registerRpiSymbols?.([resolvedScannerInst]);
+
+        try {
+          const pool = await this.okxPort.getTradableXPerpScanPool?.({ maxCandidates: 60, minTurnover24hUSDT: 0 });
+          const matchedPool = pool?.candidates?.find(
+            (c) => c.instId === resolvedScannerInst || c.instId === scannerInstId
+          );
+          if (matchedPool) {
+            this.state.dynamicPriceChange24hPct = matchedPool.priceChange24hPct;
+            if (matchedPool.currentPrice > 0) {
+              this.state.currentPrice = matchedPool.currentPrice;
+            }
+          } else {
+            const tickPx = await this.okxPort.getTickerPrice(resolvedScannerInst).catch(() => null);
+            if (tickPx && tickPx > 0) {
+              this.state.currentPrice = tickPx;
+            }
+          }
+        } catch {}
+        return resolvedScannerInst;
+      }
 
       if (this.state.instId) {
         try {
@@ -7886,8 +8015,11 @@ export class BtcXPerpSignalMonitor {
           throw new Error(`Date klines insuficiente pentru ${instId}.`);
         }
       } catch (primaryErr: any) {
+        const currentSelection = sanitizeTopMoverSelection(this.state.config.topMoverSelection);
         const altCandidate =
-          this.assetSpec.asset === 'TOP_MOVER' && Array.isArray(this.state.topMoverCandidates)
+          this.assetSpec.asset === 'TOP_MOVER' &&
+          currentSelection !== 'SCANNER' &&
+          Array.isArray(this.state.topMoverCandidates)
             ? this.state.topMoverCandidates.find(
                 (c) => c.instId !== instId && c.candidateRole !== 'TOP_LOSER'
               ) || this.state.topMoverCandidates.find((c) => c.instId !== instId)
@@ -8391,12 +8523,13 @@ export class BtcXPerpSignalMonitor {
         this.assetSpec.asset === 'TOP_MOVER'
           ? (this.state.topMoverCandidates || []).find((c) => c.instId === instId)
           : undefined;
+      const currentTopMoverSel = sanitizeTopMoverSelection(this.state.config.topMoverSelection);
       const activeTopMoverRole: XPerpTopMoverCandidateRole | undefined =
-        this.assetSpec.asset === 'TOP_MOVER'
+        this.assetSpec.asset === 'TOP_MOVER' && currentTopMoverSel !== 'SCANNER'
           ? activeTopMoverCandidate?.candidateRole ||
-            (sanitizeTopMoverSelection(this.state.config.topMoverSelection) === 'TOP_LOSER'
+            (currentTopMoverSel === 'TOP_LOSER'
               ? 'TOP_LOSER'
-              : sanitizeTopMoverSelection(this.state.config.topMoverSelection) === 'BACKUP'
+              : currentTopMoverSel === 'BACKUP'
               ? 'BACKUP_GAINER'
               : 'TOP_GAINER')
           : undefined;

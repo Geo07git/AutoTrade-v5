@@ -2924,7 +2924,7 @@ export interface BtcTelegramPreferences {
   onInventoryRiskAlert?: boolean;
 }
 
-export type XPerpTopMoverSelectionMode = 'PRIMARY' | 'BACKUP' | 'TOP_LOSER';
+export type XPerpTopMoverSelectionMode = 'PRIMARY' | 'BACKUP' | 'TOP_LOSER' | 'SCANNER';
 
 export type XPerpTopMoverCandidateRole = 'TOP_GAINER' | 'BACKUP_GAINER' | 'TOP_LOSER';
 
@@ -2949,6 +2949,7 @@ export interface BtcSignalsConfig {
   preferredGridNum?: number | null;
   preferredDirectionMode?: XPerpDirectionOverrideMode;
   topMoverSelection?: XPerpTopMoverSelectionMode;
+  selectedTopMoverInstId?: string | null;
   trackedAlgoIds?: string[];
   stopOnConfirmedCounterSignal?: boolean;
   cooldownMinutes?: number;
@@ -2992,6 +2993,7 @@ export interface BtcSignalsStatusSummary {
   priceChange24hPct?: number | null;
   dynamicMaxPriceUSDT?: number;
   topMoverSelection?: XPerpTopMoverSelectionMode;
+  selectedTopMoverInstId?: string | null;
   topMoverBackupCandidate?: XPerpTopMoverCandidate | null;
   topMoverLoserCandidate?: XPerpTopMoverCandidate | null;
   enabled: boolean;
@@ -3026,6 +3028,7 @@ export interface BtcSignalsFullStatus {
   priceChange24hPct?: number | null;
   dynamicMaxPriceUSDT?: number;
   topMoverSelection?: XPerpTopMoverSelectionMode;
+  selectedTopMoverInstId?: string | null;
   topMoverCandidates?: XPerpTopMoverCandidate[];
   topMoverBackupCandidate?: XPerpTopMoverCandidate | null;
   topMoverLoserCandidate?: XPerpTopMoverCandidate | null;
@@ -3050,5 +3053,235 @@ export interface BtcSignalsFullStatus {
   telegramConfigured: boolean;
   telegramNotificationsEnabled: boolean;
 }
+
+// ============================================================================
+// TB5 — UP/DOWN MOVEMENT SCANNER (_UM_XPERP, READ-ONLY)
+// ============================================================================
+
+export type UpDownRankingMode = 'GRID_CANDIDATE' | 'BEST_OPTIM' | 'FREQUENCY' | 'AMPLITUDE';
+
+export interface UpDownZigZagPivot {
+  type: 'HIGH' | 'LOW';
+  price: number; // HIGH or LOW extreme
+  closePrice: number;
+  ts: number;
+  confirmedAtTs: number;
+}
+
+export interface UpDownZigZagSwing {
+  direction: 'UP' | 'DOWN';
+  startPivot: UpDownZigZagPivot;
+  endPivot: UpDownZigZagPivot;
+  amplitudePct: number;
+  closeAmplitudePct: number;
+  durationMs: number;
+}
+
+export interface UpDownZigZagUnconfirmedLeg {
+  direction: 'UP' | 'DOWN' | null;
+  startPrice: number | null;
+  currentExtremePrice: number | null;
+  latestClose: number | null;
+  movePctFromPivot: number;
+  durationMs: number;
+}
+
+export interface UpDownZigZagAnalysis {
+  thresholdPct: number;
+  atr1mPct: number;
+  medianTr1mPct: number;
+  upMovesCount: number;
+  downMovesCount: number;
+  confirmedReversalsCount: number;
+  cumulativeAmplitudePct: number;
+  avgAmplitudePct: number;
+  medianAmplitudePct: number;
+  maxSwingAmplitudePct: number;
+  avgSwingDurationMin: number;
+  lastConfirmedDirection: 'UP' | 'DOWN' | null;
+  confirmedPivots: UpDownZigZagPivot[];
+  confirmedSwings: UpDownZigZagSwing[];
+  unconfirmedLeg: UpDownZigZagUnconfirmedLeg;
+}
+
+export interface UpDownConfirmation5mMetrics {
+  candlesCount: number;
+  threshold5mPct: number;
+  directionChanges5m: number;
+  amplitude5mPct: number;
+  avgSwingAmplitude5mPct: number;
+  directionConsistency: number; // 0..1
+  confirmationRatio1mTo5m: number;
+  noiseIndicator: number; // 0..100 (higher = noisier)
+}
+
+export interface UpDownRangeBoundaryMetrics {
+  absoluteLow: number;
+  absoluteHigh: number;
+  stableLower: number; // p5 of finalized 1m closes
+  stableUpper: number; // p95 of finalized 1m closes
+  midpoint: number;
+  rangeAmplitudePct: number; // stable envelope %
+  absoluteRangePct: number;
+  currentPricePositionPct: number;
+  supportTestsCount: number;
+  resistanceTestsCount: number;
+  supportRejectionsCount: number;
+  resistanceRejectionsCount: number;
+  totalRejectionsCount: number;
+  rangeExpansionRatio: number;
+  rangeStabilityScore: number; // 0..100
+}
+
+export interface UpDownNativeGridCompatibility {
+  isTradableXPerp: boolean;
+  nativeGridVenueSupported: boolean;
+  autoLimitSupported: boolean;
+  compatibilityLabel: 'AUTO_LIMIT_READY' | 'INCOMPATIBLE';
+  minOrderQty: number;
+  tickSize: number;
+  ctVal: number;
+  minNotionalUSD: number;
+  reasons: string[];
+}
+
+export interface UpDownScannerScores {
+  bestOptim: number; // 0..100
+  frequency: number; // 0..100
+  amplitude: number; // 0..100
+  stability: number; // 0..100
+  confirmation5m: number; // 0..100
+  liquiditySpread: number; // 0..100
+  penaltiesTotal: number;
+  penaltyReasons: string[];
+}
+
+export type GridCandidateFilterKey =
+  | 'NATIVE_GRID_COMPATIBILITY'
+  | 'DATA_COMPLETENESS_AND_RECENCY'
+  | 'LIQUIDITY_AND_SPREAD'
+  | 'VIABLE_RANGE_AND_AMPLITUDE'
+  | 'POST_FEE_VIABILITY';
+
+export interface GridCandidateFilterCheck {
+  key: GridCandidateFilterKey;
+  label: string;
+  passed: boolean;
+  detail: string;
+}
+
+export interface GridCandidateScoreContribution {
+  key: 'BEST_OPTIM' | 'FREQUENCY' | 'AMPLITUDE' | 'EXECUTION_QUALITY' | 'CONFIRMATION_5M';
+  label: string;
+  weightPct: number; // 35, 20, 20, 15, 10
+  rawScore: number;
+  normalizedScore: number; // 0..100 after normalization & overlap deduplication
+  weightedPoints: number; // normalizedScore * (weightPct / 100)
+  note: string;
+}
+
+export interface GridCandidateEvaluation {
+  score: number; // 0..100
+  passedAllFilters: boolean;
+  filters: GridCandidateFilterCheck[];
+  failedFilterReasons: string[];
+  contributions: GridCandidateScoreContribution[];
+  penaltiesApplied: number;
+  penaltyReasons: string[];
+  makerRoundTripFeePct: number;
+  estimatedRoundTripCostPct: number;
+  netSwingAmplitudeAfterFeesPct: number;
+  executionQualityScore: number;
+  selectionReasons: string[];
+  risks: string[];
+  deduplicationNote: string;
+}
+
+export interface UpDownScannerInstrumentResult {
+  instId: string;
+  baseSymbol: string;
+  currentPrice: number;
+  priceChange24hPct: number;
+  turnover24hUSDT: number;
+  spreadPct: number | null;
+  candlesUsed1m: number;
+  candlesUsed5m: number;
+  latestCandleTs?: number | null;
+  dataAgeMs?: number | null;
+  incompleteCandlesExcluded: number;
+  dataStatus: 'OK' | 'DATA_UNAVAILABLE';
+  eligible: boolean;
+  ineligibleReasons: string[];
+  zigzag: UpDownZigZagAnalysis | null;
+  confirm5m: UpDownConfirmation5mMetrics | null;
+  limits: UpDownRangeBoundaryMetrics | null;
+  scores: UpDownScannerScores;
+  compatibility: UpDownNativeGridCompatibility;
+  gridCandidate?: GridCandidateEvaluation;
+  analyzedAt: number;
+}
+
+export interface TheBestChoiceAlternative {
+  instId: string;
+  baseSymbol: string;
+  currentPrice: number;
+  priceChange24hPct: number;
+  gridCandidateScore: number;
+  bestOptimScore: number;
+  frequencyScore: number;
+  amplitudeScore: number;
+  netSwingAmplitudeAfterFeesPct: number;
+  risks: string[];
+}
+
+export interface TheBestChoiceSummary {
+  status: 'VALID' | 'NO_VALID_CANDIDATE';
+  directionEstablishedByTopMovers: true;
+  candidate: UpDownScannerInstrumentResult | null;
+  gridCandidateScore: number | null;
+  contributions: GridCandidateScoreContribution[];
+  selectionReasons: string[];
+  risks: string[];
+  filters: GridCandidateFilterCheck[];
+  alternatives: TheBestChoiceAlternative[];
+  noValidReason?: string;
+}
+
+export interface UpDownScannerReport {
+  isReadOnly: true;
+  generatedAt: number;
+  nextRefreshAt: number;
+  refreshIntervalSec: number;
+  windowHours: number;
+  universeCount: number;
+  scannedCount: number;
+  eligibleCount: number;
+  gridValidCount?: number;
+  minDisplayTarget: number;
+  feeTierApplied?: {
+    makerFeeRate: number;
+    takerFeeRate: number;
+    roundTripMakerFeePct: number;
+  };
+  gridCandidates?: UpDownScannerInstrumentResult[];
+  theBestChoice?: TheBestChoiceSummary;
+  bestOptim: UpDownScannerInstrumentResult[];
+  byFrequency: UpDownScannerInstrumentResult[];
+  byAmplitude: UpDownScannerInstrumentResult[];
+  ineligibleSample: Array<{
+    instId: string;
+    baseSymbol: string;
+    reasons: string[];
+  }>;
+  cacheStats: {
+    cachedSeriesCount: number;
+    lastFullFetches: number;
+    lastIncrementalFetches: number;
+    lastCacheHits: number;
+  };
+  error?: string;
+}
+
+
 
 
