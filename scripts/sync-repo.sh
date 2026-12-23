@@ -306,7 +306,7 @@ detect_pm2_app() {
     if (!match) process.exit(1);
     const execPath = String(match.pm2_env?.pm_exec_path || '');
     const isDist = /dist[\\\\/]server\.cjs$/i.test(execPath) ? '1' : '0';
-    process.stdout.write(String(match.name || match.pm_id) + '\t' + isDist);
+    process.stdout.write(String(match.name || match.pm_id) + '   ' + isDist);
   " "$jlist" "$REPO_ROOT" 2>/dev/null
 }
 
