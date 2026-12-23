@@ -18,6 +18,7 @@ import { OKXNativeGridEngine } from './OKXNativeGridEngine';
 import { classifyDecisionCodes, decisionForCode } from './gridReasonCodes';
 import { advanceOutsideBandState, assessRangeBreakout } from './gridRegime';
 import { assessProfitTrailingStop, GRID_PROFIT_GIVEBACK_DEFAULTS } from './gridProfitGuard';
+import type { UnifiedNativeCloseGuard } from './manualStopProtection';
 
 export const DEFAULT_GRID_ANALYZER_THRESHOLDS: GridAnalyzerThresholds = {
   adxMonitorThreshold: 25,
@@ -1249,6 +1250,11 @@ export class GridBotSupervisor {
    * deferral (older wiring), never a silent "close anyway".
    */
   private deferExit?: (algoId: string) => { defer: boolean; reason: string };
+  private unifiedCloseGuard?: UnifiedNativeCloseGuard;
+
+  public setUnifiedCloseGuard(guard: UnifiedNativeCloseGuard): void {
+    this.unifiedCloseGuard = guard;
+  }
 
   constructor(
     okxAdapter: OKXAdapter,
@@ -1503,6 +1509,29 @@ export class GridBotSupervisor {
         operationalErrorMsg = err?.message || 'Auto-Limit stop error';
       }
     } else {
+      if (this.unifiedCloseGuard) {
+        const guardRes = await this.unifiedCloseGuard({
+          algoId: bot.algoId,
+          instId: bot.instId,
+          direction: bot.direction,
+          closeSource: isEmergency ? 'IA_ASG_EMERGENCY' : 'ANALYZER_STOP',
+          sourceLabel: `[GridBotAnalyzer ${snapshot.decision}] ${snapshot.decisionReason}`,
+          stopType,
+          isCriticalSafetyException: isEmergency,
+          exceptionJustification: isEmergency
+            ? `GridBotAnalyzer EMERGENCY (${snapshot.decisionCodes?.join(', ') || 'critical risk'})`
+            : undefined,
+        });
+        if (!guardRes.allowed) {
+          this.journal.logAudit(
+            'RISK_REJECTED',
+            `[GridBotAnalyzer CLOSE GUARD] ${bot.instId} (${bot.algoId}): închidere ${snapshot.decision} blocată de protecție — ${guardRes.reason || guardRes.evaluation?.reason || 'Protecție pierdere'}`,
+            { algoId: bot.algoId, decision: snapshot.decision, guardRes }
+          );
+          return;
+        }
+      }
+
       // Step 1: Execute STOP on OKX (/api/v5/tradingBot/grid/stop-order-algo)
       try {
         stopHttpOk = await this.okxAdapter.stopNativeContractGrid({
@@ -1745,6 +1774,10 @@ export class GridBotAnalyzer {
       stopFallbackBot,
       deferExit
     );
+  }
+
+  public setUnifiedCloseGuard(guard: UnifiedNativeCloseGuard): void {
+    this.supervisor.setUnifiedCloseGuard(guard);
   }
 
   public getThresholds(): GridAnalyzerThresholds {

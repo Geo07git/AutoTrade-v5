@@ -1721,6 +1721,14 @@ test('trailingTp lifecycle: net PnL arming, peak ratchet, restart persistence, s
         }
         return makeBotPayload();
       },
+      getNativeContractGridPositions: async () => [
+        { pos: '0.1', avgPx: '90050', notionalUsd: '90.05', posSide: 'long' },
+      ],
+      getOrderBook: async () => ({
+        bids: [[90049.9, 100]],
+        asks: [[90050.1, 100]],
+        ts: Date.now(),
+      }),
     };
 
     const controlPort: XPerpTrailingControlPort = {
@@ -1861,6 +1869,8 @@ test('trailingTp fallbacks: survives amend failure on _UM_XPERP and falls back t
       totalPnl: String(totalPnlUSD),
       gridProfit: '4.0',
       floatProfit: '2.2',
+      fee: '0',
+      fundingFee: '0',
       cTime: String(Date.now() - 1000_000),
       uTime: String(Date.now()),
     };
@@ -1883,6 +1893,14 @@ test('trailingTp fallbacks: survives amend failure on _UM_XPERP and falls back t
       getNativeContractGridBots: async (mode) =>
         mode === 'pending' ? [{ ...rawBot, totalPnl: String(totalPnlUSD) }] : [],
       getNativeContractGridDetails: async () => ({ ...rawBot, totalPnl: String(totalPnlUSD) }),
+      getNativeContractGridPositions: async () => [
+        { pos: '0.1', avgPx: '3000', notionalUsd: '30', posSide: 'long' },
+      ],
+      getOrderBook: async () => ({
+        bids: [[2999.9, 100]],
+        asks: [[3000.1, 100]],
+        ts: Date.now(),
+      }),
     };
 
     const controlPort: XPerpTrailingControlPort = {
@@ -3057,6 +3075,14 @@ test('post-creation autoManagement & controlActiveBot: exact positions, auto-Tra
       ],
       getNativeContractGridSubOrders: async (_algoId, type) =>
         type === 'live' ? new Array(8).fill({ ordId: '1' }) : new Array(3).fill({ ordId: '2' }),
+      getOrderBook: async () => {
+        const mid = Number(lastPx) || 800;
+        return {
+          bids: [[mid - 0.1, 100]],
+          asks: [[mid + 0.1, 100]],
+          ts: Date.now(),
+        };
+      },
     };
 
     const controlPort: XPerpTrailingControlPort = {
@@ -4151,6 +4177,11 @@ test('Auto-Protecție TB5: fast-loop triggers Break-Even close and SL Adaptiv re
       ],
       getNativeContractGridSubOrders: async (_id, type) =>
         type === 'live' ? new Array(8).fill({ ordId: '1' }) : new Array(2).fill({ ordId: '2' }),
+      getOrderBook: async () => ({
+        bids: [[799.95, 100]],
+        asks: [[800.05, 100]],
+        ts: Date.now(),
+      }),
     };
 
     const controlPort: XPerpTrailingControlPort = {
@@ -4286,6 +4317,14 @@ test('Auto-Protecție TB5: custom Break-Even thresholds (1.5% arm / 0.3% floor) 
         getNativeContractGridBots: async (mode) =>
           mode === 'pending' && botState === 'running' ? [makeRaw()] : [],
         getNativeContractGridDetails: async () => makeRaw(),
+        getNativeContractGridPositions: async () => [
+          { pos: '0.02', avgPx: '800', notionalUsd: '16', posSide: 'long' },
+        ],
+        getOrderBook: async () => ({
+          bids: [[799.95, 100]],
+          asks: [[800.05, 100]],
+          ts: Date.now(),
+        }),
       },
       {
         asset: 'ZEC',
@@ -4431,6 +4470,14 @@ test('Auto-Protecție TB5: progressive Profit-Lock matches linear ratchet formul
         getNativeContractGridBots: async (mode) =>
           mode === 'pending' && botState === 'running' ? [makeRaw()] : [],
         getNativeContractGridDetails: async () => makeRaw(),
+        getNativeContractGridPositions: async () => [
+          { pos: '0.02', avgPx: '800', notionalUsd: '16', posSide: 'long' },
+        ],
+        getOrderBook: async () => ({
+          bids: [[799.95, 100]],
+          asks: [[800.05, 100]],
+          ts: Date.now(),
+        }),
       },
       {
         asset: 'ZEC',
@@ -5073,6 +5120,8 @@ test('43. Optimized Profit-Lock: calibrated defaults (3%/1%), min-pullback cap, 
       totalPnl,
       gridProfit,
       floatProfit,
+      fee: '0',
+      fundingFee: '0',
       arbitrageNum: '5',
       cTime: String(Date.now() - 1800_000),
       uTime: String(Date.now()),
@@ -5096,6 +5145,14 @@ test('43. Optimized Profit-Lock: calibrated defaults (3%/1%), min-pullback cap, 
         getNativeContractGridBots: async (mode) =>
           mode === 'pending' && botState === 'running' ? [makeRaw()] : [],
         getNativeContractGridDetails: async () => makeRaw(),
+        getNativeContractGridPositions: async () => [
+          { pos: '0.02', avgPx: '800', notionalUsd: '16', posSide: 'long' },
+        ],
+        getOrderBook: async () => ({
+          bids: [[799.95, 100]],
+          asks: [[800.05, 100]],
+          ts: Date.now(),
+        }),
       },
       {
         asset: 'ZEC',

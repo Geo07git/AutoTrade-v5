@@ -1,0 +1,1244 @@
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import type { BtcMonitoredBot, XPerpAutoManagementConfig } from '../../../../shared/types';
+import {
+  evaluateManualStopProtection,
+  MANUAL_STOP_BOOK_STALE_DEFAULT_MS,
+  MANUAL_STOP_STALE_DEFAULT_MS,
+  resolveManualStopConfig,
+} from '../manualStopProtection';
+import {
+  BtcXPerpSignalMonitor,
+  DEFAULT_AUTO_MANAGEMENT_CONFIG,
+  type BtcReadOnlyOkxPort,
+  type XPerpTrailingControlPort,
+} from '../BtcXPerpSignalMonitor';
+import { OKXNativeGridEngine } from '../OKXNativeGridEngine';
+import { DEFAULT_GRID_ANALYZER_THRESHOLDS, GridBotAnalyzer } from '../GridBotAnalyzer';
+import { GridJournal } from '../GridJournal';
+
+const tests: { name: string; fn: () => void | Promise<void> }[] = [];
+const test = (name: string, fn: () => void | Promise<void>): void => {
+  tests.push({ name, fn });
+};
+const ok = (cond: unknown, msg: string): void => {
+  if (!cond) throw new Error(msg);
+};
+const eq = (actual: unknown, expected: unknown, msg: string): void => {
+  if (actual !== expected) {
+    throw new Error(`${msg} (expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)})`);
+  }
+};
+const approx = (actual: number | null | undefined, expected: number, tol: number, msg: string): void => {
+  if (typeof actual !== 'number' || !Number.isFinite(actual) || Math.abs(actual - expected) > tol) {
+    throw new Error(`${msg} (expected ~${expected}±${tol}, got ${actual})`);
+  }
+};
+
+function makeTempDir(): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'manual-stop-test-'));
+}
+
+const NOW_MS = 1_770_500_000_000;
+
+function makeValidBot(overrides: Partial<BtcMonitoredBot> = {}): BtcMonitoredBot {
+  const investedMarginUSD = overrides.investedMarginUSD ?? 100;
+  const gridProfitUSD = overrides.gridProfitUSD ?? 1.0;
+  const floatProfitUSD = overrides.floatProfitUSD ?? -0.5;
+  const feeUSD = overrides.feeUSD ?? -0.1;
+  const fundingFeeUSD = overrides.fundingFeeUSD ?? 0.05;
+  const totalPnlUSD =
+    overrides.totalPnlUSD ??
+    Number((gridProfitUSD + floatProfitUSD + feeUSD + fundingFeeUSD).toFixed(4));
+  const currentPx = overrides.currentPx ?? 100;
+
+  return {
+    algoId: '4159407545976899001',
+    instId: 'ETH-USD_UM_XPERP-310530',
+    direction: 'long',
+    state: 'running',
+    currentPx,
+    openPx: 100,
+    liqPx: 75,
+    minPx: 90,
+    maxPx: 110,
+    gridNum: 20,
+    lever: 5,
+    actualLever: 1.5,
+    investedMarginUSD,
+    availEqUSD: 60,
+    ordFrozenUSD: 25,
+    feeUSD,
+    fundingFeeUSD,
+    gridProfitUSD,
+    floatProfitUSD,
+    totalPnlUSD,
+    totalPnlPct: Number(((totalPnlUSD / investedMarginUSD) * 100).toFixed(2)),
+    arbitrageNum: 6,
+    bandPositionPct: 50,
+    tpProgressPct: 10,
+    slProgressPct: 10,
+    cTime: NOW_MS - 3_600_000,
+    uTime: NOW_MS - 2_000,
+    exactPosContracts: 1,
+    exactNotionalUSD: 100,
+    rawTelemetryPresence: {
+      observedAt: NOW_MS - 2_000,
+      hasPrice: true,
+      hasMargin: true,
+      hasGridProfit: true,
+      hasFloatProfit: true,
+      hasTotalPnl: true,
+      hasFee: true,
+      hasFundingFee: true,
+      hasArbitrageNum: true,
+      detailsFetched: true,
+      detailsErrored: false,
+      syncErrored: false,
+      positionsQueried: true,
+      positionsErrored: false,
+      subOrdersLiveQueried: true,
+      subOrdersLiveErrored: false,
+      subOrdersFilledQueried: true,
+      subOrdersFilledErrored: false,
+    },
+    ...overrides,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 1. Threshold decision table for 1% maxManualStopLossPct (-1.00% cutoff)
+// ---------------------------------------------------------------------------
+test('threshold table (-1% limit): allows +5%, +0.5%, 0%, -0.5%, -1.00%; blocks -1.2% and -3%', () => {
+  const autoManagement: Partial<XPerpAutoManagementConfig> = {
+    manualStopProtectionEnabled: true,
+    maxManualStopLossPct: 1.0,
+    allowForceStop: true,
+  };
+
+  // Flat position (exactPosContracts = 0) so close slippage & close fee = 0 and
+  // estimatedStopPnlPct equals exact totalPnlUSD / investedMarginUSD * 100.
+  const cases: Array<{ pnlUSD: number; expectedDecision: 'ALLOW_STOP' | 'BLOCK_STOP'; expectedBlocked: boolean }> = [
+    { pnlUSD: 5.0, expectedDecision: 'ALLOW_STOP', expectedBlocked: false },
+    { pnlUSD: 0.5, expectedDecision: 'ALLOW_STOP', expectedBlocked: false },
+    { pnlUSD: 0.0, expectedDecision: 'ALLOW_STOP', expectedBlocked: false },
+    { pnlUSD: -0.5, expectedDecision: 'ALLOW_STOP', expectedBlocked: false },
+    { pnlUSD: -1.0, expectedDecision: 'ALLOW_STOP', expectedBlocked: false },
+    { pnlUSD: -1.2, expectedDecision: 'BLOCK_STOP', expectedBlocked: true },
+    { pnlUSD: -3.0, expectedDecision: 'BLOCK_STOP', expectedBlocked: true },
+  ];
+
+  for (const c of cases) {
+    const bot = makeValidBot({
+      investedMarginUSD: 100,
+      gridProfitUSD: c.pnlUSD,
+      floatProfitUSD: 0,
+      feeUSD: 0,
+      fundingFeeUSD: 0,
+      totalPnlUSD: c.pnlUSD,
+      exactPosContracts: 0,
+      exactNotionalUSD: 0,
+    });
+    const res = evaluateManualStopProtection({
+      bot,
+      autoManagement,
+      orderBook: { bids: [[99.9, 100]], asks: [[100.1, 100]], fetchedAt: NOW_MS - 500 },
+      takerFeeRate: 0.0005,
+      contractSpec: { ctVal: 1, ctMult: 1, ctType: 'linear' },
+      nowMs: NOW_MS,
+    });
+    eq(res.dataStatus, 'VALID', `case ${c.pnlUSD}% dataStatus VALID`);
+    eq(res.decision, c.expectedDecision, `case ${c.pnlUSD}% decision`);
+    eq(res.blocked, c.expectedBlocked, `case ${c.pnlUSD}% blocked`);
+    eq(res.lossThresholdPct, -1, `case ${c.pnlUSD}% lossThresholdPct`);
+    approx(res.estimatedStopPnlPct, c.pnlUSD, 0.001, `case ${c.pnlUSD}% estimatedStopPnlPct`);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 2. Current PnL looks safe (-0.70%) -> Bid/Ask spread + depth slippage + close fee -> -1.90% BLOCKED
+// ---------------------------------------------------------------------------
+test('blocks STOP when current PnL looks safe (-0.70%) but Bid/Ask depth slippage + close fee push STOP PnL below -1%', () => {
+  // Margin $100. Current OKX Total PnL = -$0.70 (-0.70%):
+  //   gridProfit = +$1.30, floatProfit = -$1.90, fee = -$0.15, funding = +$0.05 -> sum = -$0.70
+  // Open LONG position: 2 contracts @ ctVal = 1 @ currentPx = 100 -> $200 notional
+  // Order book Bids: 1 contract @ 99.60, 1 contract @ 99.40 -> execVwapPx = 99.50
+  //   spread impact: (99.60 - 100) * 2 = -$0.80
+  //   depth slippage: (99.50 - 99.60) * 2 = -$0.20
+  //   total execution slippage = -$1.00
+  //   close notional = 99.50 * 2 = $199.00; takerFeeRate = 0.001 -> close fee = -$0.199
+  // Estimated STOP PnL = 1.30 + (-1.90 - 1.00) - 0.15 + 0.05 - 0.199 = -$1.899 (-1.90%) < -1.00% -> BLOCK_STOP!
+  const bot = makeValidBot({
+    direction: 'long',
+    investedMarginUSD: 100,
+    currentPx: 100,
+    gridProfitUSD: 1.3,
+    floatProfitUSD: -1.9,
+    feeUSD: -0.15,
+    fundingFeeUSD: 0.05,
+    totalPnlUSD: -0.7,
+    exactPosContracts: 2,
+    exactNotionalUSD: 200,
+  });
+
+  const res = evaluateManualStopProtection({
+    bot,
+    autoManagement: { manualStopProtectionEnabled: true, maxManualStopLossPct: 1.0, allowForceStop: true },
+    orderBook: {
+      // Intentionally unsorted to verify bid descending sorting
+      bids: [
+        [99.4, 5],
+        [99.6, 1],
+      ],
+      asks: [[100.2, 10]],
+      fetchedAt: NOW_MS - 1_000,
+    },
+    takerFeeRate: 0.001,
+    contractSpec: { ctVal: 1, ctMult: 1, ctType: 'linear' },
+    nowMs: NOW_MS,
+  });
+
+  eq(res.dataStatus, 'VALID', 'dataStatus VALID');
+  eq(res.currentTotalPnlPct, -0.7, 'currentTotalPnlPct is safe (-0.70%)');
+  eq(res.execBookSide, 'BIDS', 'LONG liquidates against BIDS');
+  eq(res.bookLevelsConsumed, 2, 'consumes 2 bid levels');
+  approx(res.execVwapPx, 99.5, 1e-6, 'execVwapPx across depth');
+  approx(res.bidAskSpreadImpactUSD, -0.8, 1e-4, 'bid-ask spread impact');
+  approx(res.depthSlippageUSD, -0.2, 1e-4, 'depth slippage');
+  approx(res.totalExecutionSlippageUSD, -1.0, 1e-4, 'total execution slippage');
+  approx(res.liquidatedUnpairedPnlUSD, -2.9, 1e-4, 'liquidated unpaired PnL');
+  approx(res.estimatedCloseFeeUSD, -0.199, 1e-4, 'estimated close taker fee');
+  approx(res.estimatedStopPnlUSD, -1.899, 1e-4, 'final estimated STOP PnL USD (zero double-counting)');
+  eq(res.estimatedStopPnlPct, -1.9, 'final estimated STOP PnL % on investedMarginUSD');
+  eq(res.decision, 'BLOCK_STOP', 'STOP is blocked');
+  eq(res.blocked, true, 'blocked flag true');
+});
+
+// ---------------------------------------------------------------------------
+// 3. SHORT inventory liquidation against ASKS + non-1 ctVal + insufficient book depth tail penalty
+// ---------------------------------------------------------------------------
+test('SHORT inventory liquidates against ASKS with non-1 ctVal and flags insufficient depth', () => {
+  // SHORT 200 contracts, ctVal = 0.01 -> 2.0 base units @ currentPx = 100 -> $200 notional
+  // Unsorted asks: 100 contracts @ 100.50, 50 contracts @ 101.00 -> 50 contracts short!
+  // Tail penalty: bookRangeFrac = (101 - 100.5)/100.5 = 0.004975 < 0.005 -> tailPenaltyFrac = 0.005
+  // tailPx = 101.00 * 1.005 = 101.505 -> adverse higher buy-back price for SHORT!
+  const bot = makeValidBot({
+    direction: 'short',
+    investedMarginUSD: 100,
+    currentPx: 100,
+    gridProfitUSD: 2.0,
+    floatProfitUSD: -0.5,
+    feeUSD: -0.2,
+    fundingFeeUSD: 0.15,
+    totalPnlUSD: 1.45,
+    exactPosContracts: -200,
+    exactNotionalUSD: 200,
+  });
+
+  const res = evaluateManualStopProtection({
+    bot,
+    autoManagement: { manualStopProtectionEnabled: true, maxManualStopLossPct: 1.0, allowForceStop: true },
+    orderBook: {
+      bids: [[99.8, 500]],
+      asks: [
+        [101.0, 50],
+        [100.5, 100],
+      ],
+      fetchedAt: NOW_MS - 1_000,
+    },
+    takerFeeRate: 0.0005,
+    contractSpec: { ctVal: 0.01, ctMult: 1, ctType: 'linear' },
+    positionSideHint: 'short',
+    nowMs: NOW_MS,
+  });
+
+  eq(res.inventorySide, 'SHORT', 'identifies SHORT inventory');
+  eq(res.execBookSide, 'ASKS', 'SHORT liquidates against ASKS');
+  eq(res.insufficientBookDepth, true, 'flags insufficient order book depth');
+  ok(res.execVwapPx !== null && res.execVwapPx > 100.75, 'VWAP includes conservative adverse tail');
+  ok((res.bidAskSpreadImpactUSD ?? 0) < 0, 'adverse ask spread impact is negative PnL');
+  ok((res.depthSlippageUSD ?? 0) < 0, 'adverse ask depth slippage is negative PnL');
+  ok(res.warnings.some((w) => w.includes('Adâncimea order book')), 'includes insufficient depth warning');
+
+  // Verify exact fallback when contractSpec is null (uses exactNotionalUSD / currentPx, never assumes ctVal=1)
+  const fallbackRes = evaluateManualStopProtection({
+    bot,
+    autoManagement: { manualStopProtectionEnabled: true, maxManualStopLossPct: 1.0, allowForceStop: true },
+    orderBook: {
+      bids: [[99.9, 500]],
+      asks: [[100.2, 500]],
+      fetchedAt: NOW_MS - 1_000,
+    },
+    takerFeeRate: 0.0005,
+    contractSpec: null,
+    nowMs: NOW_MS,
+  });
+  eq(fallbackRes.dataStatus, 'VALID', 'null contractSpec falls back cleanly via exactNotionalUSD');
+  approx(fallbackRes.bidAskSpreadImpactUSD, -0.4, 1e-4, '2.0 base qty * (100 - 100.2) = -$0.40');
+});
+
+// ---------------------------------------------------------------------------
+// 4. Incomplete & stale data strictly yield DATA_UNAVAILABLE / STALE and block normal STOP
+// ---------------------------------------------------------------------------
+test('missing position, Bid/Ask, fee, funding, or stale telemetry/book yield DATA_UNAVAILABLE or STALE and block STOP', () => {
+  const auto = { manualStopProtectionEnabled: true, maxManualStopLossPct: 1.0, allowForceStop: true };
+  const validBook = { bids: [[99.9, 100]] as [number, number][], asks: [[100.1, 100]] as [number, number][], fetchedAt: NOW_MS - 500 };
+  const spec = { ctVal: 1, ctMult: 1, ctType: 'linear' as const };
+
+  // A. Missing position (positionsQueried=false / undefined exactPosContracts)
+  const noPos = evaluateManualStopProtection({
+    bot: makeValidBot({
+      exactPosContracts: undefined,
+      rawTelemetryPresence: {
+        ...makeValidBot().rawTelemetryPresence!,
+        positionsQueried: false,
+      },
+    }),
+    autoManagement: auto,
+    orderBook: validBook,
+    takerFeeRate: 0.0005,
+    contractSpec: spec,
+    nowMs: NOW_MS,
+  });
+  eq(noPos.dataStatus, 'DATA_UNAVAILABLE', 'missing position -> DATA_UNAVAILABLE');
+  eq(noPos.blocked, true, 'missing position blocks normal STOP');
+  eq(noPos.estimatedStopPnlUSD, null, 'never fabricates 0 PnL when DATA_UNAVAILABLE');
+
+  // B. Missing Bid/Ask
+  const noBook = evaluateManualStopProtection({
+    bot: makeValidBot(),
+    autoManagement: auto,
+    orderBook: { bids: [], asks: [[100.1, 100]], fetchedAt: NOW_MS - 500 },
+    takerFeeRate: 0.0005,
+    contractSpec: spec,
+    nowMs: NOW_MS,
+  });
+  eq(noBook.dataStatus, 'DATA_UNAVAILABLE', 'empty bids -> DATA_UNAVAILABLE');
+  eq(noBook.blocked, true, 'missing Bid/Ask blocks normal STOP');
+
+  // C. Missing taker fee rate & missing feeUSD
+  const noTaker = evaluateManualStopProtection({
+    bot: makeValidBot(),
+    autoManagement: auto,
+    orderBook: validBook,
+    takerFeeRate: null,
+    contractSpec: spec,
+    nowMs: NOW_MS,
+  });
+  eq(noTaker.dataStatus, 'DATA_UNAVAILABLE', 'null takerFeeRate -> DATA_UNAVAILABLE');
+  eq(noTaker.blocked, true, 'missing takerFeeRate blocks normal STOP');
+
+  const noFee = evaluateManualStopProtection({
+    bot: makeValidBot({
+      feeUSD: undefined,
+      rawTelemetryPresence: { ...makeValidBot().rawTelemetryPresence!, hasFee: false },
+    }),
+    autoManagement: auto,
+    orderBook: validBook,
+    takerFeeRate: 0.0005,
+    contractSpec: spec,
+    nowMs: NOW_MS,
+  });
+  eq(noFee.dataStatus, 'DATA_UNAVAILABLE', 'missing feeUSD -> DATA_UNAVAILABLE');
+  eq(noFee.blocked, true, 'missing feeUSD blocks normal STOP');
+
+  // D. Missing funding
+  const noFunding = evaluateManualStopProtection({
+    bot: makeValidBot({
+      fundingFeeUSD: undefined,
+      rawTelemetryPresence: { ...makeValidBot().rawTelemetryPresence!, hasFundingFee: false },
+    }),
+    autoManagement: auto,
+    orderBook: validBook,
+    takerFeeRate: 0.0005,
+    contractSpec: spec,
+    nowMs: NOW_MS,
+  });
+  eq(noFunding.dataStatus, 'DATA_UNAVAILABLE', 'missing fundingFeeUSD -> DATA_UNAVAILABLE');
+  eq(noFunding.blocked, true, 'missing fundingFeeUSD blocks normal STOP');
+
+  // E. Stale telemetry (> 180s) and stale order book (> 30s)
+  const staleTelemetry = evaluateManualStopProtection({
+    bot: makeValidBot({
+      uTime: NOW_MS - MANUAL_STOP_STALE_DEFAULT_MS - 1_000,
+      rawTelemetryPresence: {
+        ...makeValidBot().rawTelemetryPresence!,
+        observedAt: NOW_MS - MANUAL_STOP_STALE_DEFAULT_MS - 1_000,
+      },
+    }),
+    autoManagement: auto,
+    orderBook: validBook,
+    takerFeeRate: 0.0005,
+    contractSpec: spec,
+    nowMs: NOW_MS,
+  });
+  eq(staleTelemetry.dataStatus, 'STALE', 'expired telemetry -> STALE');
+  eq(staleTelemetry.blocked, true, 'STALE telemetry blocks normal STOP');
+
+  const staleBook = evaluateManualStopProtection({
+    bot: makeValidBot(),
+    autoManagement: auto,
+    orderBook: {
+      bids: [[99.9, 100]],
+      asks: [[100.1, 100]],
+      fetchedAt: NOW_MS - MANUAL_STOP_BOOK_STALE_DEFAULT_MS - 1_000,
+    },
+    takerFeeRate: 0.0005,
+    contractSpec: spec,
+    nowMs: NOW_MS,
+  });
+  eq(staleBook.dataStatus, 'STALE', 'expired order book -> STALE');
+  eq(staleBook.blocked, true, 'STALE order book blocks normal STOP');
+
+  // F. maxManualStopLossPct = 0 preserves 0 (not falsy fallback to 1%)
+  const resolvedZero = resolveManualStopConfig({ maxManualStopLossPct: 0 });
+  eq(resolvedZero.maxManualStopLossPct, 0, 'maxManualStopLossPct=0 preserved without falsy fallback');
+});
+
+// ---------------------------------------------------------------------------
+// 5. BtcXPerpSignalMonitor integration: preview, block without touching OKX, FORCE STOP, OFF mode, and Break-Even isolation
+// ---------------------------------------------------------------------------
+test('BtcXPerpSignalMonitor: blocks unsafe STOP with 0 OKX mutations, supports FORCE STOP & allowForceStop=false, leaves auto-exit & AUTO-LIMIT intact', async () => {
+  const dir = makeTempDir();
+  try {
+    let totalPnl = '-0.70';
+    let gridProfit = '1.30';
+    let floatProfit = '-1.90';
+    let fee = '-0.15';
+    let fundingFee = '0.05';
+    let botState: 'running' | 'stopped' = 'running';
+
+    const stopCalls: Array<{ algoId: string; stopType: '1' | '2' }> = [];
+    const closePosCalls: string[] = [];
+    const amendCalls: string[] = [];
+    const auditEvents: Array<{ type: string; msg: string }> = [];
+    const autoLimitStops: string[] = [];
+
+    const makeRaw = (algoId: string) => ({
+      algoId,
+      instId: 'ETH-USD_UM_XPERP-310530',
+      direction: 'long',
+      state: botState,
+      last: '100',
+      minPx: '90',
+      maxPx: '110',
+      gridNum: '20',
+      lever: '5',
+      actualLever: '2.0',
+      investment: '100',
+      investmentCcy: 'USDC',
+      liqPx: '70',
+      tpRatio: '0.10',
+      slRatio: '0.05',
+      totalPnl,
+      gridProfit,
+      floatProfit,
+      fee,
+      fundingFee,
+      arbitrageNum: '5',
+      cTime: String(Date.now() - 3600_000),
+      uTime: String(Date.now()),
+    });
+
+    const okxPort: BtcReadOnlyOkxPort = {
+      hasCredentials: () => true,
+      isCredentialsPermanentlyFailed: () => false,
+      resolveLiveInstrumentId: async () => 'ETH-USD_UM_XPERP-310530',
+      getKlines: async () => [],
+      getTickerPrice: async () => 100,
+      fetchMarketIntelligenceExtras: async () => ({
+        openInterestUSD: 15_000_000,
+        fundingRatePct: 0.01,
+        nextFundingRatePct: 0.01,
+        orderBookImbalance: 0,
+        orderBookDepthUSD: 300_000,
+        spreadBps: 2,
+      }),
+      getNativeContractGridBots: async (mode) =>
+        mode === 'pending' ? (botState === 'running' ? [makeRaw('4159407545976899100')] : []) : [],
+      getNativeContractGridDetails: async (id) => makeRaw(id),
+      getNativeContractGridPositions: async () => [
+        { pos: '2', avgPx: '100', notionalUsd: '200', mgnRatio: '15', imr: '10', mmr: '1' },
+      ],
+      getNativeContractGridSubOrders: async () => [],
+      getOrderBook: async () => ({
+        bids: [
+          [99.6, 1],
+          [99.4, 5],
+        ],
+        asks: [[100.2, 10]],
+        ts: Date.now(),
+      }),
+      getContractSpec: () => ({ ctVal: 1, ctMult: 1, ctType: 'linear' }),
+    };
+
+    const controlPort: XPerpTrailingControlPort = {
+      amendNativeContractGrid: async (p) => {
+        amendCalls.push(p.algoId);
+        return true;
+      },
+      stopNativeContractGrid: async (p) => {
+        stopCalls.push({ algoId: p.algoId, stopType: p.stopType });
+        botState = 'stopped';
+        return true;
+      },
+      closeNativeContractGridPosition: async (p) => {
+        closePosCalls.push(p.algoId);
+        return true;
+      },
+      getTakerFeeRate: () => 0.001,
+    };
+
+    const monitor = new BtcXPerpSignalMonitor(okxPort, {
+      asset: 'ETH',
+      dataDir: dir,
+      trailingControlPort: controlPort,
+      onAuditEvent: (type, msg) => {
+        auditEvents.push({ type, msg });
+      },
+      onStopBotViaTradeBot: async (algoId) => {
+        autoLimitStops.push(algoId);
+        return { success: true };
+      },
+    });
+
+    monitor.updateConfig({
+      autoManagement: {
+        ...DEFAULT_AUTO_MANAGEMENT_CONFIG,
+        manualStopProtectionEnabled: true,
+        maxManualStopLossPct: 1.0,
+        allowForceStop: true,
+      },
+    });
+
+    await monitor.syncMonitoredBots();
+
+    // 1. Preview returns BLOCK_STOP at ~-1.90% without triggering any stop/amend
+    const preview = await monitor.previewManualStop({ algoId: '4159407545976899100', stopType: '1' });
+    eq(preview.success, true, 'previewManualStop succeeds');
+    eq(preview.evaluation?.decision, 'BLOCK_STOP', 'preview reports BLOCK_STOP');
+    eq(preview.evaluation?.blocked, true, 'preview sets blocked=true');
+    eq(preview.evaluation?.estimatedStopPnlPct, -1.9, 'preview calculates -1.90%');
+    eq(stopCalls.length, 0, 'preview executes 0 stop calls');
+    eq(closePosCalls.length, 0, 'preview executes 0 close position calls');
+    eq(amendCalls.length, 0, 'preview executes 0 amend calls');
+
+    // 2. Normal STOP without forceStop is BLOCKED with 0 OKX mutations
+    const blockedStop = await monitor.controlActiveBot({
+      algoId: '4159407545976899100',
+      action: 'stop',
+      stopType: '1',
+    });
+    eq(blockedStop.success, false, 'normal STOP rejected');
+    eq(blockedStop.blocked, true, 'normal STOP marked blocked=true');
+    eq(blockedStop.stopEvaluation?.estimatedStopPnlPct, -1.9, 'returns full evaluation on block');
+    eq(stopCalls.length, 0, 'blocked STOP executes 0 stopNativeContractGrid calls');
+    eq(closePosCalls.length, 0, 'blocked STOP executes 0 close position calls');
+    eq(amendCalls.length, 0, 'blocked STOP executes 0 amend calls');
+    ok(
+      auditEvents.some(
+        (e) =>
+          e.type === 'RISK_REJECTED' &&
+          e.msg.includes('[Close Guard ETH]') &&
+          e.msg.includes('[MANUAL_STOP]')
+      ),
+      'logs RISK_REJECTED audit event on blocked STOP'
+    );
+
+    // 3. Disabling allowForceStop rejects even forceStop: true
+    monitor.updateConfig({
+      autoManagement: {
+        ...DEFAULT_AUTO_MANAGEMENT_CONFIG,
+        manualStopProtectionEnabled: true,
+        maxManualStopLossPct: 1.0,
+        allowForceStop: false,
+      },
+    });
+    const rejectedForce = await monitor.controlActiveBot({
+      algoId: '4159407545976899100',
+      action: 'stop',
+      stopType: '1',
+      forceStop: true,
+    });
+    eq(rejectedForce.success, false, 'FORCE STOP rejected when allowForceStop=false');
+    eq(rejectedForce.blocked, true, 'rejected FORCE STOP stays blocked');
+    eq(stopCalls.length, 0, '0 OKX stop calls when allowForceStop=false');
+
+    // 4. Re-enable allowForceStop -> FORCE STOP proceeds & logs [FORCE STOP]
+    monitor.updateConfig({
+      autoManagement: {
+        ...DEFAULT_AUTO_MANAGEMENT_CONFIG,
+        manualStopProtectionEnabled: true,
+        maxManualStopLossPct: 1.0,
+        allowForceStop: true,
+      },
+    });
+    const forcedStop = await monitor.controlActiveBot({
+      algoId: '4159407545976899100',
+      action: 'stop',
+      stopType: '1',
+      forceStop: true,
+    });
+    eq(forcedStop.success, true, 'FORCE STOP succeeds when allowForceStop=true');
+    eq(stopCalls.length, 1, 'FORCE STOP executes stopNativeContractGrid once');
+    eq(stopCalls[0].stopType, '1', 'FORCE STOP preserves stopType=1');
+    ok(
+      auditEvents.some((e) => e.msg.includes('[FORCE STOP]')),
+      'logs [FORCE STOP] audit marker'
+    );
+
+    // 5. Re-open bot: disabling manualStopProtectionEnabled allows normal STOP immediately
+    botState = 'running';
+    await monitor.syncMonitoredBots();
+    monitor.updateConfig({
+      autoManagement: {
+        ...DEFAULT_AUTO_MANAGEMENT_CONFIG,
+        manualStopProtectionEnabled: false,
+        maxManualStopLossPct: 1.0,
+        allowForceStop: true,
+      },
+    });
+    const unprotectedStop = await monitor.controlActiveBot({
+      algoId: '4159407545976899100',
+      action: 'stop',
+      stopType: '1',
+    });
+    eq(unprotectedStop.success, true, 'STOP allowed when protectionEnabled=false');
+    eq(stopCalls.length, 2, 'invokes stopNativeContractGrid when protectionEnabled=false');
+
+    // 6. AUTO-LIMIT bot (grid_*) bypasses native gate and routes to onStopBotViaTradeBot
+    monitor.updateConfig({
+      autoManagement: {
+        ...DEFAULT_AUTO_MANAGEMENT_CONFIG,
+        manualStopProtectionEnabled: true,
+        maxManualStopLossPct: 1.0,
+        allowForceStop: true,
+      },
+    });
+    (monitor as any).state.activeBots.push({
+      ...makeValidBot({ algoId: 'grid_autolimit_test_1', totalPnlUSD: -5, floatProfitUSD: -6 }),
+    });
+    const autoLimitPreview = await monitor.previewManualStop({ algoId: 'grid_autolimit_test_1' });
+    eq(autoLimitPreview.success, true, 'AUTO-LIMIT preview returns success');
+    eq(autoLimitPreview.notApplicable, true, 'AUTO-LIMIT marked notApplicable for native gate');
+    const autoLimitStop = await monitor.controlActiveBot({
+      algoId: 'grid_autolimit_test_1',
+      action: 'stop',
+      stopType: '1',
+    });
+    eq(autoLimitStop.success, true, 'AUTO-LIMIT stop routes cleanly');
+    eq(autoLimitStops[0], 'grid_autolimit_test_1', 'calls onStopBotViaTradeBot for grid_*');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 6. stopType = '2' (keep position) does not double-charge close fee or orderbook slippage
+// ---------------------------------------------------------------------------
+test('stopType=2 (keep position) sets close fee & slippage to 0 and emits keep-position warning', () => {
+  const bot = makeValidBot({
+    investedMarginUSD: 100,
+    gridProfitUSD: 1.2,
+    floatProfitUSD: -1.4,
+    feeUSD: -0.1,
+    fundingFeeUSD: 0.05,
+    totalPnlUSD: -0.25,
+    exactPosContracts: 2,
+    exactNotionalUSD: 200,
+  });
+
+  const res = evaluateManualStopProtection({
+    bot,
+    autoManagement: { manualStopProtectionEnabled: true, maxManualStopLossPct: 1.0, allowForceStop: true },
+    orderBook: { bids: [[98, 10]], asks: [[102, 10]], fetchedAt: NOW_MS - 500 },
+    takerFeeRate: 0.001,
+    contractSpec: { ctVal: 1, ctMult: 1, ctType: 'linear' },
+    stopType: '2',
+    nowMs: NOW_MS,
+  });
+
+  eq(res.dataStatus, 'VALID', 'stopType=2 dataStatus VALID');
+  eq(res.execBookSide, 'NONE', 'no market liquidation book side for stopType=2');
+  eq(res.estimatedCloseFeeUSD, 0, '0 close fee for stopType=2');
+  eq(res.totalExecutionSlippageUSD, 0, '0 slippage for stopType=2');
+  approx(res.estimatedStopPnlUSD, -0.25, 1e-4, 'estimatedStopPnlUSD excludes market close impact');
+  eq(res.decision, 'ALLOW_STOP', '-0.25% allowed under -1% threshold');
+  ok(res.warnings.some((w) => w.includes('stopType=2')), 'warns about kept position');
+});
+
+// ---------------------------------------------------------------------------
+// 7. Break-Even uses REAL close cost (Bid/Ask + close fee + funding) to exit early & blocks unsafe loss
+// ---------------------------------------------------------------------------
+test('Break-Even evaluates real Bid/Ask + close fee cost before display trigger and blocks unsafe deep loss', async () => {
+  const dir = makeTempDir();
+  try {
+    let botState: 'running' | 'stopped' = 'running';
+    let totalPnlUSD = 0.65; // +2.33% on $27.90 (arms BE at >= 1.0%)
+    let gridProfitUSD = 0.0;
+    let floatProfitUSD = 0.718;
+    let feeUSD = -0.068;
+    let bidPx = 99.99;
+    let bidQty = 50;
+    const stopCalls: string[] = [];
+
+    const makeRaw = () => ({
+      algoId: '7001000000000000001',
+      instId: 'ETH-USD_UM_XPERP-310530',
+      direction: 'long',
+      state: botState,
+      last: '100',
+      minPx: '95',
+      maxPx: '105',
+      gridNum: '10',
+      lever: '4',
+      actualLever: '3.6',
+      investment: '27.9',
+      investmentCcy: 'USDC',
+      liqPx: '65',
+      tpRatio: '0.15',
+      slRatio: '0.05',
+      totalPnl: String(totalPnlUSD),
+      gridProfit: String(gridProfitUSD),
+      floatProfit: String(floatProfitUSD),
+      fee: String(feeUSD),
+      fundingFee: '0',
+      arbitrageNum: '0',
+      cTime: String(Date.now() - 1800_000),
+      uTime: String(Date.now()),
+    });
+
+    const okxPort: BtcReadOnlyOkxPort = {
+      hasCredentials: () => true,
+      isCredentialsPermanentlyFailed: () => false,
+      resolveLiveInstrumentId: async () => 'ETH-USD_UM_XPERP-310530',
+      getKlines: async () => [],
+      getTickerPrice: async () => 100,
+      fetchMarketIntelligenceExtras: async () => ({
+        openInterestUSD: 50_000_000,
+        fundingRatePct: 0.01,
+        nextFundingRatePct: 0.01,
+        orderBookImbalance: 0,
+        orderBookDepthUSD: 500_000,
+        spreadBps: 5,
+      }),
+      getNativeContractGridBots: async (mode) =>
+        mode === 'pending' && botState === 'running' ? [makeRaw()] : [],
+      getNativeContractGridDetails: async () => makeRaw(),
+      getNativeContractGridPositions: async () => [
+        { pos: '1', avgPx: '99.282', notionalUsd: '100', posSide: 'long' },
+      ],
+      getOrderBook: async () => ({
+        bids: [[bidPx, bidQty]],
+        asks: [[100.05, 50]],
+        ts: Date.now(),
+      }),
+      getContractSpec: () => ({ ctVal: 1, ctMult: 1, ctType: 'linear' }),
+    };
+
+    const monitor = new BtcXPerpSignalMonitor(okxPort, {
+      asset: 'ETH',
+      dataDir: dir,
+      trailingControlPort: {
+        amendNativeContractGrid: async () => true,
+        stopNativeContractGrid: async (p) => {
+          stopCalls.push(p.algoId);
+          botState = 'stopped';
+          return true;
+        },
+        closeNativeContractGridPosition: async () => true,
+        getTakerFeeRate: () => 0.001, // 0.1% close fee = $0.10 = 0.36% margin
+      },
+    });
+
+    monitor.updateConfig({
+      autoManagement: {
+        ...DEFAULT_AUTO_MANAGEMENT_CONFIG,
+        autoAttachTrailingTp: false,
+        autoBreakEvenLock: true,
+        breakEvenActivatePct: 1.0,
+        breakEvenFloorPct: 0.5,
+        profitLockConfirmations: 1,
+        manualStopProtectionEnabled: true,
+        maxManualStopLossPct: 1.0,
+      },
+    });
+
+    // Step 1: Arm BE cleanly at +2.33%
+    const sArm = await monitor.syncMonitoredBots();
+    eq(sArm.activeBots[0].autoProtection?.breakEvenArmed, true, 'Break-Even arms cleanly');
+    eq(stopCalls.length, 0, 'does not close while well above floor');
+
+    // Step 2: Display netRealizablePnlPct looks safe (+0.75% > +0.50% floor),
+    // BUT real Bid is $99.85 (-$0.15 slippage) + $0.10 close fee => realizable est ~ +0.11% <= +0.50% floor!
+    totalPnlUSD = 0.28; // +1.00% gross, netRealizablePnlPct = +0.75% > +0.50%
+    floatProfitUSD = 0.348; // +0.348 - 0.068 = +0.28
+    bidPx = 99.85;
+    bidQty = 5;
+    await monitor.syncMonitoredBots();
+    eq(stopCalls.length, 1, 'Break-Even closes early on real Bid/Ask + close fee cost before PnL turns -1%');
+    const rec = monitor.getFullStatus().recentCloseAuditRecords?.[0];
+    eq(rec?.closeSource, 'BREAK_EVEN', 'audit records closeSource BREAK_EVEN');
+    eq(rec?.protectionDecision, 'ALLOW_STOP', 'audit records ALLOW_STOP');
+    ok((rec?.estimatedNetPnlPct ?? -99) > 0, `preserves positive real post-close PnL (got ${rec?.estimatedNetPnlPct})`);
+
+    // Step 3: Bot #2 already in deep Bid slippage (-2.2% < -1.0%) -> Break-Even must BLOCK close instead of dumping -2.2%
+    botState = 'running';
+    totalPnlUSD = 0.65;
+    floatProfitUSD = 0.718;
+    bidPx = 99.99;
+    await monitor.syncMonitoredBots();
+    totalPnlUSD = 0.05; // display still +0.18% (> -1%!)
+    floatProfitUSD = 0.118;
+    bidPx = 99.45; // -0.55 slippage + -0.10 fee => est -0.60 / 27.9 = -2.15% < -1.0%!
+    const sBlocked = await monitor.syncMonitoredBots();
+    eq(stopCalls.length, 1, 'unsafe Break-Even close blocked with 0 extra OKX stop calls');
+    eq(sBlocked.activeBots[0].autoProtection?.breakEvenArmed, true, 'breakEvenArmed remains true when close blocked');
+    ok(
+      monitor.getFullStatus().recentCloseAuditRecords?.some(
+        (r) => r.closeSource === 'BREAK_EVEN' && r.protectionDecision === 'BLOCK_STOP'
+      ),
+      'records BLOCK_STOP audit entry for blocked Break-Even close'
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 8. Trailing TP close guard (blocks unsafe depth, allows safe RESOLV-style close & reconciles Post-Mortem)
+// ---------------------------------------------------------------------------
+test('Trailing TP blocks unsafe thin-book close (stays ARMED) and reconciles safe close with Post-Mortem', async () => {
+  const dir = makeTempDir();
+  try {
+    let botState: 'running' | 'stopped' = 'running';
+    let totalPnlUSD = 1.71; // +6.13% on $27.90 (RESOLV-USD example!)
+    let floatProfitUSD = 1.778;
+    let feeUSD = -0.068;
+    let bidPx = 100.0;
+    let bidQty = 50;
+    const stopCalls: string[] = [];
+
+    const makeRaw = () => ({
+      algoId: '7002000000000000001',
+      instId: 'ETH-USD_UM_XPERP-310530',
+      direction: 'long',
+      state: botState,
+      last: '100',
+      minPx: '90',
+      maxPx: '110',
+      gridNum: '10',
+      lever: '4',
+      actualLever: '3.6',
+      investment: '27.9',
+      investmentCcy: 'USDC',
+      liqPx: '65',
+      tpRatio: '0.25',
+      slRatio: '0.05',
+      totalPnl: String(totalPnlUSD),
+      gridProfit: '0',
+      floatProfit: String(floatProfitUSD),
+      fee: String(feeUSD),
+      fundingFee: '0',
+      arbitrageNum: '0',
+      cTime: String(Date.now() - 3600_000),
+      uTime: String(Date.now()),
+    });
+
+    const monitor = new BtcXPerpSignalMonitor(
+      {
+        hasCredentials: () => true,
+        isCredentialsPermanentlyFailed: () => false,
+        resolveLiveInstrumentId: async () => 'ETH-USD_UM_XPERP-310530',
+        getKlines: async () => [],
+        getTickerPrice: async () => 100,
+        fetchMarketIntelligenceExtras: async () => ({
+          openInterestUSD: 50_000_000,
+          fundingRatePct: 0.01,
+          nextFundingRatePct: 0.01,
+          orderBookImbalance: 0,
+          orderBookDepthUSD: 500_000,
+          spreadBps: 4,
+        }),
+        getNativeContractGridBots: async (mode) =>
+          mode === 'pending'
+            ? botState === 'running'
+              ? [makeRaw()]
+              : []
+            : botState === 'stopped'
+            ? [makeRaw()]
+            : [],
+        getNativeContractGridDetails: async () => makeRaw(),
+        getNativeContractGridPositions: async () => [
+          { pos: '1', avgPx: '98.222', notionalUsd: '100', posSide: 'long' },
+        ],
+        getOrderBook: async () => ({
+          bids: [[bidPx, bidQty]],
+          asks: [[100.05, 50]],
+          ts: Date.now(),
+        }),
+        getContractSpec: () => ({ ctVal: 1, ctMult: 1, ctType: 'linear' }),
+      },
+      {
+        asset: 'ETH',
+        dataDir: dir,
+        trailingControlPort: {
+          amendNativeContractGrid: async () => true,
+          stopNativeContractGrid: async (p) => {
+            stopCalls.push(p.algoId);
+            botState = 'stopped';
+            totalPnlUSD = 1.158; // +4.15% actual realized close (RESOLV-USD!)
+            floatProfitUSD = 1.226;
+            return true;
+          },
+          closeNativeContractGridPosition: async () => true,
+          getTakerFeeRate: () => 0.001,
+        },
+      }
+    );
+
+    monitor.updateConfig({
+      autoManagement: {
+        ...DEFAULT_AUTO_MANAGEMENT_CONFIG,
+        autoAttachTrailingTp: false,
+        autoBreakEvenLock: false,
+        manualStopProtectionEnabled: true,
+        maxManualStopLossPct: 1.0,
+      },
+    });
+
+    await monitor.syncMonitoredBots();
+    await monitor.configureBotTrailingTp({
+      algoId: '7002000000000000001',
+      enabled: true,
+      initialTpPct: 5.0,
+      pullbackPp: 1.0,
+      reserveTpPct: 25,
+    });
+    const sArm = await monitor.syncMonitoredBots();
+    eq(sArm.activeBots[0].trailingTp?.status, 'ARMED', 'arms Trailing TP near +6%');
+
+    // Thin book / flash gap drops real close est to -2.1% while trigger drops below floor -> BLOCKED!
+    totalPnlUSD = 1.20;
+    floatProfitUSD = 1.268;
+    bidPx = 98.30; // -$1.70 slippage -> 1.20 - 1.70 - 0.10 = -0.60 / 27.9 = -2.15% < -1.0%
+    const sBlockedTp = await monitor.syncMonitoredBots();
+    eq(stopCalls.length, 0, 'blocks Trailing TP close when Bid/Ask slippage pushes loss < -1%');
+    eq(sBlockedTp.activeBots[0].trailingTp?.status, 'ARMED', 'reverts Trailing TP to ARMED on block');
+    eq(sBlockedTp.activeBots[0].trailingTp?.consecutiveErrors, 0, 'does not mark protection block as technical error');
+
+    // Liquidity recovers -> Trailing TP triggers at +5.09% gross (+4.68% net <= +4.72% floor), estimates ~+4.01% realizable -> ALLOWED!
+    await new Promise((r) => setTimeout(r, 15));
+    totalPnlUSD = 1.42; // +5.09% gross - 0.41% = +4.68% net <= +4.72% floor
+    floatProfitUSD = 1.488;
+    bidPx = 99.80; // -$0.20 slippage - $0.10 fee => est ~$1.12 (+4.01%)
+    // Clear 10s cooldown on test entry to exercise immediate allowed re-entry
+    (monitor as any).state.botTrailingTpStates['7002000000000000001'].lastActionAt = Date.now() - 15_000;
+    await monitor.syncMonitoredBots();
+    eq(stopCalls.length, 1, 'allows Trailing TP close when real close est is safe (+4.01% >= -1%)');
+
+    // Next sync detects stopped bot -> reconciles actual final PnL (+4.15%) and attaches to Attribution & Post-Mortem
+    const sClosed = await monitor.syncMonitoredBots();
+    const closedBot = sClosed.newlyClosedBots[0];
+    ok(Boolean(closedBot?.closeTelemetry), 'attaches closeTelemetry onto newly closed bot');
+    eq(closedBot.closeTelemetry?.closeSource, 'TRAILING_TP', 'tracks TRAILING_TP close source');
+    eq(closedBot.closeTelemetry?.finalNetPnlPct, 4.15, 'reconciles actual +4.15% final PnL');
+    ok(
+      typeof closedBot.closeTelemetry?.estimationDeltaPct === 'number',
+      'computes estimationDeltaPct between estimated and actual net PnL'
+    );
+    const fullAfterClose = monitor.getFullStatus();
+    eq(
+      fullAfterClose.attributionRecords?.[0]?.closeTelemetry?.closeSource,
+      'TRAILING_TP',
+      'persists closeTelemetry onto Attribution record'
+    );
+    eq(
+      closedBot.postMortem?.closeTelemetry?.closeSource,
+      'TRAILING_TP',
+      'correlates closeTelemetry onto Post-Mortem record'
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 9. Counter-Signal & Critical Safety Exception (IA-ASG Emergency) + Legacy Engine Close Guard
+// ---------------------------------------------------------------------------
+test('Counter-Signal blocks unsafe stop; IA-ASG Emergency & Kill Switch bypass with CRITICAL SAFETY EXCEPTION audit; Legacy Engine enforces guard', async () => {
+  const dir = makeTempDir();
+  try {
+    let okxStopCalls = 0;
+    let okxClosePosCalls = 0;
+    let totalPnlUSD = -2.8; // -2.8% < -1% limit
+    let floatProfitUSD = -2.8;
+    const auditLogs: Array<{ type: string; msg: string }> = [];
+
+    const makeRaw = (algoId: string, instId = 'BTC-USD_UM_XPERP-310530', liqPx = '85000') => ({
+      algoId,
+      instId,
+      direction: 'long',
+      state: 'running',
+      last: '90000',
+      minPx: '88000',
+      maxPx: '92000',
+      gridNum: '10',
+      lever: '5',
+      actualLever: '4.0',
+      investment: '100',
+      investmentCcy: 'USDC',
+      liqPx,
+      tpRatio: '0.15',
+      slRatio: '0.15',
+      totalPnl: String(totalPnlUSD),
+      gridProfit: '0',
+      floatProfit: String(floatProfitUSD),
+      fee: '0',
+      fundingFee: '0',
+      arbitrageNum: '0',
+      cTime: String(Date.now() - 3600_000),
+      uTime: String(Date.now()),
+    });
+
+    const okxPort: BtcReadOnlyOkxPort = {
+      hasCredentials: () => true,
+      isCredentialsPermanentlyFailed: () => false,
+      resolveLiveInstrumentId: async () => 'BTC-USD_UM_XPERP-310530',
+      getKlines: async () => [],
+      getTickerPrice: async () => 90000,
+      fetchMarketIntelligenceExtras: async () => ({
+        openInterestUSD: 100_000_000,
+        fundingRatePct: 0.01,
+        nextFundingRatePct: 0.01,
+        orderBookImbalance: 0,
+        orderBookDepthUSD: 1_000_000,
+        spreadBps: 2,
+      }),
+      getNativeContractGridBots: async (mode) =>
+        mode === 'pending' ? [makeRaw('7003000000000000001')] : [],
+      getNativeContractGridDetails: async (id) => makeRaw(id),
+      getNativeContractGridPositions: async () => [
+        { pos: '1', avgPx: '90200', notionalUsd: '90', posSide: 'long' },
+      ],
+      getOrderBook: async () => ({
+        bids: [[89999, 50]],
+        asks: [[90001, 50]],
+        ts: Date.now(),
+      }),
+      getContractSpec: () => ({ ctVal: 1, ctMult: 1, ctType: 'linear' }),
+    };
+
+    const monitor = new BtcXPerpSignalMonitor(okxPort, {
+      asset: 'BTC',
+      dataDir: dir,
+      onAuditEvent: (type, msg) => auditLogs.push({ type, msg }),
+      trailingControlPort: {
+        amendNativeContractGrid: async () => true,
+        stopNativeContractGrid: async () => {
+          okxStopCalls++;
+          return true;
+        },
+        closeNativeContractGridPosition: async () => {
+          okxClosePosCalls++;
+          return true;
+        },
+        getTakerFeeRate: () => 0.001,
+      },
+    });
+
+    monitor.updateConfig({
+      autoManagement: {
+        ...DEFAULT_AUTO_MANAGEMENT_CONFIG,
+        manualStopProtectionEnabled: true,
+        maxManualStopLossPct: 1.0,
+        allowForceStop: true,
+      },
+    });
+
+    await monitor.syncMonitoredBots();
+    const bot = monitor.getFullStatus().activeBots[0];
+
+    // 1. COUNTER_SIGNAL blocked when loss -2.89% < -1.0%
+    const csRes = await (monitor as any).executeProtectedNativeClose({
+      bot,
+      closeSource: 'COUNTER_SIGNAL',
+      stopType: '1',
+    });
+    eq(csRes.blocked, true, 'COUNTER_SIGNAL blocked below -1%');
+    eq(okxStopCalls, 0, '0 OKX stop calls on blocked COUNTER_SIGNAL');
+
+    // 2. BOT_REVERSE blocked normally, allowed with forceStop
+    const revBlocked = await monitor.controlActiveBot({
+      algoId: bot.algoId,
+      action: 'stop',
+      closeSource: 'BOT_REVERSE',
+    });
+    eq(revBlocked.blocked, true, 'BOT_REVERSE blocked below -1%');
+    eq(okxStopCalls, 0, '0 OKX stop calls on blocked BOT_REVERSE');
+
+    const revForced = await monitor.controlActiveBot({
+      algoId: bot.algoId,
+      action: 'stop',
+      forceStop: true,
+      closeSource: 'BOT_REVERSE',
+    });
+    eq(revForced.success, true, 'BOT_REVERSE forceStop allowed');
+    eq(okxStopCalls, 1, 'forceStop executes once');
+
+    // 3. IA_ASG_EMERGENCY bypasses loss guard AND emits [CRITICAL SAFETY EXCEPTION]
+    const emergRes = await (monitor as any).executeProtectedNativeClose({
+      bot,
+      closeSource: 'IA_ASG_EMERGENCY',
+      isCriticalSafetyException: true,
+      exceptionJustification: 'Distanță lichidare critică 5.5%',
+      stopType: '1',
+    });
+    eq(emergRes.ok, true, 'IA_ASG_EMERGENCY never blocked by stop loss gate');
+    eq(emergRes.auditRecord?.protectionDecision, 'BYPASS_CRITICAL_SAFETY', 'records BYPASS_CRITICAL_SAFETY');
+    eq(emergRes.auditRecord?.isCriticalSafetyException, true, 'flags isCriticalSafetyException');
+    eq(okxStopCalls, 2, 'executes emergency stop immediately');
+    ok(
+      auditLogs.some((l) => l.msg.includes('[CRITICAL SAFETY EXCEPTION]') && l.msg.includes('IA_ASG_EMERGENCY')),
+      'emits explicit [CRITICAL SAFETY EXCEPTION] audit log'
+    );
+
+    // 4. Legacy OKXNativeGridEngine + UnifiedNativeCloseGuard blocks unsafe stopNativeBot / closeNativeBotPosition & allows KILL_SWITCH
+    const fakeAdapter: any = {
+      stopNativeContractGrid: async () => {
+        okxStopCalls++;
+        return true;
+      },
+      closeNativeContractGridPosition: async () => {
+        okxClosePosCalls++;
+        return true;
+      },
+      getNativeContractGridDetails: async (id: string) => makeRaw(id),
+      getNativeContractGridBots: async () => [],
+    };
+    const journal = new GridJournal();
+    (journal as any).logAudit = () => {};
+    const nativeEngine = new OKXNativeGridEngine(fakeAdapter, {} as any, journal);
+    (nativeEngine as any).persistBots = () => {};
+    (nativeEngine as any).bots.set('7003000000000000099', {
+      algoId: '7003000000000000099',
+      instId: 'BTC-USD_UM_XPERP-310530',
+      direction: 'long',
+      state: 'running',
+      minPx: 88000,
+      maxPx: 92000,
+      gridNum: 10,
+      lever: 5,
+      sz: 100,
+      totalPnl: -2.8,
+      totalPnlPct: -2.8,
+      stopTypeOnRisk: '1',
+      cTime: Date.now() - 1000_000,
+      uTime: Date.now(),
+    });
+    nativeEngine.setUnifiedCloseGuard((req) => monitor.evaluateExternalNativeClose(req));
+
+    const engineBlocked = await nativeEngine.stopNativeBot('7003000000000000099', '1', 'Manual legacy');
+    eq(engineBlocked.success, false, 'OKXNativeGridEngine.stopNativeBot blocked by unified close guard');
+    eq(engineBlocked.blocked, true, 'reports blocked=true');
+    eq(okxStopCalls, 2, '0 OKX stop calls on blocked OKXNativeGridEngine stop');
+
+    const closePosBlocked = await nativeEngine.closeNativeBotPosition('7003000000000000099');
+    eq(closePosBlocked.success, false, 'closeNativeBotPosition blocked by unified close guard');
+    eq(closePosBlocked.blocked, true, 'closeNativeBotPosition reports blocked=true');
+    eq(okxClosePosCalls, 0, '0 OKX closePosition calls on blocked closeNativeBotPosition');
+
+    const killRes = await nativeEngine.stopNativeBot('7003000000000000099', '1', 'Kill Switch LIVE', {
+      closeSource: 'KILL_SWITCH',
+      isCriticalSafetyException: true,
+      exceptionJustification: 'Kill Switch global activat',
+    });
+    eq(killRes.success, true, 'KILL_SWITCH bypasses loss guard safely');
+    eq(okxStopCalls, 3, 'KILL_SWITCH executes stopNativeContractGrid');
+    ok(
+      auditLogs.some((l) => l.msg.includes('[CRITICAL SAFETY EXCEPTION]') && l.msg.includes('KILL_SWITCH')),
+      'logs [CRITICAL SAFETY EXCEPTION] for KILL_SWITCH'
+    );
+
+    // 5. GridBotAnalyzer STOP blocked below -1%, while EMERGENCY critical safety exception executes
+    const analyzer = new GridBotAnalyzer(fakeAdapter, journal, nativeEngine);
+    (analyzer as any).supervisor.eventsStore.save = () => {};
+    analyzer.setUnifiedCloseGuard((req) => monitor.evaluateExternalNativeClose(req));
+    const analyzerBot: any = {
+      algoId: '7003000000000000088',
+      instId: 'BTC-USD_UM_XPERP-310530',
+      direction: 'long',
+      state: 'running',
+      minPx: 88000,
+      maxPx: 92000,
+      gridNum: 10,
+      lever: 5,
+      sz: 100,
+      totalPnl: -2.8,
+      totalPnlPct: -2.8,
+      stopTypeOnRisk: '1',
+      cTime: Date.now() - 1000_000,
+      uTime: Date.now(),
+    };
+    await (analyzer as any).supervisor.executeDecision(
+      analyzerBot,
+      {
+        algoId: analyzerBot.algoId,
+        instId: analyzerBot.instId,
+        decision: 'STOP',
+        decisionReason: 'Stagnation stop',
+        decisionCodes: ['STAGNATION_180M'],
+      },
+      DEFAULT_GRID_ANALYZER_THRESHOLDS,
+      true
+    );
+    eq(okxStopCalls, 3, 'GridBotAnalyzer STOP blocked when estimated loss exceeds -1%');
+
+    await (analyzer as any).supervisor.executeDecision(
+      analyzerBot,
+      {
+        algoId: analyzerBot.algoId,
+        instId: analyzerBot.instId,
+        decision: 'EMERGENCY',
+        decisionReason: 'Liquidation proximity < 4%',
+        decisionCodes: ['RISK_LIQ_CRITICAL'],
+        riskLevel: 'CRITICAL',
+        market: { adx: 35, chop: 22, currentPx: 90000, regime: 'TREND' },
+        performance: {
+          gridProfitUSDT: 0,
+          floatProfitUSDT: -2.8,
+          totalPnlUSDT: -2.8,
+          netYieldPct: -2.8,
+          estimatedFeesUSDT: 0,
+          estimatedFundingCostUSDT: 0,
+          netProfitAfterCostsUSDT: -2.8,
+        },
+        risk: { drawdownPct: 2.8, distToLiqPct: 3.5 },
+      },
+      DEFAULT_GRID_ANALYZER_THRESHOLDS,
+      true
+    );
+    eq(okxStopCalls, 4, 'GridBotAnalyzer EMERGENCY critical safety exception allowed without blocking');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+async function run() {
+  let passed = 0;
+  for (const t of tests) {
+    try {
+      await t.fn();
+      console.log(`✅ ${t.name}`);
+      passed++;
+    } catch (err: any) {
+      console.error(`❌ ${t.name}`);
+      console.error(err?.stack || err);
+      process.exitCode = 1;
+    }
+  }
+  console.log(`\nManual Stop Protection Tests: ${passed}/${tests.length} passed.`);
+}
+
+void run();

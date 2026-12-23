@@ -29,12 +29,16 @@ import {
   XPerpBotTypeRecommendation,
   XPerpCemSnapshot,
   XPerpCemState,
+  XPerpCloseAuditRecord,
+  XPerpCloseProtectionDecision,
+  XPerpCloseSource,
   XPerpDataIntegrityStatus,
   XPerpDirectionOverrideMode,
   XPerpDirectionalGridCalculation,
   XPerpIaAsgAuditSnapshot,
   XPerpInventoryAdvisoryState,
   XPerpLiveEligibilityStatus,
+  XPerpManualStopEvaluation,
   XPerpMonitoringObservation,
   XPerpPostMortemCheck,
   XPerpPostMortemExitType,
@@ -100,6 +104,16 @@ import {
   type InventoryRiskLevelInput,
   type InventoryRiskResult,
 } from './gridRiskGeometry';
+import type { ContractNotionalSpec } from '../../exchange/OKXAdapter';
+import {
+  buildCloseAuditRecord,
+  evaluateManualStopProtection,
+  reconcileCloseAuditWithClosedBot,
+  resolveCloseProtectionDecision,
+  type ManualStopOrderBookInput,
+  type UnifiedNativeCloseGuardRequest,
+  type UnifiedNativeCloseGuardResult,
+} from './manualStopProtection';
 
 export interface BtcReadOnlyOkxPort {
   hasCredentials(): boolean;
@@ -175,6 +189,11 @@ export interface BtcReadOnlyOkxPort {
     forceRefresh?: boolean
   ) => Promise<XPerpCapitalAvailability>;
   getFeeRates?: () => { makerFeeRate: number; takerFeeRate: number };
+  getOrderBook?: (
+    instId: string,
+    depth?: number
+  ) => Promise<{ bids: [number, number][]; asks: [number, number][]; ts?: number }>;
+  getContractSpec?: (instId: string) => ContractNotionalSpec | null;
   getAutoLimitBotLevels?: (algoId: string) => { levels: InventoryRiskLevelInput[] } | null;
 }
 
@@ -295,6 +314,9 @@ export const DEFAULT_AUTO_MANAGEMENT_CONFIG: XPerpAutoManagementConfig = {
   liqGuardMinDistPct: 15,
   autoMarginAddStepUSD: 5,
   maxAutoMarginAddTotalUSD: 15,
+  manualStopProtectionEnabled: true,
+  maxManualStopLossPct: 1.0,
+  allowForceStop: true,
 };
 
 export function sanitizeAutoManagementConfig(
@@ -390,6 +412,25 @@ export function sanitizeAutoManagementConfig(
     ),
     autoMarginAddStepUSD: Number(stepUsd.toFixed(2)),
     maxAutoMarginAddTotalUSD: Number(maxTotalUsd.toFixed(2)),
+    manualStopProtectionEnabled:
+      typeof a.manualStopProtectionEnabled === 'boolean'
+        ? a.manualStopProtectionEnabled
+        : DEFAULT_AUTO_MANAGEMENT_CONFIG.manualStopProtectionEnabled ?? true,
+    maxManualStopLossPct: Number(
+      Math.max(
+        0,
+        Math.min(
+          100,
+          a.maxManualStopLossPct !== undefined && Number.isFinite(Number(a.maxManualStopLossPct))
+            ? Number(a.maxManualStopLossPct)
+            : DEFAULT_AUTO_MANAGEMENT_CONFIG.maxManualStopLossPct ?? 1.0
+        )
+      ).toFixed(2)
+    ),
+    allowForceStop:
+      typeof a.allowForceStop === 'boolean'
+        ? a.allowForceStop
+        : DEFAULT_AUTO_MANAGEMENT_CONFIG.allowForceStop ?? true,
   };
 }
 
@@ -817,6 +858,8 @@ interface PersistedBtcSignalsState {
   botRiskLimitStates?: Record<string, { maxLossMarginPct: number; updatedAt: number }>;
   cooldownUntilByInstId?: Record<string, number>;
   attributionArchive?: XPerpAttributionRecord[];
+  botCloseTelemetryByAlgoId?: Record<string, XPerpCloseAuditRecord>;
+  recentCloseAuditRecords?: XPerpCloseAuditRecord[];
 }
 
 export function isXPerpInstrumentForAsset(
@@ -2810,6 +2853,7 @@ export class BtcXPerpSignalMonitor {
   private isSyncingBots: boolean = false;
   private isFastCheckingTrailing: boolean = false;
   private inFlightTrailingActions: Set<string> = new Set();
+  private lastBlockedCloseAuditAt: Map<string, number> = new Map();
   private lastAnalysisError?: string;
   private lastBotSyncError?: string;
   private analysisTimer?: NodeJS.Timeout;
@@ -2946,6 +2990,8 @@ export class BtcXPerpSignalMonitor {
       botRiskLimitStates: {},
       cooldownUntilByInstId: {},
       attributionArchive: [],
+      botCloseTelemetryByAlgoId: {},
+      recentCloseAuditRecords: [],
     };
 
     try {
@@ -3085,6 +3131,13 @@ export class BtcXPerpSignalMonitor {
             : {},
         attributionArchive: Array.isArray(parsed.attributionArchive)
           ? parsed.attributionArchive
+          : [],
+        botCloseTelemetryByAlgoId:
+          parsed.botCloseTelemetryByAlgoId && typeof parsed.botCloseTelemetryByAlgoId === 'object'
+            ? parsed.botCloseTelemetryByAlgoId
+            : {},
+        recentCloseAuditRecords: Array.isArray(parsed.recentCloseAuditRecords)
+          ? parsed.recentCloseAuditRecords.slice(0, 100)
           : [],
       };
     } catch {
@@ -4104,6 +4157,7 @@ export class BtcXPerpSignalMonitor {
       cooldownUntilByInstId: this.getActiveCooldownMap(),
       attributionSummary: computeAttributionSummary(archive),
       attributionRecords: archive.slice(0, 100),
+      recentCloseAuditRecords: (this.state.recentCloseAuditRecords || []).slice(0, 50),
       telegramConfigured: this.telegramPort.isConfigured(),
       telegramNotificationsEnabled: this.telegramPort.isNotificationsEnabled(),
     };
@@ -4666,6 +4720,23 @@ export class BtcXPerpSignalMonitor {
       bot.postMortem = { ...archived.postMortem };
     }
 
+    const rawCloseTelemetry =
+      bot.closeTelemetry ||
+      this.state.botCloseTelemetryByAlgoId?.[algoId] ||
+      archived?.closeTelemetry ||
+      bot.postMortem?.closeTelemetry;
+    if (rawCloseTelemetry) {
+      const reconciledClose = reconcileCloseAuditWithClosedBot(rawCloseTelemetry, bot);
+      bot.closeTelemetry = reconciledClose;
+      if (!this.state.botCloseTelemetryByAlgoId || typeof this.state.botCloseTelemetryByAlgoId !== 'object') {
+        this.state.botCloseTelemetryByAlgoId = {};
+      }
+      this.state.botCloseTelemetryByAlgoId[algoId] = reconciledClose;
+      if (bot.postMortem) {
+        bot.postMortem.closeTelemetry = reconciledClose;
+      }
+    }
+
     if (!bot.iaAsgSnapshots || bot.iaAsgSnapshots.length === 0) {
       const liveSnaps = this.state.inventoryAdvisoryStates?.[algoId]?.auditSnapshots;
       if (Array.isArray(liveSnaps) && liveSnaps.length > 0) {
@@ -4924,6 +4995,17 @@ export class BtcXPerpSignalMonitor {
           fallbackPx
         );
         closedBot.confirmedClosedAt = Date.now();
+        const explicitClosePx = parseFloat(merged.closePx || merged.avgPx || '') || null;
+        const storedCloseTelemetry = this.state.botCloseTelemetryByAlgoId?.[closedId];
+        if (storedCloseTelemetry) {
+          closedBot.closeTelemetry = reconcileCloseAuditWithClosedBot(
+            storedCloseTelemetry,
+            closedBot,
+            explicitClosePx
+          );
+          this.state.botCloseTelemetryByAlgoId![closedId] = closedBot.closeTelemetry;
+          this.upsertRecentCloseAuditRecord(closedBot.closeTelemetry);
+        }
         newlyClosedBots.push(this.enrichClosedBotMetadata(closedBot));
       }
 
@@ -5630,6 +5712,25 @@ export class BtcXPerpSignalMonitor {
     } else if (!postMortem.closeReasonLabel && bot.closeReasonLabel) {
       postMortem.closeReasonLabel = bot.closeReasonLabel;
     }
+    const existingCloseTelemetry =
+      bot.closeTelemetry ||
+      this.state.botCloseTelemetryByAlgoId?.[bot.algoId] ||
+      prevArchived?.closeTelemetry ||
+      postMortem?.closeTelemetry;
+    const reconciledCloseTelemetry = existingCloseTelemetry
+      ? reconcileCloseAuditWithClosedBot(existingCloseTelemetry, bot)
+      : undefined;
+    if (reconciledCloseTelemetry) {
+      bot.closeTelemetry = reconciledCloseTelemetry;
+      if (!this.state.botCloseTelemetryByAlgoId || typeof this.state.botCloseTelemetryByAlgoId !== 'object') {
+        this.state.botCloseTelemetryByAlgoId = {};
+      }
+      this.state.botCloseTelemetryByAlgoId[bot.algoId] = reconciledCloseTelemetry;
+      this.upsertRecentCloseAuditRecord(reconciledCloseTelemetry);
+      if (postMortem) {
+        postMortem.closeTelemetry = reconciledCloseTelemetry;
+      }
+    }
     if (postMortem && !bot.postMortem) {
       bot.postMortem = { ...postMortem };
     }
@@ -5703,6 +5804,7 @@ export class BtcXPerpSignalMonitor {
       cemSnapshots: resolvedCemSnapshots,
       cemPreCloseRecommendation,
       cemPreCloseScore,
+      closeTelemetry: reconciledCloseTelemetry,
     };
     record.cemRetrospective = evaluateCemRetrospectiveQuality(record);
 
@@ -5712,6 +5814,10 @@ export class BtcXPerpSignalMonitor {
         ...record,
         entryContext: this.state.attributionArchive[idx].entryContext || record.entryContext,
         postMortem: this.state.attributionArchive[idx].postMortem || record.postMortem,
+        closeTelemetry:
+          record.closeTelemetry ||
+          this.state.attributionArchive[idx].closeTelemetry ||
+          this.state.attributionArchive[idx].postMortem?.closeTelemetry,
         iaAsgSnapshots:
           this.state.attributionArchive[idx].iaAsgSnapshots &&
           this.state.attributionArchive[idx].iaAsgSnapshots!.length > 0
@@ -5728,6 +5834,9 @@ export class BtcXPerpSignalMonitor {
         cemPreCloseScore:
           this.state.attributionArchive[idx].cemPreCloseScore ?? record.cemPreCloseScore,
       };
+      if (mergedRecord.postMortem && mergedRecord.closeTelemetry) {
+        mergedRecord.postMortem.closeTelemetry = mergedRecord.closeTelemetry;
+      }
       mergedRecord.cemRetrospective = evaluateCemRetrospectiveQuality(mergedRecord);
       this.state.attributionArchive[idx] = mergedRecord;
     } else {
@@ -6009,6 +6118,15 @@ export class BtcXPerpSignalMonitor {
         activeIds.has(id)
       );
     }
+    if (this.state.botCloseTelemetryByAlgoId) {
+      const archivedIds = new Set((this.state.attributionArchive || []).map((r) => r.algoId));
+      const closedIds = new Set((this.state.recentClosedBots || []).map((b) => b.algoId));
+      for (const id of Object.keys(this.state.botCloseTelemetryByAlgoId)) {
+        if (!activeIds.has(id) && !archivedIds.has(id) && !closedIds.has(id)) {
+          delete this.state.botCloseTelemetryByAlgoId[id];
+        }
+      }
+    }
   }
 
   private buildInventoryMarketContext(botInstId?: string): InventoryMarketContext {
@@ -6274,43 +6392,271 @@ export class BtcXPerpSignalMonitor {
     return this.state.botAutoProtectStates[algoId];
   }
 
-  private async closeBotViaControlPort(bot: BtcMonitoredBot): Promise<{ ok: boolean; error?: string }> {
+  private getCloseSourceLabel(closeSource: XPerpCloseSource, explicitLabel?: string): string {
+    if (explicitLabel && explicitLabel.trim().length > 0) return explicitLabel.trim();
+    switch (closeSource) {
+      case 'FORCE_STOP':
+        return 'FORCE STOP manual';
+      case 'MANUAL_STOP':
+        return 'STOP manual';
+      case 'BREAK_EVEN':
+        return 'Break-Even automat';
+      case 'PROFIT_LOCK':
+        return 'Profit-Lock progresiv';
+      case 'TRAILING_TP':
+        return 'Trailing TP automat';
+      case 'ADAPTIVE_SL':
+        return 'SL adaptiv (amend OKX)';
+      case 'IA_ASG_EMERGENCY':
+        return 'Ieșire de urgență IA-ASG CRITIC';
+      case 'CEM_CLOSE':
+        return 'Oprire CEM / Capital Efficiency';
+      case 'COUNTER_SIGNAL':
+        return 'Contra-semnal confirmat';
+      case 'BOT_REVERSE':
+        return 'Inversare bot X-PERP';
+      case 'KILL_SWITCH':
+        return 'Kill Switch global';
+      case 'ANALYZER_STOP':
+        return 'GridBotAnalyzer STOP';
+      case 'LEGACY_ENGINE_STOP':
+        return 'OKXNativeGridEngine STOP';
+      default:
+        return String(closeSource || 'TB5 Close');
+    }
+  }
+
+  private upsertRecentCloseAuditRecord(record: XPerpCloseAuditRecord): void {
+    if (!Array.isArray(this.state.recentCloseAuditRecords)) {
+      this.state.recentCloseAuditRecords = [];
+    }
+    const idx = this.state.recentCloseAuditRecords.findIndex(
+      (r) =>
+        r.algoId === record.algoId &&
+        r.closeSource === record.closeSource &&
+        Math.abs((r.requestedAt || 0) - record.requestedAt) < 120_000
+    );
+    if (idx >= 0) {
+      this.state.recentCloseAuditRecords[idx] = { ...record };
+    } else {
+      this.state.recentCloseAuditRecords.unshift({ ...record });
+      if (this.state.recentCloseAuditRecords.length > 100) {
+        this.state.recentCloseAuditRecords = this.state.recentCloseAuditRecords.slice(0, 100);
+      }
+    }
+  }
+
+  private async executeProtectedNativeClose(params: {
+    bot: BtcMonitoredBot;
+    closeSource: XPerpCloseSource;
+    sourceLabel?: string;
+    stopType?: '1' | '2';
+    forceStop?: boolean;
+    isCriticalSafetyException?: boolean;
+    exceptionJustification?: string;
+    reuseFreshBot?: boolean;
+    precomputedEvaluation?: XPerpManualStopEvaluation | null;
+    reasonText?: string;
+  }): Promise<{
+    ok: boolean;
+    blocked?: boolean;
+    error?: string;
+    evaluation?: XPerpManualStopEvaluation;
+    auditRecord?: XPerpCloseAuditRecord;
+  }> {
+    const { bot, closeSource } = params;
+    const stopType: '1' | '2' = params.stopType === '2' ? '2' : '1';
+    const shortAsset = this.getShortAssetLabel(bot.instId);
+    const sourceLabel = this.getCloseSourceLabel(closeSource, params.sourceLabel);
+
     if (bot.algoId.toLowerCase().startsWith('grid') && this.onStopBotViaTradeBot) {
       const stopped = await this.onStopBotViaTradeBot(
         bot.algoId,
-        '1',
-        'Închis automat/manual din monitorul X-PERP',
+        stopType,
+        params.reasonText || `${sourceLabel} (${bot.algoId})`,
         bot.instId
       );
       if (stopped.success) return { ok: true };
       return { ok: false, error: stopped.error || 'Oprirea botului AUTO-LIMIT a eșuat.' };
     }
+
     if (!this.trailingControlPort) {
       return { ok: false, error: 'Control OKX indisponibil în modul read-only.' };
     }
+
+    const evaluation =
+      params.precomputedEvaluation ??
+      (await this.evaluateManualStopForBot(bot, stopType, {
+        reuseFreshBot: params.reuseFreshBot,
+      }));
+    const isForceStop = Boolean(params.forceStop);
+    const isCriticalSafetyException = Boolean(params.isCriticalSafetyException);
+
+    let protectionDecision: XPerpCloseProtectionDecision;
+    let blocked = false;
+    let blockMessage: string | undefined;
+
+    if (isCriticalSafetyException) {
+      protectionDecision = 'BYPASS_CRITICAL_SAFETY';
+    } else if (!evaluation.protectionEnabled) {
+      protectionDecision = 'PROTECTION_OFF';
+    } else if (evaluation.blocked) {
+      if (isForceStop && evaluation.allowForceStop) {
+        protectionDecision = 'BYPASS_FORCE_STOP';
+      } else {
+        protectionDecision = 'BLOCK_STOP';
+        blocked = true;
+        blockMessage =
+          isForceStop && !evaluation.allowForceStop
+            ? 'Oprirea forțată (FORCE STOP) este dezactivată în configurarea Protecției la Oprire Manuală.'
+            : evaluation.reason;
+      }
+    } else {
+      protectionDecision = 'ALLOW_STOP';
+    }
+
+    const auditRecord = buildCloseAuditRecord({
+      bot,
+      evaluation,
+      closeSource,
+      sourceLabel,
+      protectionDecision,
+      isCriticalSafetyException,
+      exceptionJustification: params.exceptionJustification,
+    });
+
+    if (blocked) {
+      auditRecord.closeSucceeded = false;
+      auditRecord.closeError = blockMessage || evaluation.reason;
+      this.upsertRecentCloseAuditRecord(auditRecord);
+      const nowMs = Date.now();
+      const lastAuditAt = this.lastBlockedCloseAuditAt.get(bot.algoId) || 0;
+      const isInteractiveSource =
+        closeSource === 'MANUAL_STOP' ||
+        closeSource === 'FORCE_STOP' ||
+        closeSource === 'BOT_REVERSE';
+      if (isInteractiveSource || nowMs - lastAuditAt >= 60_000) {
+        this.lastBlockedCloseAuditAt.set(bot.algoId, nowMs);
+        this.onAuditEvent?.(
+          'RISK_REJECTED',
+          `[Close Guard ${shortAsset}] [${closeSource}] ${blockMessage || evaluation.reason} (#${bot.algoId})`,
+          { algoId: bot.algoId, closeSource, stopType, stopEvaluation: evaluation, auditRecord }
+        );
+      }
+      this.saveState();
+      return {
+        ok: false,
+        blocked: true,
+        error: blockMessage || evaluation.reason,
+        evaluation,
+        auditRecord,
+      };
+    }
+
+    if (isCriticalSafetyException) {
+      this.onAuditEvent?.(
+        'GRID_RISK_TRIGGERED',
+        `[CRITICAL SAFETY EXCEPTION] [${shortAsset}] [${closeSource}] Închidere de siguranță permisă fără blocare pe #${bot.algoId}: ${params.exceptionJustification || sourceLabel} | Est. PnL: ${evaluation.estimatedStopPnlPct !== null ? `${evaluation.estimatedStopPnlPct >= 0 ? '+' : ''}${evaluation.estimatedStopPnlPct.toFixed(2)}%` : evaluation.dataStatus}.`,
+        {
+          algoId: bot.algoId,
+          closeSource,
+          stopEvaluation: evaluation,
+          exceptionJustification: params.exceptionJustification,
+        }
+      );
+    }
+
+    let closeSucceeded = false;
     let closeError = '';
     try {
       const ok = await this.trailingControlPort.stopNativeContractGrid({
         algoId: bot.algoId,
         instId: bot.instId,
-        stopType: '1',
+        stopType,
         isDemo: false,
       });
-      if (ok) return { ok: true };
+      if (ok) {
+        closeSucceeded = true;
+      }
     } catch (err: any) {
       closeError = err?.message || 'stop-order-algo failed';
     }
-    try {
-      const fallbackOk = await this.trailingControlPort.closeNativeContractGridPosition({
-        algoId: bot.algoId,
-        mktClose: true,
-        isDemo: false,
-      });
-      if (fallbackOk) return { ok: true };
-    } catch (err2: any) {
-      closeError = `${closeError}${closeError ? ' | ' : ''}close-position: ${err2?.message || 'failed'}`;
+
+    if (!closeSucceeded && stopType === '1') {
+      try {
+        const fallbackOk = await this.trailingControlPort.closeNativeContractGridPosition({
+          algoId: bot.algoId,
+          mktClose: true,
+          isDemo: false,
+        });
+        if (fallbackOk) {
+          closeSucceeded = true;
+        }
+      } catch (err2: any) {
+        closeError = `${closeError}${closeError ? ' | ' : ''}close-position: ${err2?.message || 'failed'}`;
+      }
     }
-    return { ok: false, error: closeError || 'OKX a respins închiderea botului.' };
+
+    auditRecord.completedAt = Date.now();
+    auditRecord.closeSucceeded = closeSucceeded;
+    auditRecord.closeError = closeSucceeded
+      ? undefined
+      : closeError || 'OKX a respins închiderea botului.';
+
+    if (!this.state.botCloseTelemetryByAlgoId || typeof this.state.botCloseTelemetryByAlgoId !== 'object') {
+      this.state.botCloseTelemetryByAlgoId = {};
+    }
+    this.state.botCloseTelemetryByAlgoId[bot.algoId] = auditRecord;
+    this.upsertRecentCloseAuditRecord(auditRecord);
+    bot.closeTelemetry = auditRecord;
+    if (closeSucceeded) {
+      bot.closeReasonLabel = sourceLabel;
+    }
+    this.saveState();
+
+    if (closeSucceeded) {
+      return { ok: true, evaluation, auditRecord };
+    }
+    return {
+      ok: false,
+      error: closeError || 'OKX a respins închiderea botului.',
+      evaluation,
+      auditRecord,
+    };
+  }
+
+  private async closeBotViaControlPort(
+    bot: BtcMonitoredBot,
+    opts?: {
+      closeSource?: XPerpCloseSource;
+      sourceLabel?: string;
+      stopType?: '1' | '2';
+      forceStop?: boolean;
+      isCriticalSafetyException?: boolean;
+      exceptionJustification?: string;
+      reuseFreshBot?: boolean;
+      precomputedEvaluation?: XPerpManualStopEvaluation | null;
+      reasonText?: string;
+    }
+  ): Promise<{
+    ok: boolean;
+    blocked?: boolean;
+    error?: string;
+    evaluation?: XPerpManualStopEvaluation;
+    auditRecord?: XPerpCloseAuditRecord;
+  }> {
+    return this.executeProtectedNativeClose({
+      bot,
+      closeSource: opts?.closeSource ?? 'MANUAL_STOP',
+      sourceLabel: opts?.sourceLabel,
+      stopType: opts?.stopType ?? '1',
+      forceStop: opts?.forceStop,
+      isCriticalSafetyException: opts?.isCriticalSafetyException,
+      exceptionJustification: opts?.exceptionJustification,
+      reuseFreshBot: opts?.reuseFreshBot,
+      precomputedEvaluation: opts?.precomputedEvaluation,
+      reasonText: opts?.reasonText,
+    });
   }
 
   private async autoAttachTrailingTpIfConfigured(bot: BtcMonitoredBot): Promise<void> {
@@ -6515,7 +6861,21 @@ export class BtcXPerpSignalMonitor {
           protect.breakEvenFloorPct = auto.breakEvenFloorPct;
         }
 
-        if (justArmedBe || netPct > nextFloor) {
+        // Real-cost Break-Even & Profit-Lock evaluation: include close fee, accumulated fee/funding, and Bid/Ask spread + depth slippage
+        let beEval: XPerpManualStopEvaluation | null = null;
+        let effectiveNetPct = netPct;
+        const nearFloorWindowPct = nextFloor + 5.0;
+        if (
+          !bot.algoId.toLowerCase().startsWith('grid') &&
+          (netPct <= nearFloorWindowPct || Boolean(this.okxPort.getOrderBook))
+        ) {
+          beEval = await this.evaluateManualStopForBot(bot, '1', { reuseFreshBot: true });
+          if (beEval.dataStatus === 'VALID' && beEval.estimatedStopPnlPct !== null) {
+            effectiveNetPct = Math.min(netPct, beEval.estimatedStopPnlPct);
+          }
+        }
+
+        if ((justArmedBe && effectiveNetPct > nextFloor) || effectiveNetPct > nextFloor) {
           protect.profitLockFloorConfirmations = 0;
         } else {
           const reqConfs = protect.acceleratedLockActive
@@ -6524,25 +6884,49 @@ export class BtcXPerpSignalMonitor {
           const nextConfs = (protect.profitLockFloorConfirmations || 0) + 1;
           protect.profitLockFloorConfirmations = nextConfs;
           if (nextConfs < reqConfs) {
-            protect.lastAutoAction = `Profit-Lock prag +${nextFloor.toFixed(2)}% atins (${nextConfs}/${reqConfs} confirmări anti-spike)`;
+            protect.lastAutoAction = `Profit-Lock prag +${nextFloor.toFixed(2)}% atins (${nextConfs}/${reqConfs} confirmări · realizabil ${effectiveNetPct >= 0 ? '+' : ''}${effectiveNetPct.toFixed(2)}%)`;
             protect.lastAutoActionAt = now;
           } else {
-            const closed = await this.closeBotViaControlPort(bot);
+            const closeSource: XPerpCloseSource =
+              nextFloor > auto.breakEvenFloorPct ? 'PROFIT_LOCK' : 'BREAK_EVEN';
+            const triggerLabel =
+              protect.acceleratedLockActive && nextFloor > auto.breakEvenFloorPct
+                ? `Profit-Lock ACCELERAT declanșat (Peak +${nextPeak.toFixed(2)}%)`
+                : nextFloor > auto.breakEvenFloorPct
+                ? `Profit-Lock declanșat (Peak +${nextPeak.toFixed(2)}%)`
+                : 'Break-Even declanșat';
+            const closed = await this.executeProtectedNativeClose({
+              bot,
+              closeSource,
+              sourceLabel: `${triggerLabel} · prag +${nextFloor.toFixed(2)}%`,
+              stopType: '1',
+              reuseFreshBot: true,
+              precomputedEvaluation: beEval,
+            });
             if (closed.ok) {
               protect.breakEvenArmed = false;
               protect.profitLockFloorConfirmations = 0;
-              const triggerLabel =
-                protect.acceleratedLockActive && nextFloor > auto.breakEvenFloorPct
-                  ? `Profit-Lock ACCELERAT declanșat (Peak +${nextPeak.toFixed(2)}%)`
-                  : nextFloor > auto.breakEvenFloorPct
-                  ? `Profit-Lock declanșat (Peak +${nextPeak.toFixed(2)}%)`
-                  : 'Break-Even declanșat';
-              protect.lastAutoAction = `${triggerLabel} și închis la +${netPct.toFixed(2)}% (prag +${nextFloor.toFixed(2)}%)`;
+              const estRealized =
+                closed.evaluation?.estimatedStopPnlPct !== null &&
+                closed.evaluation?.estimatedStopPnlPct !== undefined
+                  ? closed.evaluation.estimatedStopPnlPct
+                  : effectiveNetPct;
+              protect.lastAutoAction = `${triggerLabel} și închis la +${estRealized.toFixed(2)}% realizabil (prag +${nextFloor.toFixed(2)}%)`;
               protect.lastAutoActionAt = now;
+              bot.closeReasonLabel = protect.lastAutoAction;
               this.onAuditEvent?.(
                 'GRID_RISK_TRIGGERED',
-                `[Auto-Mgmt ${shortAsset}] ${triggerLabel} pe #${bot.algoId} la +${netPct.toFixed(2)}% net (prag +${nextFloor.toFixed(2)}%).`,
-                { algoId: bot.algoId, netPct, peakPct: nextPeak, floor: nextFloor, accelerated: Boolean(protect.acceleratedLockActive) }
+                `[Auto-Mgmt ${shortAsset}] ${triggerLabel} pe #${bot.algoId} la ${estRealized >= 0 ? '+' : ''}${estRealized.toFixed(2)}% realizabil / ${netPct >= 0 ? '+' : ''}${netPct.toFixed(2)}% display (prag +${nextFloor.toFixed(2)}%).`,
+                {
+                  algoId: bot.algoId,
+                  closeSource,
+                  netPct,
+                  estimatedRealizablePct: estRealized,
+                  peakPct: nextPeak,
+                  floor: nextFloor,
+                  accelerated: Boolean(protect.acceleratedLockActive),
+                  auditRecord: closed.auditRecord,
+                }
               );
               const msgHeader = protect.acceleratedLockActive
                 ? '⚡ PROFIT-LOCK ACCELERAT DECLANȘAT'
@@ -6551,12 +6935,16 @@ export class BtcXPerpSignalMonitor {
                 : '🛡️ BREAK-EVEN LOCK DECLANȘAT';
               const msg =
                 `${msgHeader} — ${dispInst} (#${bot.algoId})\n` +
-                `Peak: +${nextPeak.toFixed(2)}% | PnL Net: ${netPct >= 0 ? '+' : ''}${netPct.toFixed(2)}% <= Prag +${nextFloor.toFixed(2)}% — bot închis automat.`;
+                `Peak: +${nextPeak.toFixed(2)}% | PnL Realizabil Est.: ${estRealized >= 0 ? '+' : ''}${estRealized.toFixed(2)}% (Display ${netPct >= 0 ? '+' : ''}${netPct.toFixed(2)}%) <= Prag +${nextFloor.toFixed(2)}% — bot închis automat.`;
               await this.telegramPort.sendMessage(msg).catch(() => false);
               bot.autoProtection = { ...protect };
               return;
             } else {
               protect.lastError = closed.error;
+              if (closed.blocked) {
+                protect.lastAutoAction = `Închidere ${closeSource} blocată de protecție (${closed.evaluation?.estimatedStopPnlPct !== null && closed.evaluation?.estimatedStopPnlPct !== undefined ? `${closed.evaluation.estimatedStopPnlPct.toFixed(2)}%` : closed.evaluation?.dataStatus})`;
+                protect.lastAutoActionAt = now;
+              }
             }
           }
         }
@@ -6568,7 +6956,7 @@ export class BtcXPerpSignalMonitor {
       adv && !adv.dataIncomplete && adv.estimationMode !== 'DATA_UNAVAILABLE'
     );
 
-    // 2. Adaptive OKX SL Tightening on severe IA-ASG risk (requires complete advisory data)
+    // 2. Adaptive OKX SL Tightening on severe IA-ASG risk (requires complete advisory data + real close cost check)
     if (
       auto.autoTightenSlOnRisk &&
       advHasValidData &&
@@ -6578,14 +6966,27 @@ export class BtcXPerpSignalMonitor {
       !protect.adaptiveSlTightened &&
       (bot.slMarginPct === undefined || bot.slMarginPct > auto.adaptiveTightSlPct)
     ) {
-      if (bot.totalPnlPct <= -auto.adaptiveTightSlPct) {
-        const msgErr = `SL adaptiv (-${auto.adaptiveTightSlPct}%) neaplicat: pierderea curentă (${bot.totalPnlPct.toFixed(2)}%) depășește deja pragul.`;
+      const slEval = !bot.algoId.toLowerCase().startsWith('grid')
+        ? await this.evaluateManualStopForBot(bot, '1', { reuseFreshBot: true })
+        : null;
+      const effectiveLossPct =
+        slEval?.dataStatus === 'VALID' && slEval.estimatedStopPnlPct !== null
+          ? slEval.estimatedStopPnlPct
+          : bot.totalPnlPct;
+
+      if (effectiveLossPct <= -auto.adaptiveTightSlPct) {
+        const msgErr = `SL adaptiv (-${auto.adaptiveTightSlPct}%) neaplicat: pierderea estimată reală (${effectiveLossPct.toFixed(2)}%) depășește deja pragul.`;
         if (protect.lastError !== msgErr) {
           protect.lastError = msgErr;
           this.onAuditEvent?.(
             'GRID_RISK_TRIGGERED',
             `[Auto-Mgmt ${shortAsset}] ${msgErr} (#${bot.algoId}).`,
-            { algoId: bot.algoId, totalPnlPct: bot.totalPnlPct, adaptiveTightSlPct: auto.adaptiveTightSlPct }
+            {
+              algoId: bot.algoId,
+              totalPnlPct: bot.totalPnlPct,
+              estimatedStopPnlPct: slEval?.estimatedStopPnlPct ?? null,
+              adaptiveTightSlPct: auto.adaptiveTightSlPct,
+            }
           );
         }
       } else {
@@ -6602,6 +7003,23 @@ export class BtcXPerpSignalMonitor {
             amendErrMsg = err?.message || 'amend-order-algo failed';
             return false;
           });
+        if (slEval) {
+          const slAudit = buildCloseAuditRecord({
+            bot,
+            evaluation: slEval,
+            closeSource: 'ADAPTIVE_SL',
+            sourceLabel: `SL adaptiv OKX -${auto.adaptiveTightSlPct}% (${adv.action})`,
+            protectionDecision: slEval.blocked ? 'BYPASS_CRITICAL_SAFETY' : 'ALLOW_STOP',
+            isCriticalSafetyException: slEval.blocked,
+            exceptionJustification: slEval.blocked
+              ? 'Strângere preventivă SL pe OKX (reducere risc fără lichidare imediată)'
+              : undefined,
+            completedAt: Date.now(),
+            closeSucceeded: Boolean(amended),
+            closeError: amended ? undefined : amendErrMsg || 'amend-order-algo failed',
+          });
+          this.upsertRecentCloseAuditRecord(slAudit);
+        }
         if (amended) {
           protect.adaptiveSlTightened = true;
           protect.adaptiveSlRatioPct = auto.adaptiveTightSlPct;
@@ -6612,8 +7030,8 @@ export class BtcXPerpSignalMonitor {
           bot.slMarginPct = auto.adaptiveTightSlPct;
           this.onAuditEvent?.(
             'CONFIG_UPDATED',
-            `[Auto-Mgmt ${shortAsset}] SL strâns automat pe OKX (#${bot.algoId}) la -${auto.adaptiveTightSlPct}% (IPI ${adv.ipi}, ${adv.action}).`,
-            { algoId: bot.algoId, slRatio: targetSlRatio, ipi: adv.ipi }
+            `[Auto-Mgmt ${shortAsset}] SL strâns automat pe OKX (#${bot.algoId}) la -${auto.adaptiveTightSlPct}% (IPI ${adv.ipi}, ${adv.action}, Est. close ${effectiveLossPct.toFixed(2)}%).`,
+            { algoId: bot.algoId, slRatio: targetSlRatio, ipi: adv.ipi, estimatedStopPnlPct: slEval?.estimatedStopPnlPct ?? null }
           );
           const msg =
             `🛡️ SL ADAPTIV STRÂNS PE OKX — ${dispInst} (#${bot.algoId})\n` +
@@ -6710,7 +7128,18 @@ export class BtcXPerpSignalMonitor {
         bot.totalPnlPct <= -auto.emergencyMinLossPct
       ) {
         const confCount = protect.criticalIpiConfirmations;
-        const closed = await this.closeBotViaControlPort(bot);
+        const justification = realLiqEmergency
+          ? `Risc critic de lichidare confirmat (Liq dist ${liqDist?.toFixed(1) ?? '?'}%, IPI ${latestAdv!.ipi}/100, ${confCount} confirmări)`
+          : `Inventar extrem verificat în afara benzii (${latestAdv!.inventorySaturationPct?.toFixed(1) ?? '?'}%, IPI ${latestAdv!.ipi}/100, ${confCount} confirmări)`;
+        const closed = await this.executeProtectedNativeClose({
+          bot,
+          closeSource: 'IA_ASG_EMERGENCY',
+          sourceLabel: `Ieșire de urgență IA-ASG CRITIC (${confCount} confirmări)`,
+          stopType: '1',
+          isCriticalSafetyException: true,
+          exceptionJustification: justification,
+          reuseFreshBot: true,
+        });
         if (closed.ok) {
           protect.criticalIpiConfirmations = 0;
           protect.lastAutoAction = `Ieșire de urgență IA-ASG CRITIC la ${bot.totalPnlPct.toFixed(2)}%`;
@@ -6718,7 +7147,7 @@ export class BtcXPerpSignalMonitor {
           this.onAuditEvent?.(
             'GRID_RISK_TRIGGERED',
             `[Auto-Mgmt ${shortAsset}] Bot #${bot.algoId} oprit automat pe CRITICAL — REVIEW EXIT (${confCount} confirmări, PnL ${bot.totalPnlPct.toFixed(2)}%).`,
-            { algoId: bot.algoId, ipi: latestAdv!.ipi, totalPnlPct: bot.totalPnlPct }
+            { algoId: bot.algoId, ipi: latestAdv!.ipi, totalPnlPct: bot.totalPnlPct, auditRecord: closed.auditRecord }
           );
           const msg =
             `🚨 AUTO-EXIT IA-ASG CRITIC — ${dispInst} (#${bot.algoId})\n` +
@@ -6919,6 +7348,342 @@ export class BtcXPerpSignalMonitor {
     }
   }
 
+  private async evaluateManualStopForBot(
+    bot: BtcMonitoredBot,
+    stopType: '1' | '2' = '1',
+    opts?: { reuseFreshBot?: boolean }
+  ): Promise<XPerpManualStopEvaluation> {
+    const nowMs = Date.now();
+    const cachedObsAt =
+      bot.rawTelemetryPresence?.observedAt ?? (bot.uTime > 0 ? bot.uTime : null);
+    const cachedWasStale =
+      cachedObsAt === null || Math.max(0, nowMs - cachedObsAt) > MONITORING_STALE_DEFAULT_MS;
+
+    let evalBot: BtcMonitoredBot = {
+      ...bot,
+      rawTelemetryPresence: bot.rawTelemetryPresence
+        ? { ...bot.rawTelemetryPresence }
+        : undefined,
+    };
+    const canReuseFreshDetails = Boolean(
+      opts?.reuseFreshBot &&
+        !cachedWasStale &&
+        evalBot.rawTelemetryPresence?.hasTotalPnl &&
+        evalBot.currentPx > 0
+    );
+    let detailsSucceeded = canReuseFreshDetails;
+    let positionSideHint: 'long' | 'short' | 'net' | null =
+      evalBot.direction === 'short' ? 'short' : evalBot.direction === 'long' ? 'long' : null;
+
+    if (!canReuseFreshDetails && this.okxPort.getNativeContractGridDetails) {
+      let detErrored = false;
+      const details = await this.okxPort
+        .getNativeContractGridDetails(bot.algoId, false)
+        .catch(() => {
+          detErrored = true;
+          return null;
+        });
+      if (details) {
+        const remState = String(details.state || '').toLowerCase();
+        if (remState !== 'stopped' && remState !== 'no_close_position') {
+          const mergedDet = this.mergeRawAndDetails({ instId: bot.instId }, details);
+          const detInst = String(mergedDet.instId || bot.instId || '');
+          let fallbackPx = this.resolveSameInstrumentFallbackPrice(detInst, bot.currentPx);
+          if (this.extractRawTickerPrice(mergedDet) <= 0 && detInst) {
+            const tickerPx = await this.okxPort.getTickerPrice(detInst).catch(() => null);
+            if (tickerPx && tickerPx > 0) fallbackPx = tickerPx;
+          }
+          const refreshTs = Date.now();
+          const refreshed = this.mapRawBot(mergedDet, fallbackPx, {
+            observedAt: refreshTs,
+            detailsFetched: true,
+            detailsErrored: false,
+          });
+          refreshed.exactPosContracts = bot.exactPosContracts;
+          refreshed.exactPosAvgPx = bot.exactPosAvgPx;
+          refreshed.exactNotionalUSD = bot.exactNotionalUSD;
+          if (refreshed.rawTelemetryPresence && bot.rawTelemetryPresence) {
+            refreshed.rawTelemetryPresence.positionsQueried =
+              bot.rawTelemetryPresence.positionsQueried;
+            refreshed.rawTelemetryPresence.positionsErrored =
+              bot.rawTelemetryPresence.positionsErrored;
+          }
+          evalBot = refreshed;
+          detailsSucceeded = true;
+        } else {
+          if (!evalBot.rawTelemetryPresence) {
+            evalBot.rawTelemetryPresence = buildRawTelemetryPresence({
+              raw: details,
+              observedAt: nowMs,
+              detailsFetched: true,
+              detailsErrored: true,
+            });
+          } else {
+            evalBot.rawTelemetryPresence.detailsErrored = true;
+          }
+        }
+      } else if (detErrored || !cachedWasStale) {
+        if (evalBot.rawTelemetryPresence) {
+          evalBot.rawTelemetryPresence.detailsErrored = true;
+        } else {
+          evalBot.rawTelemetryPresence = {
+            observedAt: cachedObsAt ?? nowMs,
+            hasPrice: evalBot.currentPx > 0,
+            hasMargin: evalBot.investedMarginUSD > 0,
+            hasGridProfit: Number.isFinite(evalBot.gridProfitUSD),
+            hasFloatProfit: Number.isFinite(evalBot.floatProfitUSD),
+            hasTotalPnl: Number.isFinite(evalBot.totalPnlUSD),
+            hasFee: typeof evalBot.feeUSD === 'number' && Number.isFinite(evalBot.feeUSD),
+            hasFundingFee:
+              typeof evalBot.fundingFeeUSD === 'number' &&
+              Number.isFinite(evalBot.fundingFeeUSD),
+            hasArbitrageNum: Number.isFinite(evalBot.arbitrageNum),
+            detailsFetched: false,
+            detailsErrored: true,
+            syncErrored: false,
+            positionsQueried: false,
+            positionsErrored: false,
+            subOrdersLiveQueried: false,
+            subOrdersLiveErrored: false,
+            subOrdersFilledQueried: false,
+            subOrdersFilledErrored: false,
+          };
+        }
+      }
+    }
+
+    const canReuseFreshPositions = Boolean(
+      canReuseFreshDetails &&
+        evalBot.rawTelemetryPresence?.positionsQueried &&
+        !evalBot.rawTelemetryPresence?.positionsErrored &&
+        evalBot.exactPosContracts !== undefined &&
+        evalBot.direction !== 'neutral'
+    );
+    if (!canReuseFreshPositions && this.okxPort.getNativeContractGridPositions) {
+      let posErrored = false;
+      const posRes = await this.okxPort
+        .getNativeContractGridPositions(bot.algoId, false)
+        .catch(() => {
+          posErrored = true;
+          return null;
+        });
+      if (evalBot.rawTelemetryPresence) {
+        evalBot.rawTelemetryPresence.positionsQueried = true;
+        evalBot.rawTelemetryPresence.positionsErrored = posErrored;
+      }
+      if (posErrored || !Array.isArray(posRes)) {
+        evalBot.exactPosContracts = undefined;
+      } else if (posRes.length > 0) {
+        const row = posRes[0];
+        const posVal = parseFloat(row.pos ?? '');
+        const avgPx = parseFloat(row.avgPx ?? '');
+        const notional = parseFloat(row.notionalUsd ?? '');
+        const rawPosSide = String(row.posSide || '').trim().toLowerCase();
+        if (rawPosSide === 'long' || rawPosSide === 'short' || rawPosSide === 'net') {
+          positionSideHint = rawPosSide;
+        }
+        if (Number.isFinite(posVal)) evalBot.exactPosContracts = posVal;
+        else evalBot.exactPosContracts = undefined;
+        if (Number.isFinite(avgPx) && avgPx > 0) evalBot.exactPosAvgPx = avgPx;
+        if (Number.isFinite(notional) && notional >= 0) {
+          evalBot.exactNotionalUSD = parseFloat(notional.toFixed(4));
+        }
+        const posMarkPx = this.extractRawTickerPrice(row);
+        if (!(evalBot.currentPx > 0) && posMarkPx > 0) {
+          evalBot.currentPx = posMarkPx;
+          if (evalBot.rawTelemetryPresence) evalBot.rawTelemetryPresence.hasPrice = true;
+        }
+      } else {
+        // OKX returns empty array when 0 open contracts exist; guard against contradictory non-zero UPL
+        if (Math.abs(evalBot.floatProfitUSD || 0) <= 0.001) {
+          evalBot.exactPosContracts = 0;
+          evalBot.exactNotionalUSD = 0;
+        } else {
+          evalBot.exactPosContracts = undefined;
+        }
+      }
+    }
+
+    let orderBook: ManualStopOrderBookInput | null = null;
+    let orderBookErrored = false;
+    if (this.okxPort.getOrderBook && evalBot.instId) {
+      const fetchedAt = Date.now();
+      const rawBook = await this.okxPort.getOrderBook(evalBot.instId, 100).catch(() => {
+        orderBookErrored = true;
+        return null;
+      });
+      if (rawBook && !orderBookErrored) {
+        orderBook = {
+          bids: Array.isArray(rawBook.bids) ? rawBook.bids : [],
+          asks: Array.isArray(rawBook.asks) ? rawBook.asks : [],
+          fetchedAt: rawBook.ts && rawBook.ts > 1_000_000_000_000 ? rawBook.ts : fetchedAt,
+        };
+      }
+    }
+
+    const feeRates =
+      this.okxPort.getFeeRates?.() ?? this.trailingControlPort?.getFeeRates?.();
+    const takerFeeRate =
+      feeRates?.takerFeeRate ?? this.trailingControlPort?.getTakerFeeRate?.() ?? null;
+    const contractSpec = this.okxPort.getContractSpec?.(evalBot.instId) ?? null;
+
+    return evaluateManualStopProtection({
+      bot: evalBot,
+      autoManagement: sanitizeAutoManagementConfig(this.state.config.autoManagement),
+      orderBook,
+      orderBookErrored,
+      takerFeeRate,
+      contractSpec,
+      positionSideHint,
+      stopType,
+      isFreshTelemetry: detailsSucceeded ? true : !cachedWasStale,
+      nowMs: Date.now(),
+    });
+  }
+
+  public async previewManualStop(params: {
+    algoId: string;
+    stopType?: '1' | '2';
+  }): Promise<{
+    success: boolean;
+    notApplicable?: boolean;
+    evaluation?: XPerpManualStopEvaluation;
+    error?: string;
+  }> {
+    const algoId = String(params.algoId || '').trim();
+    const bot = this.state.activeBots.find(
+      (b) => b.algoId === algoId && b.state === 'running'
+    );
+    if (!bot) {
+      return {
+        success: false,
+        error: `Botul #${algoId} nu este activ pe ${this.getDisplayInstrument()}.`,
+      };
+    }
+    if (bot.algoId.toLowerCase().startsWith('grid')) {
+      return { success: true, notApplicable: true };
+    }
+    const stopType: '1' | '2' = params.stopType === '2' ? '2' : '1';
+    const evaluation = await this.evaluateManualStopForBot(bot, stopType);
+    return {
+      success: true,
+      evaluation,
+    };
+  }
+
+  public async evaluateExternalNativeClose(
+    req: UnifiedNativeCloseGuardRequest
+  ): Promise<UnifiedNativeCloseGuardResult> {
+    const algoId = String(req.algoId || '').trim();
+    const stopType: '1' | '2' = req.stopType === '2' ? '2' : '1';
+    const existingBot = this.state.activeBots.find((b) => b.algoId === algoId);
+    const evalTarget: BtcMonitoredBot = existingBot ?? {
+      algoId,
+      instId: req.instId,
+      direction: req.direction || 'neutral',
+      state: 'running',
+      minPx: 0,
+      maxPx: 0,
+      gridNum: 0,
+      lever: 1,
+      investedMarginUSD: 0,
+      investmentCcy: 'USDC',
+      currentPx: 0,
+      gridProfitUSD: 0,
+      floatProfitUSD: 0,
+      totalPnlUSD: 0,
+      totalPnlPct: 0,
+      bandPositionPct: null,
+      tpProgressPct: null,
+      slProgressPct: null,
+      arbitrageNum: 0,
+      cTime: Date.now(),
+      uTime: 0,
+    };
+
+    const evaluation = await this.evaluateManualStopForBot(evalTarget, stopType);
+    const decision = resolveCloseProtectionDecision({
+      evaluation,
+      forceStop: req.forceStop,
+      isCriticalSafetyException: req.isCriticalSafetyException,
+    });
+    const sourceLabel = this.getCloseSourceLabel(req.closeSource, req.sourceLabel);
+    const auditRecord = buildCloseAuditRecord({
+      bot: evalTarget,
+      evaluation,
+      closeSource: req.closeSource,
+      sourceLabel,
+      protectionDecision: decision.protectionDecision,
+      isCriticalSafetyException: Boolean(req.isCriticalSafetyException),
+      exceptionJustification: req.exceptionJustification,
+    });
+
+    const shortAsset = this.getShortAssetLabel(req.instId);
+    if (decision.blocked) {
+      auditRecord.closeSucceeded = false;
+      auditRecord.closeError = decision.blockReason || evaluation.reason;
+      this.upsertRecentCloseAuditRecord(auditRecord);
+      this.onAuditEvent?.(
+        'RISK_REJECTED',
+        `[Close Guard ${shortAsset}] [${req.closeSource}] ${decision.blockReason || evaluation.reason} (#${algoId})`,
+        { algoId, closeSource: req.closeSource, stopType, stopEvaluation: evaluation, auditRecord }
+      );
+      this.saveState();
+      return {
+        allowed: false,
+        blocked: true,
+        reason: decision.blockReason || evaluation.reason,
+        protectionDecision: decision.protectionDecision,
+        evaluation,
+        auditRecord,
+      };
+    }
+
+    if (req.isCriticalSafetyException) {
+      this.onAuditEvent?.(
+        'GRID_RISK_TRIGGERED',
+        `[CRITICAL SAFETY EXCEPTION] [${shortAsset}] [${req.closeSource}] Închidere de siguranță permisă fără blocare pe #${algoId}: ${req.exceptionJustification || sourceLabel} | Est. PnL: ${evaluation.estimatedStopPnlPct !== null ? `${evaluation.estimatedStopPnlPct >= 0 ? '+' : ''}${evaluation.estimatedStopPnlPct.toFixed(2)}%` : evaluation.dataStatus}.`,
+        {
+          algoId,
+          closeSource: req.closeSource,
+          stopEvaluation: evaluation,
+          exceptionJustification: req.exceptionJustification,
+        }
+      );
+    }
+
+    if (!this.state.botCloseTelemetryByAlgoId || typeof this.state.botCloseTelemetryByAlgoId !== 'object') {
+      this.state.botCloseTelemetryByAlgoId = {};
+    }
+    this.state.botCloseTelemetryByAlgoId[algoId] = auditRecord;
+    this.upsertRecentCloseAuditRecord(auditRecord);
+    if (existingBot) {
+      existingBot.closeTelemetry = auditRecord;
+      existingBot.closeReasonLabel = sourceLabel;
+    }
+    this.saveState();
+
+    return {
+      allowed: true,
+      blocked: false,
+      protectionDecision: decision.protectionDecision,
+      evaluation,
+      auditRecord,
+    };
+  }
+
+  public markExternalCloseOutcome(algoId: string, succeeded: boolean, error?: string): void {
+    const cleanId = String(algoId || '').trim();
+    if (!cleanId) return;
+    const rec = this.state.botCloseTelemetryByAlgoId?.[cleanId];
+    if (!rec) return;
+    rec.completedAt = Date.now();
+    rec.closeSucceeded = succeeded;
+    rec.closeError = succeeded ? undefined : error || rec.closeError;
+    this.upsertRecentCloseAuditRecord(rec);
+    this.saveState();
+  }
+
   public async controlActiveBot(params: {
     algoId: string;
     action: 'amend_tp_sl' | 'add_margin' | 'stop';
@@ -6927,7 +7692,19 @@ export class BtcXPerpSignalMonitor {
     slFromRisk?: { maxLossMarginPct: number };
     addMarginUSD?: number;
     stopType?: '1' | '2';
-  }): Promise<{ success: boolean; message?: string; error?: string }> {
+    forceStop?: boolean;
+    closeSource?: XPerpCloseSource;
+    sourceLabel?: string;
+    isCriticalSafetyException?: boolean;
+    exceptionJustification?: string;
+  }): Promise<{
+    success: boolean;
+    message?: string;
+    error?: string;
+    blocked?: boolean;
+    stopEvaluation?: XPerpManualStopEvaluation;
+    auditRecord?: XPerpCloseAuditRecord;
+  }> {
     const algoId = String(params.algoId || '').trim();
     const bot = this.state.activeBots.find((b) => b.algoId === algoId && b.state === 'running');
     if (!bot) {
@@ -7115,45 +7892,54 @@ export class BtcXPerpSignalMonitor {
           message: `Bot #${bot.algoId} oprit cu succes (${stopType === '1' ? 'poziție închisă' : 'poziție păstrată'}).`,
         };
       }
-      let ok = false;
-      let errStr = '';
-      try {
-        ok = await this.trailingControlPort.stopNativeContractGrid({
-          algoId: bot.algoId,
-          instId: bot.instId,
-          stopType,
-          isDemo: false,
-        });
-      } catch (err: any) {
-        errStr = err?.message || 'stop-order-algo failed';
-        this.onAuditEvent?.(
-          'GRID_RISK_TRIGGERED',
-          `[Control ${shortAsset}] Eșec oprire stop-order-algo pe #${algoId}: ${errStr}`,
-          { algoId, stopType, error: errStr }
-        );
-        if (stopType === '1') {
-          ok = await this.trailingControlPort
-            .closeNativeContractGridPosition({ algoId: bot.algoId, mktClose: true, isDemo: false })
-            .catch(() => false);
+      const isForceStop = Boolean(params.forceStop);
+      const closeSource: XPerpCloseSource =
+        params.closeSource ?? (isForceStop ? 'FORCE_STOP' : 'MANUAL_STOP');
+      const res = await this.executeProtectedNativeClose({
+        bot,
+        closeSource,
+        sourceLabel: params.sourceLabel,
+        stopType,
+        forceStop: isForceStop,
+        isCriticalSafetyException: params.isCriticalSafetyException,
+        exceptionJustification: params.exceptionJustification,
+      });
+      if (!res.ok) {
+        if (!res.blocked) {
+          this.onAuditEvent?.(
+            'GRID_RISK_TRIGGERED',
+            `[Control ${shortAsset}] Oprire (${closeSource}) eșuată pe #${algoId}: ${res.error || 'OKX reject'}`,
+            { algoId, stopType, closeSource, error: res.error }
+          );
         }
+        return {
+          success: false,
+          blocked: res.blocked,
+          stopEvaluation: res.evaluation,
+          auditRecord: res.auditRecord,
+          error: res.error || 'OKX a respins oprirea botului.',
+        };
       }
-      if (!ok) {
-        this.onAuditEvent?.(
-          'GRID_RISK_TRIGGERED',
-          `[Control ${shortAsset}] Oprire manuală eșuată complet pe #${algoId}: ${errStr}`,
-          { algoId, stopType }
-        );
-        return { success: false, error: errStr || 'OKX a respins oprirea botului.' };
-      }
+      const forceTag = isForceStop && res.evaluation?.blocked ? ' [FORCE STOP]' : '';
+      const stopEval = res.evaluation;
       this.onAuditEvent?.(
         'GRID_RISK_TRIGGERED',
-        `[Control ${shortAsset}] Bot #${algoId} oprit manual (${stopType === '1' ? 'cu închidere poziție' : 'poziție păstrată'}).`,
-        { algoId, stopType }
+        `[Control ${shortAsset}]${forceTag} Bot #${bot.algoId} oprit (${closeSource}, ${stopType === '1' ? 'cu închidere poziție' : 'poziție păstrată'}) | Est. PnL: ${stopEval && stopEval.estimatedStopPnlUSD !== null ? `$${stopEval.estimatedStopPnlUSD.toFixed(2)} (${stopEval.estimatedStopPnlPct?.toFixed(2)}%)` : stopEval?.dataStatus ?? 'N/A'}.`,
+        {
+          algoId: bot.algoId,
+          stopType,
+          closeSource,
+          forceStop: isForceStop,
+          stopEvaluation: stopEval,
+          auditRecord: res.auditRecord,
+        }
       );
       await this.syncMonitoredBots();
       return {
         success: true,
-        message: `Bot #${algoId} oprit pe OKX (${stopType === '1' ? 'cu închidere poziție' : 'poziție păstrată'}).`,
+        stopEvaluation: stopEval,
+        auditRecord: res.auditRecord,
+        message: `Bot #${algoId} oprit pe OKX${forceTag} (${stopType === '1' ? 'cu închidere poziție' : 'poziție păstrată'}).`,
       };
     }
 
@@ -7535,47 +8321,50 @@ export class BtcXPerpSignalMonitor {
     bot.trailingTp = { ...entry };
     this.saveState();
 
-    let closeSucceeded = false;
-    let closeError = '';
-
     try {
-      try {
-        closeSucceeded = await this.trailingControlPort.stopNativeContractGrid({
-          algoId: bot.algoId,
-          instId: bot.instId,
-          stopType: '1',
-          isDemo: false,
-        });
-      } catch (stopErr: any) {
-        closeError = stopErr?.message || 'stop-order-algo failed';
-        closeSucceeded = await this.trailingControlPort
-          .closeNativeContractGridPosition({
-            algoId: bot.algoId,
-            mktClose: true,
-            isDemo: false,
-          })
-          .catch((cpErr: any) => {
-            closeError = `${closeError} | close-position: ${cpErr?.message || 'failed'}`;
-            return false;
-          });
-      }
+      const peakStr = entry.peakPnlPct !== null ? `+${entry.peakPnlPct.toFixed(2)}%` : 'N/A';
+      const closeRes = await this.executeProtectedNativeClose({
+        bot,
+        closeSource: 'TRAILING_TP',
+        sourceLabel: `Trailing TP declanșat (Peak ${peakStr} · Prag +${floor.toFixed(2)}%)`,
+        stopType: '1',
+        reuseFreshBot: true,
+      });
 
-      if (closeSucceeded) {
+      if (closeRes.ok) {
         entry.status = 'CLOSED';
         entry.consecutiveErrors = 0;
         entry.lastError = undefined;
         bot.trailingTp = { ...entry };
+        const estRealized =
+          closeRes.evaluation?.estimatedStopPnlPct !== null &&
+          closeRes.evaluation?.estimatedStopPnlPct !== undefined
+            ? closeRes.evaluation.estimatedStopPnlPct
+            : netPct;
         this.onAuditEvent?.(
           'GRID_RISK_TRIGGERED',
-          `[Trailing TP ${this.getShortAssetLabel(bot.instId)}] Bot #${bot.algoId} ÎNCHIS la +${netPct.toFixed(2)}% net (Peak +${(entry.peakPnlPct ?? netPct).toFixed(2)}%, Prag +${floor.toFixed(2)}%).`,
-          { algoId: bot.algoId, netPct, peakPnlPct: entry.peakPnlPct, floorPnlPct: floor }
+          `[Trailing TP ${this.getShortAssetLabel(bot.instId)}] Bot #${bot.algoId} ÎNCHIS la +${estRealized.toFixed(2)}% realizabil (+${netPct.toFixed(2)}% display | Peak ${peakStr}, Prag +${floor.toFixed(2)}%).`,
+          {
+            algoId: bot.algoId,
+            netPct,
+            estimatedRealizablePct: estRealized,
+            peakPnlPct: entry.peakPnlPct,
+            floorPnlPct: floor,
+            auditRecord: closeRes.auditRecord,
+          }
         );
         const msg =
           `🎯 TRAILING TP DECLANȘAT — ${this.getDisplayInstrument(bot.instId)} (#${bot.algoId})\n` +
-          `Net: ${netPct >= 0 ? '+' : ''}${netPct.toFixed(2)}% | Peak: +${(entry.peakPnlPct ?? netPct).toFixed(2)}% | Prag: +${floor.toFixed(2)}%`;
+          `Realizabil Est.: ${estRealized >= 0 ? '+' : ''}${estRealized.toFixed(2)}% (Display ${netPct >= 0 ? '+' : ''}${netPct.toFixed(2)}%) | Peak: ${peakStr} | Prag: +${floor.toFixed(2)}%`;
         await this.telegramPort.sendMessage(msg).catch(() => false);
+      } else if (closeRes.blocked) {
+        // Blocked by unified close guard (data unavailable or estimated close loss exceeds maxManualStopLossPct)
+        entry.status = 'ARMED';
+        entry.consecutiveErrors = 0;
+        entry.lastError = closeRes.error || 'Închidere Trailing TP blocată de protecția de pierdere.';
+        bot.trailingTp = { ...entry };
       } else {
-        throw new Error(closeError || 'OKX a respins oprirea botului prin Trailing TP.');
+        throw new Error(closeRes.error || 'OKX a respins oprirea botului prin Trailing TP.');
       }
     } catch (err: any) {
       entry.consecutiveErrors = (entry.consecutiveErrors || 0) + 1;
@@ -7643,7 +8432,11 @@ export class BtcXPerpSignalMonitor {
             }
           }
         }
-        const refreshed = this.mapRawBot(mergedDet, fallbackPx);
+        const refreshed = this.mapRawBot(mergedDet, fallbackPx, {
+          observedAt: Date.now(),
+          detailsFetched: true,
+          detailsErrored: false,
+        });
         if (refreshed.state === 'stopped' || refreshed.state === 'no_close_position') {
           sawClosure = true;
           continue;
@@ -8359,7 +9152,17 @@ export class BtcXPerpSignalMonitor {
           for (const oppBot of oppositeBots) {
             let stopSuccess = false;
             let stopErrMsg = '';
-            if (this.onStopBotViaTradeBot) {
+            const isGridBot = oppBot.algoId.toLowerCase().startsWith('grid');
+            if (!isGridBot && this.trailingControlPort) {
+              const protectedRes = await this.executeProtectedNativeClose({
+                bot: oppBot,
+                closeSource: 'COUNTER_SIGNAL',
+                sourceLabel: `Contra-semnal confirmat (${autoDirection})`,
+                stopType: '1',
+              });
+              stopSuccess = protectedRes.ok;
+              stopErrMsg = protectedRes.error || '';
+            } else if (isGridBot && this.onStopBotViaTradeBot) {
               const stopRes = await this.onStopBotViaTradeBot(
                 oppBot.algoId,
                 '1',
@@ -8371,10 +9174,18 @@ export class BtcXPerpSignalMonitor {
               }));
               stopSuccess = Boolean(stopRes?.success);
               stopErrMsg = stopRes?.error || '';
-            } else if (this.trailingControlPort) {
-              const fallbackRes = await this.closeBotViaControlPort(oppBot);
-              stopSuccess = fallbackRes.ok;
-              stopErrMsg = fallbackRes.error || '';
+            } else if (this.onStopBotViaTradeBot) {
+              const stopRes = await this.onStopBotViaTradeBot(
+                oppBot.algoId,
+                '1',
+                'Contra-semnal confirmat',
+                oppBot.instId
+              ).catch((err: any) => ({
+                success: false,
+                error: err?.message || 'Eroare la oprire bot contra-semnal',
+              }));
+              stopSuccess = Boolean(stopRes?.success);
+              stopErrMsg = stopRes?.error || '';
             } else {
               stopErrMsg = 'Portul de control/oprire nu este configurat.';
             }

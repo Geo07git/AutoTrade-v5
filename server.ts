@@ -488,11 +488,12 @@ async function startServer() {
   app.post('/api/bot/native-grid/:algoId/stop', requireControlAuth, async (req, res) => {
     try {
       const { algoId } = req.params;
-      const { stopType, reason } = req.body || {};
+      const { stopType, reason, forceStop } = req.body || {};
       const result = await tradeBot.stopNativeGridBot(
         algoId,
         stopType === '2' ? '2' : stopType === '1' ? '1' : undefined,
-        reason || 'Oprit manual din Terminal TB5'
+        reason || 'Oprit manual din Terminal TB5',
+        forceStop === true ? { forceStop: true, closeSource: 'FORCE_STOP' } : { closeSource: 'MANUAL_STOP' }
       );
       if (!result.success) {
         return res.status(400).json(result);
@@ -512,7 +513,11 @@ async function startServer() {
   app.post('/api/bot/native-grid/:algoId/close-position', requireControlAuth, async (req, res) => {
     try {
       const { algoId } = req.params;
-      const result = await tradeBot.closeNativeGridBotPosition(algoId);
+      const { forceStop } = req.body || {};
+      const result = await tradeBot.closeNativeGridBotPosition(
+        algoId,
+        forceStop === true ? { forceStop: true, closeSource: 'FORCE_STOP' } : { closeSource: 'MANUAL_STOP' }
+      );
       if (!result.success) {
         return res.status(400).json(result);
       }
@@ -2358,12 +2363,41 @@ async function startServer() {
     }
   });
 
+  app.post('/api/bot/btc-signals/stop-preview', requireControlAuth, async (req, res) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const asset = parseXPerpAsset(body.asset ?? req.query.asset);
+      const algoId = String(body.algoId || '').trim();
+      if (!/^\d{4,32}$|^grid_[a-zA-Z0-9_-]{3,64}$/i.test(algoId)) {
+        return res.status(400).json({
+          success: false,
+          error: 'Bot ID invalid (algoId numeric sau grid_* așteptat).',
+        });
+      }
+      const stopType: '1' | '2' = body.stopType === '2' ? '2' : '1';
+      const result = await tradeBot.previewXPerpManualStop({
+        asset,
+        algoId,
+        stopType,
+      });
+      if (!result.success) {
+        return res.status(400).json(result);
+      }
+      res.json(result);
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Eroare la calcularea evaluării pre-STOP.',
+      });
+    }
+  });
+
   app.post('/api/bot/btc-signals/bot-control', requireControlAuth, async (req, res) => {
     try {
       const body = req.body && typeof req.body === 'object' ? req.body : {};
       const asset = parseXPerpAsset(body.asset ?? req.query.asset);
       const algoId = String(body.algoId || '').trim();
-      if (!/^\d{4,32}$/.test(algoId)) {
+      if (!/^\d{4,32}$|^grid_[a-zA-Z0-9_-]{3,64}$/i.test(algoId)) {
         return res.status(400).json({
           success: false,
           error: 'Bot ID invalid (algoId numeric așteptat).',
@@ -2391,6 +2425,7 @@ async function startServer() {
         slFromRisk,
         addMarginUSD: body.addMarginUSD !== undefined ? Number(body.addMarginUSD) : undefined,
         stopType: body.stopType === '2' ? '2' : '1',
+        forceStop: body.forceStop === true,
       });
       const appStatus = tradeBot.getStatus();
       const payload = {
@@ -2584,6 +2619,7 @@ async function startServer() {
         leverage,
         gridNum,
         confirmLive: body.confirmLive === true,
+        forceStop: body.forceStop === true,
       });
 
       const appStatus = tradeBot.getStatus();

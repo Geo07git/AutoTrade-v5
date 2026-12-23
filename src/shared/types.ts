@@ -2009,6 +2009,7 @@ export interface XPerpAttributionRecord {
   cemPreCloseRecommendation?: XPerpCemRecommendation | null;
   cemPreCloseScore?: number | null;
   cemRetrospective?: XPerpCemRetrospectiveQuality;
+  closeTelemetry?: XPerpCloseAuditRecord;
 }
 
 export type XPerpPostMortemVerdict = 'SAVED_PROFIT' | 'EXITED_EARLY' | 'NEUTRAL';
@@ -2042,6 +2043,7 @@ export interface XPerpPostMortemCheck {
   eval1hPrice?: number;
   eval1hMovePct?: number;
   eval1hVerdict?: XPerpPostMortemVerdict;
+  closeTelemetry?: XPerpCloseAuditRecord;
   updatedAt: number;
 }
 
@@ -2366,6 +2368,7 @@ export interface BtcMonitoredBot {
   rawTelemetryPresence?: XPerpRawTelemetryPresence;
   filledSubOrderSummary?: XPerpFilledSubOrderSummary;
   monitoringTelemetry?: XPerpBotMonitoringTelemetry;
+  closeTelemetry?: XPerpCloseAuditRecord;
   cTime: number;
   uTime: number;
   confirmedClosedAt?: number;
@@ -2409,6 +2412,117 @@ export interface XPerpAutoManagementConfig {
   liqGuardMinDistPct: number;
   autoMarginAddStepUSD: number;
   maxAutoMarginAddTotalUSD: number;
+  manualStopProtectionEnabled?: boolean;
+  maxManualStopLossPct?: number;
+  allowForceStop?: boolean;
+}
+
+export type XPerpManualStopDecision = 'ALLOW_STOP' | 'BLOCK_STOP';
+
+export type XPerpManualStopDataStatus = 'VALID' | 'STALE' | 'DATA_UNAVAILABLE';
+
+export interface XPerpManualStopEvaluation {
+  algoId: string;
+  instId: string;
+  direction: BtcMonitoredBotDirection;
+  stopType: '1' | '2';
+  evaluatedAt: number;
+  protectionEnabled: boolean;
+  allowForceStop: boolean;
+  maxManualStopLossPct: number;
+  lossThresholdPct: number;
+  dataStatus: XPerpManualStopDataStatus;
+  decision: XPerpManualStopDecision;
+  blocked: boolean;
+  requiresForceStop: boolean;
+  reason: string;
+  missingFields: string[];
+  warnings: string[];
+  investedMarginUSD: number | null;
+  currentPx: number | null;
+  currentTotalPnlUSD: number | null;
+  currentTotalPnlPct: number | null;
+  gridProfitUSD: number | null;
+  unpairedPnlUSD: number | null;
+  accumulatedFeeUSD: number | null;
+  accumulatedFundingUSD: number | null;
+  inventorySide: 'LONG' | 'SHORT' | 'FLAT' | null;
+  remainingContracts: number | null;
+  remainingNotionalUSD: number | null;
+  bestBidPx: number | null;
+  bestAskPx: number | null;
+  execBookSide: 'BIDS' | 'ASKS' | 'NONE' | null;
+  execVwapPx: number | null;
+  bookLevelsConsumed: number | null;
+  insufficientBookDepth: boolean;
+  bidAskSpreadImpactUSD: number | null;
+  depthSlippageUSD: number | null;
+  totalExecutionSlippageUSD: number | null;
+  liquidatedUnpairedPnlUSD: number | null;
+  takerFeeRate: number | null;
+  estimatedCloseFeeUSD: number | null;
+  estimatedStopPnlUSD: number | null;
+  estimatedStopPnlPct: number | null;
+}
+
+export type XPerpCloseSource =
+  | 'MANUAL_STOP'
+  | 'FORCE_STOP'
+  | 'BREAK_EVEN'
+  | 'PROFIT_LOCK'
+  | 'TRAILING_TP'
+  | 'ADAPTIVE_SL'
+  | 'IA_ASG_EMERGENCY'
+  | 'CEM_CLOSE'
+  | 'COUNTER_SIGNAL'
+  | 'BOT_REVERSE'
+  | 'KILL_SWITCH'
+  | 'ANALYZER_STOP'
+  | 'LEGACY_ENGINE_STOP'
+  | 'OTHER';
+
+export type XPerpCloseProtectionDecision =
+  | 'ALLOW_STOP'
+  | 'BLOCK_STOP'
+  | 'BYPASS_FORCE_STOP'
+  | 'BYPASS_CRITICAL_SAFETY'
+  | 'PROTECTION_OFF';
+
+export interface XPerpCloseAuditRecord {
+  algoId: string;
+  instId: string;
+  direction: BtcMonitoredBotDirection;
+  closeSource: XPerpCloseSource;
+  sourceLabel: string;
+  requestedAt: number;
+  completedAt?: number;
+  investedMarginUSD: number | null;
+  grossPnlUSD: number | null;
+  grossPnlPct: number | null;
+  preCloseDisplayPnlUSD: number | null;
+  preCloseDisplayPnlPct: number | null;
+  estimatedNetPnlUSD: number | null;
+  estimatedNetPnlPct: number | null;
+  estimatedExecPx: number | null;
+  actualExecPx: number | null;
+  estimatedCloseFeeUSD: number | null;
+  accumulatedFeeUSD: number | null;
+  totalEstimatedFeesUSD: number | null;
+  estimatedSlippageUSD: number | null;
+  accumulatedFundingUSD: number | null;
+  finalNetPnlUSD: number | null;
+  finalNetPnlPct: number | null;
+  finalFeeUSD: number | null;
+  finalFundingUSD: number | null;
+  estimationDeltaUSD: number | null;
+  estimationDeltaPct: number | null;
+  protectionDecision: XPerpCloseProtectionDecision;
+  protectionDataStatus: XPerpManualStopDataStatus;
+  protectionReason: string;
+  isCriticalSafetyException: boolean;
+  exceptionJustification?: string;
+  closeSucceeded?: boolean;
+  closeError?: string;
 }
 
 export type XPerpInventoryAction =
@@ -3050,6 +3164,7 @@ export interface BtcSignalsFullStatus {
   cooldownUntilByInstId?: Record<string, number>;
   attributionSummary?: XPerpAttributionSummary;
   attributionRecords?: XPerpAttributionRecord[];
+  recentCloseAuditRecords?: XPerpCloseAuditRecord[];
   telegramConfigured: boolean;
   telegramNotificationsEnabled: boolean;
 }

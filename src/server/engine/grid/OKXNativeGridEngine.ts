@@ -5,6 +5,9 @@ import {
   NativeGridScanDiagnostics,
   OKXNativeGridBot,
   UniverseFilterConfig,
+  XPerpCloseAuditRecord,
+  XPerpCloseSource,
+  XPerpManualStopEvaluation,
 } from '../../../shared/types';
 import { getLiveFeeRates } from '../../../shared/fees';
 import { OKXAdapter } from '../../exchange/OKXAdapter';
@@ -19,6 +22,7 @@ import {
 } from './GridRangeVariants';
 import { NeutralGridAnalyzer } from './NeutralGridAnalyzer';
 import { resolveNativeGridSize } from './nativeGridSizing';
+import type { UnifiedNativeCloseGuard } from './manualStopProtection';
 
 export const DEFAULT_NATIVE_GRID_AUTOPILOT: NativeGridAutopilotConfig = {
   enabled: false,
@@ -86,6 +90,11 @@ export class OKXNativeGridEngine {
     bot?: OKXNativeGridBot;
     error?: string;
   }>;
+  private unifiedCloseGuard?: UnifiedNativeCloseGuard;
+
+  public setUnifiedCloseGuard(guard: UnifiedNativeCloseGuard): void {
+    this.unifiedCloseGuard = guard;
+  }
 
   constructor(
     okxAdapter: OKXAdapter,
@@ -1165,8 +1174,21 @@ export class OKXNativeGridEngine {
   public async stopNativeBot(
     algoId: string,
     stopType?: '1' | '2',
-    reason: string = 'Oprit manual din Terminal'
-  ): Promise<{ success: boolean; bot?: OKXNativeGridBot; error?: string }> {
+    reason: string = 'Oprit manual din Terminal',
+    opts?: {
+      forceStop?: boolean;
+      closeSource?: XPerpCloseSource;
+      isCriticalSafetyException?: boolean;
+      exceptionJustification?: string;
+    }
+  ): Promise<{
+    success: boolean;
+    bot?: OKXNativeGridBot;
+    blocked?: boolean;
+    stopEvaluation?: XPerpManualStopEvaluation;
+    auditRecord?: XPerpCloseAuditRecord;
+    error?: string;
+  }> {
     const bot = this.bots.get(algoId);
     if (!bot) {
       return { success: false, error: `Botul nativ OKX (${algoId}) nu a fost găsit.` };
@@ -1174,6 +1196,42 @@ export class OKXNativeGridEngine {
 
     const effectiveStopType: '1' | '2' = stopType || bot.stopTypeOnRisk || '1';
     const isFallback = bot.algoId.toLowerCase().startsWith('grid');
+
+    let guardEval: XPerpManualStopEvaluation | undefined;
+    let guardAudit: XPerpCloseAuditRecord | undefined;
+    if (!isFallback && this.unifiedCloseGuard) {
+      const guardRes = await this.unifiedCloseGuard({
+        algoId: bot.algoId,
+        instId: bot.instId,
+        direction: bot.direction,
+        closeSource:
+          opts?.closeSource ?? (opts?.forceStop ? 'FORCE_STOP' : 'LEGACY_ENGINE_STOP'),
+        sourceLabel: reason,
+        stopType: effectiveStopType,
+        forceStop: Boolean(opts?.forceStop),
+        isCriticalSafetyException: Boolean(opts?.isCriticalSafetyException),
+        exceptionJustification: opts?.exceptionJustification,
+      });
+      guardEval = guardRes.evaluation;
+      guardAudit = guardRes.auditRecord;
+      if (!guardRes.allowed) {
+        this.journal.logAudit(
+          'RISK_REJECTED',
+          `[Close Guard] Oprire blocată pe botul nativ ${bot.instId} (#${bot.algoId}): ${guardRes.reason || guardRes.evaluation?.reason || 'Protecție pierdere activă'}`
+        );
+        return {
+          success: false,
+          blocked: true,
+          stopEvaluation: guardRes.evaluation,
+          auditRecord: guardRes.auditRecord,
+          error:
+            guardRes.reason ||
+            guardRes.evaluation?.reason ||
+            'Oprirea botului nativ OKX a fost blocată de protecție.',
+        };
+      }
+    }
+
     try {
       let ok = false;
       if (!isFallback) {
@@ -1244,10 +1302,20 @@ export class OKXNativeGridEngine {
         { algoId: bot.algoId, stopType: effectiveStopType, reason, ok, confirmedStopped }
       );
 
-      return { success: true, bot };
+      return {
+        success: true,
+        bot,
+        stopEvaluation: guardEval,
+        auditRecord: guardAudit,
+      };
     } catch (err: any) {
       const errMsg = err?.message || 'Eroare la oprirea botului nativ OKX';
-      return { success: false, error: errMsg };
+      return {
+        success: false,
+        stopEvaluation: guardEval,
+        auditRecord: guardAudit,
+        error: errMsg,
+      };
     }
   }
 
@@ -1255,11 +1323,58 @@ export class OKXNativeGridEngine {
    * Close position for a Native Contract Grid Bot via POST /api/v5/tradingBot/grid/close-position
    */
   public async closeNativeBotPosition(
-    algoId: string
-  ): Promise<{ success: boolean; error?: string }> {
+    algoId: string,
+    opts?: {
+      forceStop?: boolean;
+      closeSource?: XPerpCloseSource;
+      isCriticalSafetyException?: boolean;
+      exceptionJustification?: string;
+    }
+  ): Promise<{
+    success: boolean;
+    blocked?: boolean;
+    stopEvaluation?: XPerpManualStopEvaluation;
+    auditRecord?: XPerpCloseAuditRecord;
+    error?: string;
+  }> {
     const bot = this.bots.get(algoId);
     if (!bot) {
       return { success: false, error: `Botul nativ OKX (${algoId}) nu a fost găsit.` };
+    }
+    const isFallback = bot.algoId.toLowerCase().startsWith('grid');
+    let guardEval: XPerpManualStopEvaluation | undefined;
+    let guardAudit: XPerpCloseAuditRecord | undefined;
+    if (!isFallback && this.unifiedCloseGuard) {
+      const guardRes = await this.unifiedCloseGuard({
+        algoId: bot.algoId,
+        instId: bot.instId,
+        direction: bot.direction,
+        closeSource:
+          opts?.closeSource ?? (opts?.forceStop ? 'FORCE_STOP' : 'LEGACY_ENGINE_STOP'),
+        sourceLabel: 'Închidere poziție bot nativ OKX (close-position)',
+        stopType: '1',
+        forceStop: Boolean(opts?.forceStop),
+        isCriticalSafetyException: Boolean(opts?.isCriticalSafetyException),
+        exceptionJustification: opts?.exceptionJustification,
+      });
+      guardEval = guardRes.evaluation;
+      guardAudit = guardRes.auditRecord;
+      if (!guardRes.allowed) {
+        this.journal.logAudit(
+          'RISK_REJECTED',
+          `[Close Guard] Închidere poziție blocată pe ${bot.instId} (#${bot.algoId}): ${guardRes.reason || guardRes.evaluation?.reason || 'Protecție pierdere activă'}`
+        );
+        return {
+          success: false,
+          blocked: true,
+          stopEvaluation: guardRes.evaluation,
+          auditRecord: guardRes.auditRecord,
+          error:
+            guardRes.reason ||
+            guardRes.evaluation?.reason ||
+            'Închiderea poziției botului nativ OKX a fost blocată de protecție.',
+        };
+      }
     }
     try {
       const ok = await this.okxAdapter.closeNativeContractGridPosition({
@@ -1271,10 +1386,12 @@ export class OKXNativeGridEngine {
         'POSITION_CLOSED',
         `[OKX NATIVE GRID CLOSE POSITION] Poziția aferentă botului nativ ${bot.instId} (algoId: ${bot.algoId}) a fost închisă la piață pe OKX.`
       );
-      return { success: ok };
+      return { success: ok, stopEvaluation: guardEval, auditRecord: guardAudit };
     } catch (err: any) {
       return {
         success: false,
+        stopEvaluation: guardEval,
+        auditRecord: guardAudit,
         error: err?.message || 'Eroare la închiderea poziției botului nativ pe OKX',
       };
     }
@@ -1560,12 +1677,18 @@ export class OKXNativeGridEngine {
       for (const bot of this.getAllBots()) {
         if (bot.state !== 'running' && bot.state !== 'stopping') continue;
 
-        // Emergency LIVE Kill Switch stops all running native bots
+        // Emergency LIVE Kill Switch stops all running native bots (Critical Safety Exception)
         if (killSwitchEngaged && bot.state === 'running') {
           await this.stopNativeBot(
             bot.algoId,
             '1',
-            'Kill Switch de urgență (LIVE) activat în TB5'
+            'Kill Switch de urgență (LIVE) activat în TB5',
+            {
+              closeSource: 'KILL_SWITCH',
+              isCriticalSafetyException: true,
+              exceptionJustification:
+                'Kill Switch global LIVE activat — oprire de siguranță imediată fără blocare.',
+            }
           );
           changed = true;
           continue;

@@ -30,12 +30,19 @@ import {
   XPerpAttributionSummary,
   XPerpBotAutoProtectionState,
   XPerpBotTypeRecommendation,
+  XPerpCloseSource,
   XPerpDirectionOverrideMode,
   XPerpLiveExecutionRecord,
+  XPerpManualStopEvaluation,
   XPerpPortfolioRiskSnapshot,
   XPerpTrailingTpState,
   UpDownScannerReport,
 } from '../../shared/types';
+import type {
+  UnifiedNativeCloseGuard,
+  UnifiedNativeCloseGuardRequest,
+  UnifiedNativeCloseGuardResult,
+} from '../engine/grid/manualStopProtection';
 import { IExecutionAdapter } from '../exchange/IExecutionAdapter';
 import {
   OKXAdapter,
@@ -490,6 +497,10 @@ export class TradeBot {
         const info = this.okxAdapter.getCachedFeeTierInfo();
         return { makerFeeRate: info.makerFeeRate, takerFeeRate: info.takerFeeRate };
       },
+      getOrderBook: (instId: string, depth: number = 100) =>
+        this.okxAdapter.getOrderBook(instId, depth),
+      getContractSpec: (instId: string) =>
+        this.universeManager.getInstrumentLotFilter(instId) || null,
       findTopGainerXPerpCandidate: (opts?: { maxPriceUSDT?: number; excludeBaseAssets?: string[] }) =>
         this.okxAdapter.findTopGainerXPerpCandidate(opts),
       getTradableXPerpScanPool: (opts?: { maxCandidates?: number; minTurnover24hUSDT?: number }) =>
@@ -529,16 +540,38 @@ export class TradeBot {
       }
     };
 
+    const unifiedCloseGuard: UnifiedNativeCloseGuard = (req) =>
+      this.evaluateUnifiedNativeClose(req);
+
     const xPerpStopViaTradeBot = async (
       algoId: string,
       stopType: '1' | '2',
       reason: string,
       instId?: string
-    ): Promise<{ success: boolean; error?: string }> => {
-      const res = await this.stopNativeGridBot(algoId, stopType, reason);
+    ): Promise<{ success: boolean; blocked?: boolean; error?: string }> => {
+      const res: any = await this.stopNativeGridBot(algoId, stopType, reason);
       if (res?.success) return { success: true };
+      if (res?.blocked) {
+        return { success: false, blocked: true, error: res.error };
+      }
       const errTxt = String(res?.error || '');
       if (instId && errTxt.includes('nu a fost găsit')) {
+        if (!algoId.toLowerCase().startsWith('grid')) {
+          const guardRes = await unifiedCloseGuard({
+            algoId,
+            instId,
+            closeSource: 'COUNTER_SIGNAL',
+            sourceLabel: reason,
+            stopType,
+          });
+          if (!guardRes.allowed) {
+            return {
+              success: false,
+              blocked: true,
+              error: guardRes.reason || guardRes.evaluation?.reason || 'Închiderea a fost blocată de protecție.',
+            };
+          }
+        }
         try {
           const stopped = await this.okxAdapter.stopNativeContractGrid({
             algoId,
@@ -655,11 +688,29 @@ export class TradeBot {
       },
     });
 
+    this.nativeGridEngine.setUnifiedCloseGuard(unifiedCloseGuard);
+    this.gridBotAnalyzer.setUnifiedCloseGuard(unifiedCloseGuard);
+
     this.state = 'TRADING';
     this.logAudit(
       'EXCHANGE_CONNECTED',
       `TB5 Neutral Grid System inițializat pe platforma ${appConfig.activePlatform} (${appConfig.executionMode}).`
     );
+  }
+
+  private async evaluateUnifiedNativeClose(
+    req: UnifiedNativeCloseGuardRequest
+  ): Promise<UnifiedNativeCloseGuardResult> {
+    const base = extractBaseSymbolFromXPerp(req.instId);
+    const monitor =
+      base === 'BTC'
+        ? this.btcSignalMonitor
+        : base === 'ETH'
+        ? this.ethSignalMonitor
+        : base === 'ZEC'
+        ? this.zecSignalMonitor
+        : this.topMoverSignalMonitor;
+    return await monitor.evaluateExternalNativeClose(req);
   }
 
   public getResearchCoordinator(): ResearchCoordinator {
@@ -2911,19 +2962,37 @@ export class TradeBot {
     return await this.okxAdapter.probeNativeGridSafeMutation({ endpoint, body });
   }
 
-  public async stopNativeGridBot(algoId: string, stopType?: '1' | '2', reason?: string) {
+  public async stopNativeGridBot(
+    algoId: string,
+    stopType?: '1' | '2',
+    reason?: string,
+    opts?: {
+      forceStop?: boolean;
+      closeSource?: XPerpCloseSource;
+      isCriticalSafetyException?: boolean;
+      exceptionJustification?: string;
+    }
+  ) {
     if (algoId.toLowerCase().startsWith('grid')) {
       await this.stopGridBot(algoId, reason || 'Oprit manual din panoul OKX Native Grid');
     }
-    return await this.nativeGridEngine.stopNativeBot(algoId, stopType, reason);
+    return await this.nativeGridEngine.stopNativeBot(algoId, stopType, reason, opts);
   }
 
-  public async closeNativeGridBotPosition(algoId: string) {
+  public async closeNativeGridBotPosition(
+    algoId: string,
+    opts?: {
+      forceStop?: boolean;
+      closeSource?: XPerpCloseSource;
+      isCriticalSafetyException?: boolean;
+      exceptionJustification?: string;
+    }
+  ) {
     if (algoId.toLowerCase().startsWith('grid')) {
       const stopped = await this.stopGridBot(algoId, 'Close Position din panoul OKX Native Grid');
       return { success: stopped.success, error: stopped.error };
     }
-    return await this.nativeGridEngine.closeNativeBotPosition(algoId);
+    return await this.nativeGridEngine.closeNativeBotPosition(algoId, opts);
   }
 
   public deleteNativeGridBot(algoId: string) {
@@ -3582,7 +3651,7 @@ export class TradeBot {
       config = monitor.getConfig();
       this.logAudit(
         'CONFIG_UPDATED',
-        `[X-PERP AUTO-MGMT] Reguli automatizare post-creare actualizate (autoTrail=${mergedAuto.autoAttachTrailingTp}, breakEven=${mergedAuto.autoBreakEvenLock}, adaptSL=${mergedAuto.autoTightenSlOnRisk}, autoExitIPI=${mergedAuto.autoExitOnCriticalIpi}, autoMargin=${mergedAuto.autoAddMarginOnLiqRisk}).`,
+        `[X-PERP AUTO-MGMT] Reguli automatizare post-creare actualizate (autoTrail=${mergedAuto.autoAttachTrailingTp}, breakEven=${mergedAuto.autoBreakEvenLock}, adaptSL=${mergedAuto.autoTightenSlOnRisk}, autoExitIPI=${mergedAuto.autoExitOnCriticalIpi}, autoMargin=${mergedAuto.autoAddMarginOnLiqRisk}, manualStopGuard=${mergedAuto.manualStopProtectionEnabled} -${mergedAuto.maxManualStopLossPct}%).`,
         { autoManagement: mergedAuto }
       );
     }
@@ -3594,6 +3663,23 @@ export class TradeBot {
     };
   }
 
+  public async previewXPerpManualStop(params: {
+    asset: XPerpAssetKey;
+    algoId: string;
+    stopType?: '1' | '2';
+  }): Promise<{
+    success: boolean;
+    notApplicable?: boolean;
+    evaluation?: XPerpManualStopEvaluation;
+    error?: string;
+  }> {
+    const monitor = this.getSignalMonitor(params.asset);
+    return monitor.previewManualStop({
+      algoId: params.algoId,
+      stopType: params.stopType,
+    });
+  }
+
   public async controlXPerpBot(params: {
     asset: XPerpAssetKey;
     algoId: string;
@@ -3603,7 +3689,15 @@ export class TradeBot {
     slFromRisk?: { maxLossMarginPct: number };
     addMarginUSD?: number;
     stopType?: '1' | '2';
-  }): Promise<{ success: boolean; message?: string; status: BtcSignalsFullStatus; error?: string }> {
+    forceStop?: boolean;
+  }): Promise<{
+    success: boolean;
+    message?: string;
+    status: BtcSignalsFullStatus;
+    error?: string;
+    blocked?: boolean;
+    stopEvaluation?: XPerpManualStopEvaluation;
+  }> {
     const monitor = this.getSignalMonitor(params.asset);
     const res = await monitor.controlActiveBot({
       algoId: params.algoId,
@@ -3613,6 +3707,7 @@ export class TradeBot {
       slFromRisk: params.slFromRisk,
       addMarginUSD: params.addMarginUSD,
       stopType: params.stopType,
+      forceStop: params.forceStop,
     });
     return {
       ...res,
@@ -4131,8 +4226,11 @@ export class TradeBot {
     leverage?: number;
     gridNum?: number;
     confirmLive?: boolean;
+    forceStop?: boolean;
   }): Promise<{
     success: boolean;
+    blocked?: boolean;
+    stopEvaluation?: XPerpManualStopEvaluation;
     stoppedAlgoId?: string;
     bot?: any;
     error?: string;
@@ -4242,37 +4340,52 @@ export class TradeBot {
     let stoppedOk = false;
     let stopError = '';
     if (isManagedLocalBot) {
-      const stopRes = await this.stopNativeGridBot(
+      const stopRes: any = await this.stopNativeGridBot(
         algoId,
         '1',
-        `Inversare sens automatizare → ${params.targetDirection.toUpperCase()}`
+        `Inversare sens automatizare → ${params.targetDirection.toUpperCase()}`,
+        {
+          forceStop: Boolean(params.forceStop),
+          closeSource: 'BOT_REVERSE',
+        }
       ).catch((err: any) => ({
         success: false,
         error: err?.message || 'Eroare la oprirea botului AUTO-LIMIT',
       }));
       stoppedOk = Boolean(stopRes?.success);
       if (!stoppedOk) {
+        if (stopRes?.blocked) {
+          return {
+            success: false,
+            blocked: true,
+            stopEvaluation: stopRes.stopEvaluation,
+            error: stopRes.error || 'Inversarea botului a fost blocată de protecția la închidere.',
+            status: monitor.getFullStatus(),
+          };
+        }
         stopError = (stopRes as any)?.error || 'Oprirea botului AUTO-LIMIT existent a eșuat.';
       }
     } else {
-      try {
-        stoppedOk = await this.okxAdapter.stopNativeContractGrid({
-          algoId: runningBot.algoId,
-          instId: runningBot.instId,
-          stopType: '1',
-          isDemo: false,
-        });
-      } catch (err: any) {
-        stopError = err?.message || 'stop-order-algo failed';
-      }
+      const stopRes = await monitor.controlActiveBot({
+        algoId: runningBot.algoId,
+        action: 'stop',
+        stopType: '1',
+        forceStop: Boolean(params.forceStop),
+        closeSource: 'BOT_REVERSE',
+        sourceLabel: `Inversare sens automatizare → ${params.targetDirection.toUpperCase()}`,
+      });
+      stoppedOk = stopRes.success;
       if (!stoppedOk) {
-        stoppedOk = await this.okxAdapter
-          .closeNativeContractGridPosition({
-            algoId: runningBot.algoId,
-            mktClose: true,
-            isDemo: false,
-          })
-          .catch(() => false);
+        if (stopRes.blocked) {
+          return {
+            success: false,
+            blocked: true,
+            stopEvaluation: stopRes.stopEvaluation,
+            error: stopRes.error || 'Inversarea botului a fost blocată de protecția la închidere.',
+            status: monitor.getFullStatus(),
+          };
+        }
+        stopError = stopRes.error || 'OKX a respins oprirea botului înainte de inversare.';
       }
     }
 
