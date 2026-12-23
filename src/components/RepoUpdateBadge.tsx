@@ -36,6 +36,8 @@ interface RepoUpdateStatusView {
   summary: string;
   checkedAt: number;
   autoCheckEnabled?: boolean;
+  syncLogPath?: string;
+  syncCommandHint?: string;
 }
 
 export interface RepoUpdateBadgeProps {
@@ -168,9 +170,12 @@ export const RepoUpdateBadge: React.FC<RepoUpdateBadgeProps> = ({
       ? 'bg-rose-950/90 text-rose-300 border-rose-500/60'
       : 'bg-black/90 text-emerald-400/85 border-emerald-500/30';
 
+  const syncLogPath = status?.syncLogPath || '%TEMP%\\autotrade-sync.log';
+  const syncCommandHint = status?.syncCommandHint || 'scripts\\sync-repo.ps1 -Restart';
+
   const titleText =
     variant === 'blocked'
-      ? `${status?.blockedReason}\n\nRezolva blocajul si reia. Manual: scripts\\sync-repo.ps1 -Restart`
+      ? `${status?.blockedReason}\n\nRezolva blocajul si reia. Manual: ${syncCommandHint}`
       : variant === 'update'
       ? `${status?.summary}\n\nClick = git pull --ff-only + npm run lint${
           status?.restartRequired
@@ -232,7 +237,7 @@ export const RepoUpdateBadge: React.FC<RepoUpdateBadgeProps> = ({
             '1. npm run lint pe arborele curent\n' +
             '2. repornire automata: copie .data/, shutdown curat, pornire, /api/health\n' +
             '\nDaca lint-ul pica, serverul vechi ramane sus si functional.\n' +
-            'Log: %TEMP%\\autotrade-sync.log'
+            `Log: ${syncLogPath}`
           : `Aduc ${status.behind} commit(uri) de pe origin/${status.branch || 'main'}?\n\n` +
             (commitPreview ? `${commitPreview}\n\n` : '') +
             'Ce se intampla, in ordine:\n' +
@@ -240,7 +245,7 @@ export const RepoUpdateBadge: React.FC<RepoUpdateBadgeProps> = ({
             '2. npm run lint pe codul nou\n' +
             '3. repornire automata: copie .data/, shutdown curat, pornire, /api/health\n' +
             '\nDaca lint-ul pica, serverul vechi ramane sus si functional.\n' +
-            'Log: %TEMP%\\autotrade-sync.log'
+            `Log: ${syncLogPath}`
       );
       if (!confirmed) return;
     }
@@ -277,7 +282,7 @@ export const RepoUpdateBadge: React.FC<RepoUpdateBadgeProps> = ({
       if (!res.ok || !data?.success) {
         syncingRef.current = false;
         setSyncing(false);
-        notify('error', data?.error || 'Sync-ul nu a pornit. Verifica %TEMP%\\autotrade-sync.log.');
+        notify('error', data?.error || `Sync-ul nu a pornit. Verifica ${syncLogPath}.`);
         return;
       }
     } catch (err: any) {
@@ -352,13 +357,13 @@ export const RepoUpdateBadge: React.FC<RepoUpdateBadgeProps> = ({
         'error',
         `Codul de pe disc (${finalStatus.headSha}) NU ruleaza: procesul e tot pe ${
           finalStatus.runningSha || '?'
-        }. Nu a repornit (probabil lint rosu). Vezi %TEMP%\\autotrade-sync.log.`
+        }. Nu a repornit (probabil lint rosu). Vezi ${syncLogPath}.`
       );
       return;
     }
     notify(
       'error',
-      'Sync-ul nu a raportat finalizare in 6 minute. Verifica %TEMP%\\autotrade-sync.log si /api/health.'
+      `Sync-ul nu a raportat finalizare in 6 minute. Verifica ${syncLogPath} si /api/health.`
     );
   };
 
@@ -426,7 +431,7 @@ export const RepoUpdateBadge: React.FC<RepoUpdateBadgeProps> = ({
             type="button"
             disabled={syncing}
             onClick={() => setDismissedKey(updateKey)}
-            title="Ascunde pana la urmatorul commit pe origin (sincronizarea ramane disponibila din scripts\\sync-repo.ps1)"
+            title={`Ascunde pana la urmatorul commit pe origin (sincronizarea ramane disponibila din ${syncCommandHint})`}
             className={`ml-0.5 rounded p-0.5 cursor-pointer disabled:opacity-40 ${
               blocked ? 'hover:bg-rose-900' : 'hover:bg-amber-600'
             }`}

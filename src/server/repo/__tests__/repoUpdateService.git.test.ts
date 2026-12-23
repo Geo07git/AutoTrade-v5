@@ -147,6 +147,37 @@ const main = async (): Promise<void> => {
     eq(runtimeDrift.stale, true, 'runtime drift IS stale: the running process is on older code');
     eq(runtimeDrift.canSync, true, 'and it is actionable without pulling anything');
     eq(runtimeDrift.restartRequired, true, 'the fix is a lint + restart');
+    eq(Boolean(runtimeDrift.syncLogPath), true, 'status includes platform syncLogPath');
+    eq(Boolean(runtimeDrift.syncCommandHint), true, 'status includes platform syncCommandHint');
+
+    if (process.platform !== 'win32') {
+      const shSrc = path.resolve(process.cwd(), 'scripts', 'sync-repo.sh');
+      const tmpLogDir = path.join(root, 'tmp');
+      fs.mkdirSync(tmpLogDir, { recursive: true });
+
+      const seedPkg = path.join(seedDir, 'package.json');
+      write(seedPkg, JSON.stringify({ name: 'tb5-test', private: true }));
+      fs.mkdirSync(path.join(seedDir, 'scripts'), { recursive: true });
+      fs.copyFileSync(shSrc, path.join(seedDir, 'scripts', 'sync-repo.sh'));
+      commitAll(seedDir, 'chore: add sync script');
+      git(seedDir, ['push', 'origin', 'main']);
+
+      const workDir2 = path.join(root, 'work2');
+      git(root, ['clone', remoteDir, workDir2]);
+
+      write(path.join(seedDir, 'README_POSIX.md'), 'posix sync ok\n');
+      commitAll(seedDir, 'docs: posix sync check');
+      git(seedDir, ['push', 'origin', 'main']);
+
+      const syncRes = spawnSync('bash', [path.join(workDir2, 'scripts', 'sync-repo.sh'), '--no-restart'], {
+        cwd: workDir2,
+        encoding: 'utf8',
+        env: { ...process.env, TMPDIR: tmpLogDir },
+      });
+      eq(syncRes.status, 0, `sync-repo.sh --no-restart failed (${syncRes.status}): ${syncRes.stdout}\n${syncRes.stderr}`);
+      eq(fs.existsSync(path.join(tmpLogDir, 'autotrade-sync.log')), true, 'sync-repo.sh writes autotrade-sync.log');
+      eq(fs.existsSync(path.join(workDir2, 'README_POSIX.md')), true, 'sync-repo.sh fast-forwarded new commit');
+    }
 
     console.log('  ok    git plumbing: behind/ahead, incoming files, dirty guard, runtime-aware stale');
   } finally {

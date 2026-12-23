@@ -1,5 +1,6 @@
 import { spawn } from 'child_process';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import {
   deriveRepoUpdateDecision,
@@ -52,6 +53,8 @@ export interface RepoUpdateStatus extends RepoUpdateDecision {
   checking: boolean;
   syncing: boolean;
   autoCheckEnabled: boolean;
+  syncLogPath: string;
+  syncCommandHint: string;
 }
 
 /**
@@ -62,7 +65,22 @@ const SYNC_BACKSTOP_MS = 10 * 60 * 1000;
 const GIT_TIMEOUT_MS = 25_000;
 const MAX_BUFFER = 200_000;
 
+function resolvePlatformSyncHints(): { syncLogPath: string; syncCommandHint: string } {
+  if (process.platform === 'win32') {
+    return {
+      syncLogPath: '%TEMP%\\autotrade-sync.log',
+      syncCommandHint: 'scripts\\sync-repo.ps1 -Restart',
+    };
+  }
+  const tmpDir = (process.env.TMPDIR || os.tmpdir() || '/tmp').replace(/\/+$/, '') || '/tmp';
+  return {
+    syncLogPath: `${tmpDir}/autotrade-sync.log`,
+    syncCommandHint: 'bash scripts/sync-repo.sh --restart',
+  };
+}
+
 function emptyStatus(repoRoot: string, checkIntervalMs: number, checkIntervalNote: string = ''): RepoUpdateStatus {
+  const hints = resolvePlatformSyncHints();
   return {
     ok: false,
     repoRoot,
@@ -88,6 +106,7 @@ function emptyStatus(repoRoot: string, checkIntervalMs: number, checkIntervalNot
     checking: false,
     syncing: false,
     autoCheckEnabled: false,
+    ...hints,
   };
 }
 
@@ -236,6 +255,7 @@ export class RepoUpdateService {
   getStatus(): RepoUpdateStatus {
     return {
       ...this.status,
+      ...resolvePlatformSyncHints(),
       syncing: this.syncing,
       checkIntervalMs: this.intervalMs,
       checkIntervalNote: this.checkIntervalNote,

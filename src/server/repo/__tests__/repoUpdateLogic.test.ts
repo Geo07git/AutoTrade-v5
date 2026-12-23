@@ -240,6 +240,21 @@ test('PowerShell scripts do not shadow reserved automatic variable $args', () =>
   }
 });
 
+test('POSIX sync script exists, uses LF endings, and shares runtime path rules', () => {
+  const shPath = path.resolve(process.cwd(), 'scripts', 'sync-repo.sh');
+  eq(fs.existsSync(shPath), true, 'expected scripts/sync-repo.sh to exist for Linux/Ubuntu VPS');
+  const content = fs.readFileSync(shPath, 'utf8');
+  eq(content.includes('\r'), false, 'scripts/sync-repo.sh must use LF-only line endings (no CRLF)');
+  eq(content.includes('git merge --ff-only'), true, 'must use fast-forward only pull');
+  eq(content.includes('npm run lint'), true, 'must gate restart on npm run lint');
+  eq(content.includes('npm run build'), true, 'must rebuild dist/server.cjs when running in dist mode');
+  eq(
+    content.includes("RUNTIME_PATTERN='^(src/|public/)|^(server\\.ts|vite\\.config\\.ts|index\\.html|electron\\.cjs|package\\.json|package-lock\\.json|tsconfig\\.json|capacitor\\.config\\.ts)$'"),
+    true,
+    'POSIX sync runtime path regex must mirror repoUpdateLogic.ts'
+  );
+});
+
 const run = () => {
   let failed = 0;
   for (const t of registered) {

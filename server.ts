@@ -2840,6 +2840,12 @@ async function startServer() {
   });
 
   app.post('/api/bot/repo/sync', requireControlAuth, async (req, res) => {
+    const isWin = process.platform === 'win32';
+    const syncLogPath = isWin
+      ? path.join(process.env.TEMP || os.tmpdir(), 'autotrade-sync.log')
+      : path.join(process.env.TMPDIR || os.tmpdir(), 'autotrade-sync.log');
+    const displayLogPath = isWin ? '%TEMP%\\autotrade-sync.log' : syncLogPath;
+
     try {
       if (isRestartingServer) {
         return res.status(409).json({ success: false, error: 'Serverul se reporneste deja.' });
@@ -2847,7 +2853,7 @@ async function startServer() {
       if (repoUpdate.isSyncing()) {
         return res.status(409).json({
           success: false,
-          error: 'O sincronizare este deja in curs. Urmareste %TEMP%\\autotrade-sync.log.',
+          error: `O sincronizare este deja in curs. Urmareste ${displayLogPath}.`,
         });
       }
 
@@ -2870,27 +2876,21 @@ async function startServer() {
           status: repoStatus,
         });
       }
-      if (process.platform !== 'win32') {
-        return res.status(501).json({
-          success: false,
-          error:
-            'Sync-ul automat ruleaza doar pe Windows (scripts/sync-repo.ps1). Pe POSIX ruleaza scriptul manual.',
-        });
-      }
 
       const repoRoot = path.resolve(process.cwd());
-      const scriptPath = path.resolve(repoRoot, 'scripts', 'sync-repo.ps1');
+      const scriptRel = isWin ? path.join('scripts', 'sync-repo.ps1') : path.join('scripts', 'sync-repo.sh');
+      const scriptPath = path.resolve(repoRoot, scriptRel);
       if (!scriptPath.startsWith(repoRoot + path.sep) || !fs.existsSync(scriptPath)) {
-        return res.status(404).json({ success: false, error: 'scripts/sync-repo.ps1 nu a fost gasit.' });
+        return res.status(404).json({
+          success: false,
+          error: `${isWin ? 'scripts/sync-repo.ps1' : 'scripts/sync-repo.sh'} nu a fost gasit.`,
+        });
       }
 
       repoUpdate.markSyncing(true);
 
-      // The launch is PROVEN, not assumed. powershell.exe can exit 0 without running anything
-      // (a detached spawn does exactly that), and a click that silently does nothing is the one
-      // failure the badge must never hide. sync-repo.ps1 writes its transcript as its first
-      // action, so a fresh mtime is the evidence that the script actually started.
-      const syncLogPath = path.join(process.env.TEMP || os.tmpdir(), 'autotrade-sync.log');
+      // The launch is PROVEN, not assumed. Both scripts write to autotrade-sync.log as their
+      // first action, so a fresh mtime is the evidence that the script actually started.
       const logMtime = () => {
         try {
           return fs.statSync(syncLogPath).mtimeMs;
@@ -2900,47 +2900,80 @@ async function startServer() {
       };
       const mtimeBefore = logMtime();
 
-      // Detached on purpose: the sync kills this very process during the restart, so the script
-      // must outlive it. sync-repo.ps1 is ff-only, refuses over local edits, guards secrets,
-      // gates on lint, and launches restart-app.ps1 (backup + clean shutdown) itself.
-      //
-      // -ForceRestart when there is nothing to pull: this is the recovery path for "a pull landed
-      // but the restart did not" (lint gate). Without it that state could only be fixed by hand,
-      // while the desk happily reported "up to date".
       try {
-        const child = spawn(
-          'powershell.exe',
-          [
-            '-NoProfile',
-            '-ExecutionPolicy',
-            'Bypass',
-            '-File',
-            scriptPath,
-            '-Restart',
-            ...(repoStatus.behind === 0 ? ['-ForceRestart'] : []),
-            '-Port',
-            String(PORT),
-          ],
-          {
-            cwd: repoRoot,
-            // NOT detached. DETACHED_PROCESS leaves powershell.exe with no console at all and it
-            // exits 0 WITHOUT executing the script (verified: the log never appeared, the pull
-            // never happened). Killing the node process does not kill this child on Windows, so
-            // the sync still outlives the process it is about to restart.
-            stdio: 'ignore',
-            windowsHide: true,
-            shell: false,
-          }
-        );
-        child.on('error', (err: any) => {
-          console.error('[Repo] sync spawn error:', err?.message || err);
-        });
-        child.unref();
+        if (isWin) {
+          const child = spawn(
+            'powershell.exe',
+            [
+              '-NoProfile',
+              '-ExecutionPolicy',
+              'Bypass',
+              '-File',
+              scriptPath,
+              '-Restart',
+              ...(repoStatus.behind === 0 ? ['-ForceRestart'] : []),
+              '-Port',
+              String(PORT),
+            ],
+            {
+              cwd: repoRoot,
+              // NOT detached. DETACHED_PROCESS leaves powershell.exe with no console at all and it
+              // exits 0 WITHOUT executing the script (verified: the log never appeared, the pull
+              // never happened). Killing the node process does not kill this child on Windows, so
+              // the sync still outlives the process it is about to restart.
+              stdio: 'ignore',
+              windowsHide: true,
+              shell: false,
+            }
+          );
+          child.on('error', (err: any) => {
+            console.error('[Repo] sync spawn error:', err?.message || err);
+          });
+          child.unref();
+        } else {
+          const bashBin = fs.existsSync('/bin/bash') ? '/bin/bash' : 'bash';
+          const isRunningDist =
+            process.argv.some((arg) => /dist[\\/]server\.cjs$/i.test(arg)) ||
+            (process.env.NODE_ENV === 'production' &&
+              fs.existsSync(path.join(repoRoot, 'dist', 'server.cjs')));
+          const child = spawn(
+            bashBin,
+            [
+              scriptPath,
+              '--restart',
+              ...(repoStatus.behind === 0 ? ['--force-restart'] : []),
+              '--port',
+              String(PORT),
+            ],
+            {
+              cwd: repoRoot,
+              detached: true,
+              stdio: 'ignore',
+              shell: false,
+              env: {
+                ...process.env,
+                AUTOTRADE_SERVER_PID: String(process.pid),
+                AUTOTRADE_NODE_DIR: path.dirname(process.execPath),
+                AUTOTRADE_ENTRY_MODE: isRunningDist ? 'dist' : 'dev',
+                BOT_CONTROL_TOKEN: CONTROL_TOKEN,
+                ...(process.env.pm_id !== undefined ? { AUTOTRADE_PM2_ID: String(process.env.pm_id) } : {}),
+                ...(process.env.name ? { AUTOTRADE_PM2_APP: String(process.env.name) } : {}),
+                ...(process.env.INVOCATION_ID
+                  ? { AUTOTRADE_SYSTEMD_INVOCATION: String(process.env.INVOCATION_ID) }
+                  : {}),
+              },
+            }
+          );
+          child.on('error', (err: any) => {
+            console.error('[Repo] POSIX sync spawn error:', err?.message || err);
+          });
+          child.unref();
+        }
       } catch (err: any) {
         repoUpdate.markSyncing(false);
         return res.status(500).json({
           success: false,
-          error: `Nu am putut lansa scripts/sync-repo.ps1: ${err?.message || err}`,
+          error: `Nu am putut lansa ${isWin ? 'scripts/sync-repo.ps1' : 'scripts/sync-repo.sh'}: ${err?.message || err}`,
         });
       }
 
@@ -2952,7 +2985,7 @@ async function startServer() {
         return res.status(500).json({
           success: false,
           error:
-            'Scriptul de sync nu a pornit (nu a scris in %TEMP%\\autotrade-sync.log). Nu am lasat sincronizarea in curs; incearca din nou si verifica log-ul.',
+            `Scriptul de sync nu a pornit (nu a scris in ${displayLogPath}). Nu am lasat sincronizarea in curs; incearca din nou si verifica log-ul.`,
         });
       }
 
@@ -2961,22 +2994,14 @@ async function startServer() {
         behind: repoStatus.behind,
         stale: repoStatus.stale,
         restartRequired: repoStatus.restartRequired,
+        syncLogPath: displayLogPath,
         commits: repoStatus.incomingCommits,
         message: repoStatus.stale
-          ? `Codul de pe disc (${repoStatus.headSha}) nu ruleaza (procesul e pornit din ${repoStatus.runningSha}). Rulez lint si repornesc. Log: %TEMP%\\autotrade-sync.log`
+          ? `Codul de pe disc (${repoStatus.headSha}) nu ruleaza (procesul e pornit din ${repoStatus.runningSha}). Rulez lint si repornesc. Log: ${displayLogPath}`
           : repoStatus.restartRequired
-          ? `Se trag ${repoStatus.behind} commit(uri), se ruleaza lint si serverul se reporneste automat. Log: %TEMP%\\autotrade-sync.log`
-          : `Se trag ${repoStatus.behind} commit(uri) si se ruleaza lint. Fara restart (doar fisiere non-runtime). Log: %TEMP%\\autotrade-sync.log`,
+          ? `Se trag ${repoStatus.behind} commit(uri), se ruleaza lint si serverul se reporneste automat. Log: ${displayLogPath}`
+          : `Se trag ${repoStatus.behind} commit(uri) si se ruleaza lint. Fara restart (doar fisiere non-runtime). Log: ${displayLogPath}`,
       });
-
-      // Detached on purpose: the sync kills this very process during the restart, so the script
-      // must outlive it. sync-repo.ps1 is ff-only, refuses over local edits, guards secrets,
-      // gates on lint, and launches restart-app.ps1 (backup + clean shutdown) itself.
-      //
-      // -ForceRestart when there is nothing to pull: this is the recovery path for "a pull landed
-      // but the restart did not" (lint gate). Without it that state could only be fixed by hand,
-      // while the desk happily reported "up to date".
-      // (the launch happens above, before the response, so a silent no-op surfaces as an error)
     } catch (err: any) {
       repoUpdate.markSyncing(false);
       res.status(500).json({ success: false, error: err?.message || 'Eroare la pornirea sincronizarii' });
