@@ -2215,6 +2215,22 @@ async function startServer() {
         if (a.liqGuardMinDistPct !== undefined) cleanAuto.liqGuardMinDistPct = Number(a.liqGuardMinDistPct);
         if (a.autoMarginAddStepUSD !== undefined) cleanAuto.autoMarginAddStepUSD = Number(a.autoMarginAddStepUSD);
         if (a.maxAutoMarginAddTotalUSD !== undefined) cleanAuto.maxAutoMarginAddTotalUSD = Number(a.maxAutoMarginAddTotalUSD);
+        if (typeof a.manualStopProtectionEnabled === 'boolean') {
+          cleanAuto.manualStopProtectionEnabled = a.manualStopProtectionEnabled;
+        }
+        if (a.maxManualStopLossPct !== undefined) {
+          const v = Number(a.maxManualStopLossPct);
+          if (!Number.isFinite(v) || v < 0 || v > 100) {
+            return res.status(400).json({
+              success: false,
+              error: 'Pragul de pierdere maximă la oprire trebuie să fie între 0% și 100%.',
+            });
+          }
+          cleanAuto.maxManualStopLossPct = Number(v.toFixed(2));
+        }
+        if (typeof a.allowForceStop === 'boolean') {
+          cleanAuto.allowForceStop = a.allowForceStop;
+        }
         patch.autoManagement = cleanAuto;
       }
 

@@ -1225,6 +1225,76 @@ test('Counter-Signal blocks unsafe stop; IA-ASG Emergency & Kill Switch bypass w
   }
 });
 
+test('POST /api/bot/btc-signals/config whitelists TB5 Close Guard fields and monitor applies 0.5% threshold', async () => {
+  const serverSource = fs.readFileSync(path.resolve(process.cwd(), 'server.ts'), 'utf8');
+  const routeStart = serverSource.indexOf("app.post('/api/bot/btc-signals/config'");
+  const routeEnd = serverSource.indexOf("app.post('/api/bot/btc-signals/trailing-tp'");
+  ok(routeStart !== -1 && routeEnd > routeStart, 'Found /api/bot/btc-signals/config route in server.ts');
+  const routeSlice = serverSource.slice(routeStart, routeEnd);
+  ok(routeSlice.includes('cleanAuto.manualStopProtectionEnabled'), 'cleanAuto whitelists manualStopProtectionEnabled');
+  ok(routeSlice.includes('cleanAuto.maxManualStopLossPct'), 'cleanAuto whitelists maxManualStopLossPct');
+  ok(routeSlice.includes('cleanAuto.allowForceStop'), 'cleanAuto whitelists allowForceStop');
+  ok(routeSlice.includes('v < 0 || v > 100'), 'server route validates maxManualStopLossPct range 0..100');
+
+  const dir = makeTempDir();
+  try {
+    const okxPort: BtcReadOnlyOkxPort = {
+      hasCredentials: () => false,
+      isCredentialsPermanentlyFailed: () => false,
+      resolveLiveInstrumentId: async () => 'BTC-USD_UM_XPERP-310530',
+      getKlines: async () => [],
+      getTickerPrice: async () => 90000,
+      fetchMarketIntelligenceExtras: async () => ({
+        openInterestUSD: 0,
+        fundingRatePct: 0,
+        nextFundingRatePct: 0,
+        orderBookImbalance: 0,
+        orderBookDepthUSD: 0,
+        spreadBps: 0,
+      }),
+      getNativeContractGridBots: async () => [],
+      getNativeContractGridDetails: async () => null,
+      getNativeContractGridPositions: async () => [],
+      getOrderBook: async () => ({ bids: [[89999, 50]], asks: [[90001, 50]], ts: Date.now() }),
+      getContractSpec: () => ({ ctVal: 1, ctMult: 1, ctType: 'linear' }),
+    };
+
+    const monitor = new BtcXPerpSignalMonitor(okxPort, { asset: 'BTC', dataDir: dir });
+    const updated = monitor.updateConfig({
+      autoManagement: {
+        ...DEFAULT_AUTO_MANAGEMENT_CONFIG,
+        manualStopProtectionEnabled: true,
+        maxManualStopLossPct: 0.5,
+        allowForceStop: false,
+      },
+    });
+    eq(updated.autoManagement?.maxManualStopLossPct, 0.5, 'Monitor persisted maxManualStopLossPct=0.5');
+    eq(updated.autoManagement?.allowForceStop, false, 'Monitor persisted allowForceStop=false');
+
+    const bot = makeValidBot({
+      gridProfitUSD: 0,
+      floatProfitUSD: -0.7,
+      feeUSD: 0,
+      fundingFeeUSD: 0,
+      totalPnlUSD: -0.7,
+      currentPx: 100,
+      exactPosContracts: 0,
+      exactNotionalUSD: 0,
+    });
+    const decision = evaluateManualStopProtection({
+      bot,
+      autoManagement: updated.autoManagement,
+      orderBook: { bids: [[99.9, 100]], asks: [[100.1, 100]], fetchedAt: NOW_MS },
+      nowMs: NOW_MS,
+    });
+    eq(decision.lossThresholdPct, -0.5, 'Decision uses configured -0.5% threshold');
+    eq(decision.decision, 'BLOCK_STOP', 'Blocks -0.7% loss against -0.5% threshold');
+    eq(decision.allowForceStop, false, 'Respects allowForceStop=false');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 async function run() {
   let passed = 0;
   for (const t of tests) {
