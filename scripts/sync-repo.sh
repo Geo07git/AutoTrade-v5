@@ -33,7 +33,7 @@ BRANCH="main"
 PORT="${PORT:-3000}"
 SYSTEMD_SERVICE="${AUTOTRADE_SYSTEMD_SERVICE:-}"
 GIT_TIMEOUT_SEC=120
-LINT_TIMEOUT_SEC=300
+LINT_TIMEOUT_SEC=900
 BUILD_TIMEOUT_SEC=300
 BACKUP_KEEP=10
 
@@ -616,7 +616,7 @@ if [ "$NEEDS_LINT" -eq 1 ] && [ "$SKIP_LINT" -eq 0 ]; then
   write_log ""
   write_log "3. npm run lint (tsc --noEmit)"
   LINT_RAN=1
-  if ! (cd "$REPO_ROOT" && run_with_timeout "$LINT_TIMEOUT_SEC" npm run lint >> "$LOG_PATH" 2>&1); then
+  if ! (cd "$REPO_ROOT" && NODE_OPTIONS="${NODE_OPTIONS:---max-old-space-size=640}" run_with_timeout "$LINT_TIMEOUT_SEC" npm run lint >> "$LOG_PATH" 2>&1); then
     exit_with 1 "Codul nou nu trece tsc (npm run lint). NU repornesc serverul: instanta veche ramane sus si functionala. Verifica ${LOG_PATH}."
   fi
   write_log "   ok"
