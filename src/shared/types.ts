@@ -2489,6 +2489,8 @@ export type XPerpCloseProtectionDecision =
   | 'BYPASS_CRITICAL_SAFETY'
   | 'PROTECTION_OFF';
 
+export type XPerpActualExecPxSource = 'OKX_CLOSE_PX';
+
 export interface XPerpCloseAuditRecord {
   algoId: string;
   instId: string;
@@ -2506,6 +2508,7 @@ export interface XPerpCloseAuditRecord {
   estimatedNetPnlPct: number | null;
   estimatedExecPx: number | null;
   actualExecPx: number | null;
+  actualExecPxSource?: XPerpActualExecPxSource | null;
   estimatedCloseFeeUSD: number | null;
   accumulatedFeeUSD: number | null;
   totalEstimatedFeesUSD: number | null;

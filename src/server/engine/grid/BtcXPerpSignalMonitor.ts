@@ -108,6 +108,7 @@ import type { ContractNotionalSpec } from '../../exchange/OKXAdapter';
 import {
   buildCloseAuditRecord,
   evaluateManualStopProtection,
+  hasVerifiedActualExecPx,
   reconcileCloseAuditWithClosedBot,
   resolveCloseProtectionDecision,
   type ManualStopOrderBookInput,
@@ -4186,12 +4187,38 @@ export class BtcXPerpSignalMonitor {
       activeRecommendation: this.state.activeRecommendation,
       rpiSnapshot: this.state.lastRpiSnapshot || this.state.activeRecommendation?.rpiSnapshot || null,
       activeBots: this.state.activeBots,
-      recentClosedBots: this.state.recentClosedBots,
+      recentClosedBots: this.state.recentClosedBots.map((cb) => {
+        if (!cb?.closeTelemetry || hasVerifiedActualExecPx(cb.closeTelemetry)) return cb;
+        const cleanAudit = { ...cb.closeTelemetry, actualExecPx: null, actualExecPxSource: null };
+        return {
+          ...cb,
+          closeTelemetry: cleanAudit,
+          postMortem: cb.postMortem
+            ? { ...cb.postMortem, closeTelemetry: cleanAudit }
+            : cb.postMortem,
+        };
+      }),
       signalHistory: this.state.signalHistory,
       cooldownUntilByInstId: this.getActiveCooldownMap(),
       attributionSummary: computeAttributionSummary(archive),
-      attributionRecords: archive.slice(0, 100),
-      recentCloseAuditRecords: (this.state.recentCloseAuditRecords || []).slice(0, 50),
+      attributionRecords: archive.slice(0, 100).map((rec) => {
+        if (!rec?.closeTelemetry || hasVerifiedActualExecPx(rec.closeTelemetry)) return rec;
+        const cleanAudit = { ...rec.closeTelemetry, actualExecPx: null, actualExecPxSource: null };
+        return {
+          ...rec,
+          closeTelemetry: cleanAudit,
+          postMortem: rec.postMortem
+            ? { ...rec.postMortem, closeTelemetry: cleanAudit }
+            : rec.postMortem,
+        };
+      }),
+      recentCloseAuditRecords: (this.state.recentCloseAuditRecords || [])
+        .slice(0, 50)
+        .map((rec) =>
+          !rec || hasVerifiedActualExecPx(rec)
+            ? rec
+            : { ...rec, actualExecPx: null, actualExecPxSource: null }
+        ),
       telegramConfigured: this.telegramPort.isConfigured(),
       telegramNotificationsEnabled: this.telegramPort.isNotificationsEnabled(),
     };
@@ -5769,21 +5796,18 @@ export class BtcXPerpSignalMonitor {
       this.state.botCloseTelemetryByAlgoId?.[bot.algoId] ||
       prevArchived?.closeTelemetry ||
       postMortem?.closeTelemetry;
-    const confirmedPrevExecPx =
-      typeof prevArchived?.closeTelemetry?.actualExecPx === 'number' &&
-      Number.isFinite(prevArchived.closeTelemetry.actualExecPx) &&
-      prevArchived.closeTelemetry.actualExecPx > 0
-        ? prevArchived.closeTelemetry.actualExecPx
-        : null;
+    const confirmedPrevExecPx = hasVerifiedActualExecPx(prevArchived?.closeTelemetry)
+      ? prevArchived!.closeTelemetry!.actualExecPx
+      : null;
     const existingCloseTelemetry =
       rawExistingCloseTelemetry &&
-      !(
-        typeof rawExistingCloseTelemetry.actualExecPx === 'number' &&
-        Number.isFinite(rawExistingCloseTelemetry.actualExecPx) &&
-        rawExistingCloseTelemetry.actualExecPx > 0
-      ) &&
+      !hasVerifiedActualExecPx(rawExistingCloseTelemetry) &&
       confirmedPrevExecPx !== null
-        ? { ...rawExistingCloseTelemetry, actualExecPx: confirmedPrevExecPx }
+        ? {
+            ...rawExistingCloseTelemetry,
+            actualExecPx: confirmedPrevExecPx,
+            actualExecPxSource: 'OKX_CLOSE_PX' as const,
+          }
         : rawExistingCloseTelemetry;
     const reconciledCloseTelemetry = existingCloseTelemetry
       ? reconcileCloseAuditWithClosedBot(existingCloseTelemetry, bot)

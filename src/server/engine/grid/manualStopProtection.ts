@@ -1,5 +1,6 @@
 import type {
   BtcMonitoredBot,
+  XPerpActualExecPxSource,
   XPerpAutoManagementConfig,
   XPerpCloseAuditRecord,
   XPerpCloseProtectionDecision,
@@ -685,6 +686,7 @@ export function buildCloseAuditRecord(params: {
     estimatedNetPnlPct: evaluation.estimatedStopPnlPct,
     estimatedExecPx,
     actualExecPx: null,
+    actualExecPxSource: null,
     estimatedCloseFeeUSD: evaluation.estimatedCloseFeeUSD,
     accumulatedFeeUSD: evaluation.accumulatedFeeUSD,
     totalEstimatedFeesUSD,
@@ -706,15 +708,24 @@ export function buildCloseAuditRecord(params: {
   };
 }
 
+export function hasVerifiedActualExecPx(
+  audit?: Pick<XPerpCloseAuditRecord, 'actualExecPx' | 'actualExecPxSource'> | null
+): boolean {
+  return Boolean(
+    audit &&
+      audit.actualExecPxSource === 'OKX_CLOSE_PX' &&
+      typeof audit.actualExecPx === 'number' &&
+      Number.isFinite(audit.actualExecPx) &&
+      audit.actualExecPx > 0
+  );
+}
+
 export function reconcileCloseAuditWithClosedBot(
   audit: XPerpCloseAuditRecord,
   closedBot: BtcMonitoredBot,
   explicitClosePx?: number | null
 ): XPerpCloseAuditRecord {
-  const hasConfirmedAuditExecPx =
-    typeof audit.actualExecPx === 'number' &&
-    Number.isFinite(audit.actualExecPx) &&
-    audit.actualExecPx > 0;
+  const hasConfirmedAuditExecPx = hasVerifiedActualExecPx(audit);
   const hasValidExplicitClosePx =
     typeof explicitClosePx === 'number' &&
     Number.isFinite(explicitClosePx) &&
@@ -724,6 +735,8 @@ export function reconcileCloseAuditWithClosedBot(
     : hasValidExplicitClosePx
     ? explicitClosePx
     : null;
+  const actualExecPxSource: XPerpActualExecPxSource | null =
+    actualExecPx !== null ? 'OKX_CLOSE_PX' : null;
 
   const finalNetPnlUSD = Number.isFinite(closedBot.totalPnlUSD)
     ? round4(closedBot.totalPnlUSD)
@@ -753,6 +766,7 @@ export function reconcileCloseAuditWithClosedBot(
     ...audit,
     completedAt: audit.completedAt ?? (closedBot.confirmedClosedAt || closedBot.uTime || Date.now()),
     actualExecPx,
+    actualExecPxSource,
     finalNetPnlUSD,
     finalNetPnlPct,
     finalFeeUSD,

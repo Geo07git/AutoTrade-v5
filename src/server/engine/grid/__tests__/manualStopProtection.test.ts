@@ -1634,20 +1634,31 @@ test('Bot #4214539138495918080: Break-Even closes at +0.80% (<= +1.00%), actualE
     protectionDecision: 'ALLOW_STOP',
   });
   eq(baseAudit.actualExecPx, null, 'initial buildCloseAuditRecord leaves actualExecPx as null');
+  eq(baseAudit.actualExecPxSource, null, 'initial buildCloseAuditRecord leaves actualExecPxSource as null');
 
   // Reconcile without explicitClosePx while ticker drops to $0.9396 -> actualExecPx MUST remain null
   const closedWithoutFill = { ...botSnap, state: 'stopped' as const, currentPx: 0.9396, totalPnlUSD: 0.105, totalPnlPct: 0.76 };
   const recNull = reconcileCloseAuditWithClosedBot(baseAudit, closedWithoutFill, null);
   eq(recNull.actualExecPx, null, 'missing explicitClosePx keeps actualExecPx=null instead of $0.9396 ticker');
+  eq(recNull.actualExecPxSource, null, 'missing explicitClosePx keeps actualExecPxSource=null');
   eq(recNull.finalNetPnlPct, 0.76, 'still reconciles finalNetPnlPct cleanly');
 
-  // Reconcile with valid explicitClosePx ($0.9537), then later reconcile without it while currentPx=$0.9396 -> keeps $0.9537
+  // Legacy polluted record persisted before fix (actualExecPx=0.9396, missing actualExecPxSource) MUST NOT be preserved
+  const legacyPollutedAudit = { ...baseAudit, actualExecPx: 0.9396 };
+  delete (legacyPollutedAudit as any).actualExecPxSource;
+  const recLegacyStripped = reconcileCloseAuditWithClosedBot(legacyPollutedAudit, closedWithoutFill, null);
+  eq(recLegacyStripped.actualExecPx, null, 'legacy unverified actualExecPx=0.9396 without provenance clears to null');
+  eq(recLegacyStripped.actualExecPxSource, null, 'legacy unverified provenance clears to null');
+
+  // Reconcile with valid explicitClosePx ($0.9537), then later reconcile without it while currentPx=$0.9396 -> keeps $0.9537 with OKX_CLOSE_PX provenance
   const recConfirmed = reconcileCloseAuditWithClosedBot(baseAudit, { ...closedWithoutFill, currentPx: 0.954 }, 0.9537);
   eq(recConfirmed.actualExecPx, 0.9537, 'accepts valid explicitClosePx');
+  eq(recConfirmed.actualExecPxSource, 'OKX_CLOSE_PX', 'tags confirmed explicitClosePx with OKX_CLOSE_PX provenance');
   const recRepeated = reconcileCloseAuditWithClosedBot(recConfirmed, closedWithoutFill);
   eq(recRepeated.actualExecPx, 0.9537, 'repeated reconciliation does not overwrite confirmed actualExecPx with $0.9396');
+  eq(recRepeated.actualExecPxSource, 'OKX_CLOSE_PX', 'preserves OKX_CLOSE_PX provenance');
   const recAttemptOverwrite = reconcileCloseAuditWithClosedBot(recConfirmed, closedWithoutFill, 0.9396);
-  eq(recAttemptOverwrite.actualExecPx, 0.9537, 'previously confirmed actualExecPx is immutable across repeated syncs');
+  eq(recAttemptOverwrite.actualExecPx, 0.9537, 'previously confirmed OKX_CLOSE_PX actualExecPx is immutable across repeated syncs');
 
   // 2. Full BtcXPerpSignalMonitor scenario reproducing Bot #4214539138495918080 (no closePx, adversarial stopPx & ticker drop to $0.9396)
   const dirNoClosePx = makeTempDir();
@@ -1904,6 +1915,90 @@ test('Bot #4214539138495918080: Break-Even closes at +0.80% (<= +1.00%), actualE
       eq(stalePreview.evaluation?.dataStatus, 'STALE', 'monitor uses OKX exchange book.ts to detect STALE order book');
     } finally {
       fs.rmSync(staleMonitorDir, { recursive: true, force: true });
+    }
+
+    // 4. Legacy persisted state (pre-fix .data format with actualExecPx=0.9396 & no actualExecPxSource):
+    //    getFullStatus() never presents unverified 0.9396 and does not mutate disk file; syncMonitoredBots() strips it via reconcileCloseAuditWithClosedBot.
+    const legacyDir = makeTempDir();
+    try {
+      const legacyStatePath = path.join(legacyDir, 'top_mover_xperp_signals.json');
+      const legacyRecord = { ...legacyPollutedAudit };
+      const initialDiskJson = JSON.stringify({
+        activeBots: [],
+        recentClosedBots: [
+          {
+            ...closedWithoutFill,
+            closeTelemetry: legacyRecord,
+            postMortem: {
+              exitPrice: 0.954,
+              exitTime: NOW_MS - 300_000,
+              exitType: 'BREAK_EVEN',
+              eval15mStatus: 'PENDING',
+              eval1hStatus: 'PENDING',
+              updatedAt: NOW_MS - 300_000,
+              closeTelemetry: legacyRecord,
+            },
+          },
+        ],
+        botCloseTelemetryByAlgoId: { '4214539138495918080': legacyRecord },
+        recentCloseAuditRecords: [legacyRecord],
+        attributionArchive: [
+          {
+            algoId: '4214539138495918080',
+            asset: 'TOP_MOVER',
+            instId: 'BTW-USD_UM_XPERP-311024',
+            direction: 'neutral',
+            cTime: NOW_MS - 4_000_000,
+            uTime: NOW_MS - 300_000,
+            holdHours: 1.03,
+            investedMarginUSD: 13.82,
+            totalPnlUSD: 0.105,
+            totalPnlPct: 0.76,
+            gridProfitUSD: 0.46,
+            floatProfitUSD: -0.355,
+            feeUSD: -0.055,
+            fundingFeeUSD: 0,
+            arbitrageNum: 25,
+            closeTelemetry: legacyRecord,
+          },
+        ],
+      });
+      fs.writeFileSync(legacyStatePath, initialDiskJson, 'utf8');
+
+      const legacyMonitor = new BtcXPerpSignalMonitor(
+        {
+          hasCredentials: () => true,
+          isCredentialsPermanentlyFailed: () => false,
+          resolveLiveInstrumentId: async () => 'BTW-USD_UM_XPERP-311024',
+          getKlines: async () => [],
+          getTickerPrice: async () => 0.9396,
+          fetchMarketIntelligenceExtras: async () => ({
+            openInterestUSD: 5_000_000,
+            fundingRatePct: 0.01,
+            nextFundingRatePct: 0.01,
+            orderBookImbalance: 0,
+            orderBookDepthUSD: 50_000,
+            spreadBps: 8,
+          }),
+          getNativeContractGridBots: async () => [],
+          getNativeContractGridDetails: async () => null,
+        },
+        { asset: 'TOP_MOVER', dataDir: legacyDir }
+      );
+
+      // Read-only getFullStatus() immediately strips unverified 0.9396 without rewriting the file on load
+      const statusBeforeSync = legacyMonitor.getFullStatus();
+      eq(statusBeforeSync.recentClosedBots[0]?.closeTelemetry?.actualExecPx, null, 'getFullStatus clears legacy unverified recentClosedBots actualExecPx');
+      eq(statusBeforeSync.attributionRecords?.[0]?.closeTelemetry?.actualExecPx, null, 'getFullStatus clears legacy unverified attributionRecords actualExecPx');
+      eq(statusBeforeSync.recentCloseAuditRecords?.[0]?.actualExecPx, null, 'getFullStatus clears legacy unverified recentCloseAuditRecords actualExecPx');
+      eq(fs.readFileSync(legacyStatePath, 'utf8'), initialDiskJson, 'getFullStatus does not mutate persisted state on disk');
+
+      await legacyMonitor.syncMonitoredBots();
+      const statusAfterSync = legacyMonitor.getFullStatus();
+      eq(statusAfterSync.recentClosedBots[0]?.closeTelemetry?.actualExecPx, null, 'syncMonitoredBots keeps legacy unverified actualExecPx=null');
+      eq(statusAfterSync.attributionRecords?.[0]?.closeTelemetry?.actualExecPx, null, 'syncMonitoredBots keeps attribution closeTelemetry actualExecPx=null');
+    } finally {
+      fs.rmSync(legacyDir, { recursive: true, force: true });
     }
   } finally {
     fs.rmSync(dirNoClosePx, { recursive: true, force: true });
