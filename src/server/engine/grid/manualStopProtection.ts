@@ -32,6 +32,8 @@ export interface EvaluateManualStopInput {
   staleAfterMs?: number;
   bookStaleAfterMs?: number;
   nowMs?: number;
+  volatilityRegime?: 'LOW' | 'NORMAL' | 'HIGH' | 'EXTREME' | string;
+  rpiSharePct?: number | null;
 }
 
 interface BookWalkResult {
@@ -171,6 +173,8 @@ export function evaluateManualStopProtection(
     staleAfterMs = MANUAL_STOP_STALE_DEFAULT_MS,
     bookStaleAfterMs = MANUAL_STOP_BOOK_STALE_DEFAULT_MS,
     nowMs = Date.now(),
+    volatilityRegime,
+    rpiSharePct,
   } = input;
 
   const { protectionEnabled, maxManualStopLossPct, allowForceStop } =
@@ -453,6 +457,25 @@ export function evaluateManualStopProtection(
           );
         }
 
+        const volUpper = String(volatilityRegime || '').toUpperCase();
+        const extraVolBps =
+          volUpper === 'EXTREME' ? 15 : volUpper === 'HIGH' ? 6 : 0;
+        const extraRpiBps =
+          typeof rpiSharePct === 'number' && Number.isFinite(rpiSharePct) && rpiSharePct >= 75
+            ? 8
+            : 0;
+        const extraLatencyFrac = (extraVolBps + extraRpiBps) / 10_000;
+        const extraVolatilitySlippageUSD =
+          extraLatencyFrac > 0 && closeNotionalUSD > 0
+            ? round4(-closeNotionalUSD * extraLatencyFrac)
+            : 0;
+        if (extraVolatilitySlippageUSD < 0) {
+          depthSlippageUSD = round4(depthSlippageUSD + extraVolatilitySlippageUSD);
+          warnings.push(
+            `Buffer suplimentar de execuție aplicat (${extraVolBps + extraRpiBps} bps: vol=${volUpper || 'NORMAL'}${extraRpiBps > 0 ? `, RPI=${rpiSharePct?.toFixed(1)}%` : ''}).`
+          );
+        }
+
         totalExecutionSlippageUSD = round4(bidAskSpreadImpactUSD + depthSlippageUSD);
         liquidatedUnpairedPnlUSD = round4(unpairedPnlUSD + totalExecutionSlippageUSD);
         estimatedCloseFeeUSD = round4(-closeNotionalUSD * validTakerFeeRate);
@@ -462,31 +485,45 @@ export function evaluateManualStopProtection(
     if (
       dataStatus === 'VALID' &&
       liquidatedUnpairedPnlUSD !== null &&
-      estimatedCloseFeeUSD !== null
+      estimatedCloseFeeUSD !== null &&
+      totalExecutionSlippageUSD !== null
     ) {
-      estimatedStopPnlUSD = round4(
-        gridProfitUSD +
-          liquidatedUnpairedPnlUSD +
-          accumulatedFeeUSD +
-          accumulatedFundingUSD +
-          estimatedCloseFeeUSD
-      );
-      estimatedStopPnlPct = round2((estimatedStopPnlUSD / investedMarginUSD) * 100);
-
-      if (
+      const grossPlusUnpairedUSD = gridProfitUSD + unpairedPnlUSD;
+      const separateFeeSumUSD =
+        grossPlusUnpairedUSD + accumulatedFeeUSD + accumulatedFundingUSD;
+      const okxIncludesFeesInComponents =
         currentTotalPnlUSD !== null &&
-        Math.abs(
-          gridProfitUSD +
-            unpairedPnlUSD +
-            accumulatedFeeUSD +
-            accumulatedFundingUSD -
-            currentTotalPnlUSD
-        ) > 0.02
-      ) {
-        warnings.push(
-          'Total PnL raportat de OKX diferă ușor de suma componentelor; evaluarea STOP însumează componentele exacte fără dublare.'
+        Math.abs(grossPlusUnpairedUSD - currentTotalPnlUSD) <= 0.02 &&
+        Math.abs(separateFeeSumUSD - currentTotalPnlUSD) > 0.02 &&
+        Math.abs(grossPlusUnpairedUSD - currentTotalPnlUSD) <
+          Math.abs(separateFeeSumUSD - currentTotalPnlUSD);
+
+      if (okxIncludesFeesInComponents) {
+        estimatedStopPnlUSD = round4(
+          currentTotalPnlUSD + totalExecutionSlippageUSD + estimatedCloseFeeUSD
         );
+        warnings.push(
+          'Total PnL raportat de OKX include deja comisioanele/funding-ul acumulate; estimarea nu le scade dublu.'
+        );
+      } else {
+        estimatedStopPnlUSD = round4(
+          gridProfitUSD +
+            liquidatedUnpairedPnlUSD +
+            accumulatedFeeUSD +
+            accumulatedFundingUSD +
+            estimatedCloseFeeUSD
+        );
+
+        if (
+          currentTotalPnlUSD !== null &&
+          Math.abs(separateFeeSumUSD - currentTotalPnlUSD) > 0.02
+        ) {
+          warnings.push(
+            'Total PnL raportat de OKX diferă ușor de suma componentelor; evaluarea STOP însumează componentele exacte fără dublare.'
+          );
+        }
       }
+      estimatedStopPnlPct = round2((estimatedStopPnlUSD / investedMarginUSD) * 100);
     }
   }
 

@@ -2384,6 +2384,7 @@ export interface XPerpBotAutoProtectionState {
   acceleratedLockActive?: boolean;
   adaptiveSlTightened: boolean;
   adaptiveSlRatioPct?: number;
+  adaptiveSlUnsupported?: boolean;
   criticalIpiConfirmations: number;
   totalAddedMarginUSD: number;
   lastMarginAddAt?: number;

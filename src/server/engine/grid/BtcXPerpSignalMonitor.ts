@@ -294,6 +294,22 @@ export const DIRECTION_ACCELERATED_BIAS = 2.5;
 export const DIRECTION_ACCELERATED_PA_ADX_NET = 1.5;
 export const TELEGRAM_ROUTINE_COOLDOWN_MS = 30 * 60_000;
 
+export function isOkxAmendUnsupportedError(errOrMsg: unknown): boolean {
+  const raw =
+    typeof errOrMsg === 'string'
+      ? errOrMsg
+      : errOrMsg && typeof errOrMsg === 'object' && 'message' in errOrMsg
+      ? String((errOrMsg as any).message || '')
+      : '';
+  if (!raw) return false;
+  const lower = raw.toLowerCase();
+  return (
+    lower.includes('55163') ||
+    lower.includes('current app version') ||
+    lower.includes('update to the latest version')
+  );
+}
+
 export const DEFAULT_AUTO_MANAGEMENT_CONFIG: XPerpAutoManagementConfig = {
   autoAttachTrailingTp: false,
   defaultTrailingInitialTpPct: 5,
@@ -3318,12 +3334,30 @@ export class BtcXPerpSignalMonitor {
     });
   }
 
+  private hasArmedExitProtection(): boolean {
+    const map = this.state.botTrailingTpStates;
+    const auto = sanitizeAutoManagementConfig(this.state.config.autoManagement);
+    return this.state.activeBots.some((bot) => {
+      if (bot.state !== 'running') return false;
+      const t = map?.[bot.algoId];
+      if (t && t.enabled && t.status === 'ARMED') return true;
+      const p = this.state.botAutoProtectStates?.[bot.algoId];
+      if (this.isProfitLockEnabledForBot(p, auto) && p?.breakEvenArmed) return true;
+      return false;
+    });
+  }
+
   private syncTrailingFastTimer(): void {
     const shouldRun = this.isStarted && this.hasActiveTrailingTpWatch();
+    const desiredMs = this.hasArmedExitProtection() ? 3_000 : 6_000;
+    if (shouldRun && this.trailingFastTimer) {
+      // Keep running; interval adapts on next lifecycle restart
+      return;
+    }
     if (shouldRun && !this.trailingFastTimer) {
       this.trailingFastTimer = setInterval(() => {
         void this.runTrailingFastCheck().catch(() => {});
-      }, 6_000);
+      }, desiredMs);
       this.trailingFastTimer.unref?.();
     } else if (!shouldRun && this.trailingFastTimer) {
       clearInterval(this.trailingFastTimer);
@@ -5011,7 +5045,7 @@ export class BtcXPerpSignalMonitor {
           { priceVerified: fallbackInfo.verified }
         );
         closedBot.confirmedClosedAt = Date.now();
-        const explicitClosePx = parseFloat(merged.closePx || merged.avgPx || '') || null;
+        const explicitClosePx = parseFloat(merged.closePx || merged.stopPx || '') || null;
         const storedCloseTelemetry = this.state.botCloseTelemetryByAlgoId?.[closedId];
         if (storedCloseTelemetry) {
           closedBot.closeTelemetry = reconcileCloseAuditWithClosedBot(
@@ -6993,6 +7027,7 @@ export class BtcXPerpSignalMonitor {
       (adv.action === 'PREPARE MANUAL RECENTERING' || adv.action === 'CRITICAL — REVIEW EXIT') &&
       bot.totalPnlPct < 0 &&
       !protect.adaptiveSlTightened &&
+      !protect.adaptiveSlUnsupported &&
       (bot.slMarginPct === undefined || bot.slMarginPct > auto.adaptiveTightSlPct)
     ) {
       const slEval = !bot.algoId.toLowerCase().startsWith('grid')
@@ -7067,13 +7102,19 @@ export class BtcXPerpSignalMonitor {
             `IPI ${adv.ipi} (${adv.action}) · SL redus automat la -${auto.adaptiveTightSlPct}%`;
           await this.telegramPort.sendMessage(msg).catch(() => false);
         } else {
-          const msgErr = `OKX a respins strângerea SL adaptiv la -${auto.adaptiveTightSlPct}%${amendErrMsg ? ` (${amendErrMsg})` : ' (amend-order-algo)'}.`;
+          const is55163 = isOkxAmendUnsupportedError(amendErrMsg);
+          if (is55163) {
+            protect.adaptiveSlUnsupported = true;
+          }
+          const msgErr = is55163
+            ? `OKX nu permite modificarea SL adaptiv prin API pe acest bot (cod 55163) — strângerea SL trebuie făcută manual din OKX.`
+            : `OKX a respins strângerea SL adaptiv la -${auto.adaptiveTightSlPct}%${amendErrMsg ? ` (${amendErrMsg})` : ' (amend-order-algo)'}.`;
           if (protect.lastError !== msgErr) {
             protect.lastError = msgErr;
             this.onAuditEvent?.(
               'GRID_RISK_TRIGGERED',
               `[Auto-Mgmt ${shortAsset}] ${msgErr} (#${bot.algoId}).`,
-              { algoId: bot.algoId, targetSlRatio, error: amendErrMsg || 'rejected' }
+              { algoId: bot.algoId, targetSlRatio, error: amendErrMsg || 'rejected', code: is55163 ? '55163' : undefined }
             );
           }
         }
@@ -7397,6 +7438,8 @@ export class BtcXPerpSignalMonitor {
     const canReuseFreshDetails = Boolean(
       opts?.reuseFreshBot &&
         !cachedWasStale &&
+        cachedObsAt !== null &&
+        nowMs - cachedObsAt <= 2_500 &&
         evalBot.rawTelemetryPresence?.hasTotalPnl &&
         evalBot.currentPx > 0
     );
@@ -7404,15 +7447,46 @@ export class BtcXPerpSignalMonitor {
     let positionSideHint: 'long' | 'short' | 'net' | null =
       evalBot.direction === 'short' ? 'short' : evalBot.direction === 'long' ? 'long' : null;
 
+    const canReuseFreshPositions = Boolean(
+      canReuseFreshDetails &&
+        evalBot.rawTelemetryPresence?.positionsQueried &&
+        !evalBot.rawTelemetryPresence?.positionsErrored &&
+        evalBot.exactPosContracts !== undefined &&
+        evalBot.direction !== 'neutral'
+    );
+
+    const shouldFetchDetails = Boolean(!canReuseFreshDetails && this.okxPort.getNativeContractGridDetails);
+    const shouldFetchPositions = Boolean(!canReuseFreshPositions && this.okxPort.getNativeContractGridPositions);
+    const shouldFetchBook = Boolean(this.okxPort.getOrderBook && evalBot.instId);
+
+    let detErrored = false;
+    let posErrored = false;
+    let orderBookErrored = false;
+    const bookFetchStartedAt = Date.now();
+
+    const [details, posRes, rawBook] = await Promise.all([
+      shouldFetchDetails
+        ? this.okxPort.getNativeContractGridDetails!(bot.algoId, false).catch(() => {
+            detErrored = true;
+            return null;
+          })
+        : Promise.resolve(null),
+      shouldFetchPositions
+        ? this.okxPort.getNativeContractGridPositions!(bot.algoId, false).catch(() => {
+            posErrored = true;
+            return null;
+          })
+        : Promise.resolve(null),
+      shouldFetchBook
+        ? this.okxPort.getOrderBook!(evalBot.instId, 100).catch(() => {
+            orderBookErrored = true;
+            return null;
+          })
+        : Promise.resolve(null),
+    ]);
+
     let tickerChecked = false;
-    if (!canReuseFreshDetails && this.okxPort.getNativeContractGridDetails) {
-      let detErrored = false;
-      const details = await this.okxPort
-        .getNativeContractGridDetails(bot.algoId, false)
-        .catch(() => {
-          detErrored = true;
-          return null;
-        });
+    if (shouldFetchDetails) {
       if (details) {
         const remState = String(details.state || '').toLowerCase();
         if (remState !== 'stopped' && remState !== 'no_close_position') {
@@ -7488,21 +7562,7 @@ export class BtcXPerpSignalMonitor {
       }
     }
 
-    const canReuseFreshPositions = Boolean(
-      canReuseFreshDetails &&
-        evalBot.rawTelemetryPresence?.positionsQueried &&
-        !evalBot.rawTelemetryPresence?.positionsErrored &&
-        evalBot.exactPosContracts !== undefined &&
-        evalBot.direction !== 'neutral'
-    );
-    if (!canReuseFreshPositions && this.okxPort.getNativeContractGridPositions) {
-      let posErrored = false;
-      const posRes = await this.okxPort
-        .getNativeContractGridPositions(bot.algoId, false)
-        .catch(() => {
-          posErrored = true;
-          return null;
-        });
+    if (shouldFetchPositions) {
       if (evalBot.rawTelemetryPresence) {
         evalBot.rawTelemetryPresence.positionsQueried = true;
         evalBot.rawTelemetryPresence.positionsErrored = posErrored;
@@ -7510,24 +7570,56 @@ export class BtcXPerpSignalMonitor {
       if (posErrored || !Array.isArray(posRes)) {
         evalBot.exactPosContracts = undefined;
       } else if (posRes.length > 0) {
-        const row = posRes[0];
-        const posVal = parseFloat(row.pos ?? '');
-        const avgPx = parseFloat(row.avgPx ?? '');
-        const notional = parseFloat(row.notionalUsd ?? '');
-        const rawPosSide = String(row.posSide || '').trim().toLowerCase();
-        if (rawPosSide === 'long' || rawPosSide === 'short' || rawPosSide === 'net') {
-          positionSideHint = rawPosSide;
-        }
-        if (Number.isFinite(posVal)) evalBot.exactPosContracts = posVal;
-        else evalBot.exactPosContracts = undefined;
-        if (Number.isFinite(avgPx) && avgPx > 0) evalBot.exactPosAvgPx = avgPx;
-        if (Number.isFinite(notional) && notional >= 0) {
-          evalBot.exactNotionalUSD = parseFloat(notional.toFixed(4));
-        }
-        const posMarkPx = this.extractRawTickerPrice(row);
-        if (!(evalBot.currentPx > 0) && posMarkPx > 0) {
-          evalBot.currentPx = posMarkPx;
-          if (evalBot.rawTelemetryPresence) evalBot.rawTelemetryPresence.hasPrice = true;
+        const nonZeroRows = posRes.filter((r) => {
+          const pv = parseFloat(r?.pos ?? '');
+          return Number.isFinite(pv) && Math.abs(pv) > 0;
+        });
+        if (nonZeroRows.length === 0) {
+          if (Math.abs(evalBot.floatProfitUSD || 0) <= 0.001) {
+            evalBot.exactPosContracts = 0;
+            evalBot.exactNotionalUSD = 0;
+          } else {
+            evalBot.exactPosContracts = undefined;
+          }
+        } else if (nonZeroRows.length === 1) {
+          const row = nonZeroRows[0];
+          const posVal = parseFloat(row.pos ?? '');
+          const avgPx = parseFloat(row.avgPx ?? '');
+          const notional = parseFloat(row.notionalUsd ?? '');
+          const rawPosSide = String(row.posSide || '').trim().toLowerCase();
+          if (rawPosSide === 'long' || rawPosSide === 'short' || rawPosSide === 'net') {
+            positionSideHint = rawPosSide;
+          }
+          if (Number.isFinite(posVal)) evalBot.exactPosContracts = posVal;
+          else evalBot.exactPosContracts = undefined;
+          if (Number.isFinite(avgPx) && avgPx > 0) evalBot.exactPosAvgPx = avgPx;
+          if (Number.isFinite(notional) && notional >= 0) {
+            evalBot.exactNotionalUSD = parseFloat(notional.toFixed(4));
+          }
+          const posMarkPx = this.extractRawTickerPrice(row);
+          if (!(evalBot.currentPx > 0) && posMarkPx > 0) {
+            evalBot.currentPx = posMarkPx;
+            if (evalBot.rawTelemetryPresence) evalBot.rawTelemetryPresence.hasPrice = true;
+          }
+        } else {
+          // Hedge mode may return separate long and short rows; aggregate signed net contracts
+          let netSigned = 0;
+          let totalNotional = 0;
+          for (const row of nonZeroRows) {
+            const pv = parseFloat(row.pos ?? '0') || 0;
+            const side = String(row.posSide || '').trim().toLowerCase();
+            netSigned += side === 'short' ? -Math.abs(pv) : side === 'long' ? Math.abs(pv) : pv;
+            const nUsd = parseFloat(row.notionalUsd ?? '0');
+            if (Number.isFinite(nUsd) && nUsd >= 0) totalNotional += nUsd;
+            const posMarkPx = this.extractRawTickerPrice(row);
+            if (!(evalBot.currentPx > 0) && posMarkPx > 0) {
+              evalBot.currentPx = posMarkPx;
+              if (evalBot.rawTelemetryPresence) evalBot.rawTelemetryPresence.hasPrice = true;
+            }
+          }
+          evalBot.exactPosContracts = netSigned;
+          evalBot.exactNotionalUSD = parseFloat(totalNotional.toFixed(4));
+          positionSideHint = netSigned > 0 ? 'long' : netSigned < 0 ? 'short' : 'net';
         }
       } else {
         // OKX returns empty array when 0 open contracts exist; guard against contradictory non-zero UPL
@@ -7549,20 +7641,12 @@ export class BtcXPerpSignalMonitor {
     }
 
     let orderBook: ManualStopOrderBookInput | null = null;
-    let orderBookErrored = false;
-    if (this.okxPort.getOrderBook && evalBot.instId) {
-      const fetchedAt = Date.now();
-      const rawBook = await this.okxPort.getOrderBook(evalBot.instId, 100).catch(() => {
-        orderBookErrored = true;
-        return null;
-      });
-      if (rawBook && !orderBookErrored) {
-        orderBook = {
-          bids: Array.isArray(rawBook.bids) ? rawBook.bids : [],
-          asks: Array.isArray(rawBook.asks) ? rawBook.asks : [],
-          fetchedAt: rawBook.ts && rawBook.ts > 1_000_000_000_000 ? rawBook.ts : fetchedAt,
-        };
-      }
+    if (rawBook && !orderBookErrored) {
+      orderBook = {
+        bids: Array.isArray(rawBook.bids) ? rawBook.bids : [],
+        asks: Array.isArray(rawBook.asks) ? rawBook.asks : [],
+        fetchedAt: rawBook.ts && rawBook.ts > 1_000_000_000_000 ? rawBook.ts : bookFetchStartedAt,
+      };
     }
 
     if ((!evalBot.rawTelemetryPresence?.hasPrice || !(evalBot.currentPx > 0)) && orderBook && !orderBookErrored) {
@@ -7593,6 +7677,18 @@ export class BtcXPerpSignalMonitor {
     const takerFeeRate =
       feeRates?.takerFeeRate ?? this.trailingControlPort?.getTakerFeeRate?.() ?? null;
     const contractSpec = this.okxPort.getContractSpec?.(evalBot.instId) ?? null;
+    const entryCtx = evalBot.entryContext ?? this.state.botEntryContexts?.[bot.algoId];
+    const activeRecMatch =
+      this.state.activeRecommendation?.instId === evalBot.instId
+        ? this.state.activeRecommendation
+        : null;
+    const volatilityRegime =
+      entryCtx?.volatilityRegime ?? activeRecMatch?.volatilityRegime?.regime;
+    const rpiSharePct =
+      entryCtx?.rpiSharePct ??
+      (activeRecMatch?.rpiSnapshot?.dataState === 'VALID'
+        ? activeRecMatch.rpiSnapshot.rpiSharePct
+        : null);
 
     return evaluateManualStopProtection({
       bot: evalBot,
@@ -7605,6 +7701,8 @@ export class BtcXPerpSignalMonitor {
       stopType,
       isFreshTelemetry: detailsSucceeded ? true : !cachedWasStale,
       nowMs: Date.now(),
+      volatilityRegime,
+      rpiSharePct,
     });
   }
 
@@ -7841,16 +7939,23 @@ export class BtcXPerpSignalMonitor {
       if (payload.tpRatio === undefined && payload.slRatio === undefined) {
         return { success: false, error: 'Specifică TP% sau SL% valid (> 0).' };
       }
+      let amendErrMsg = '';
       const ok = await this.trailingControlPort.amendNativeContractGrid(payload).catch((err: any) => {
+        amendErrMsg = err?.message || 'OKX reject';
         this.onAuditEvent?.(
           'GRID_RISK_TRIGGERED',
-          `[Control ${shortAsset}] Eșec amend TP/SL pe #${algoId}: ${err?.message || 'OKX reject'}`,
-          { algoId, payload, error: err?.message }
+          `[Control ${shortAsset}] Eșec amend TP/SL pe #${algoId}: ${amendErrMsg}`,
+          { algoId, payload, error: amendErrMsg }
         );
         return false;
       });
       if (!ok) {
-        return { success: false, error: 'OKX a respins modificarea TP/SL prin amend-order-algo.' };
+        return {
+          success: false,
+          error: isOkxAmendUnsupportedError(amendErrMsg)
+            ? `OKX nu permite modificarea TP/SL prin API pe acest bot (${bot.direction}, cod 55163). Modifică TP/SL direct din OKX.`
+            : `OKX a respins modificarea TP/SL prin amend-order-algo.${amendErrMsg ? ` (${amendErrMsg})` : ''}`,
+        };
       }
       if (appliedMaxLossRiskPct !== undefined) {
         if (!this.state.botRiskLimitStates || typeof this.state.botRiskLimitStates !== 'object') {
@@ -8250,6 +8355,25 @@ export class BtcXPerpSignalMonitor {
     if (!this.trailingControlPort || bot.state !== 'running') return;
     if (this.inFlightTrailingActions.has(bot.algoId)) return;
 
+    const hasInitialOkxTp =
+      (bot.tpMarginPct !== undefined && bot.tpMarginPct > 0) ||
+      (bot.tpTriggerPx !== undefined && bot.tpTriggerPx > 0);
+    if (!hasInitialOkxTp) {
+      // Botul nu are TP configurat pe OKX (TP —): OKX nu poate închide prematur înainte de Trailing TP.
+      entry.reserveTpAmendFailed = false;
+      if (
+        entry.lastError &&
+        (isOkxAmendUnsupportedError(entry.lastError) ||
+          entry.lastError.includes('TP rezervă') ||
+          entry.lastError.includes('TP inițial'))
+      ) {
+        entry.lastError = undefined;
+      }
+      entry.lastUpdatedAt = Date.now();
+      bot.trailingTp = { ...entry };
+      return;
+    }
+
     const currentOkxTpPct = bot.tpMarginPct ?? 0;
     if (currentOkxTpPct >= entry.reserveTpPct - 0.05) {
       entry.reserveTpAmended = true;
@@ -8281,7 +8405,11 @@ export class BtcXPerpSignalMonitor {
       }
     } catch (err: any) {
       entry.reserveTpAmendFailed = true;
-      entry.lastError = `Amend TP rezervă eșuat (${err?.message || 'eroare OKX'}) — rămâne la TP inițial.`;
+      if (isOkxAmendUnsupportedError(err)) {
+        entry.lastError = `OKX nu suportă modificarea TP rezervă prin API pe acest bot (cod 55163) — botul rămâne la TP inițial${currentOkxTpPct > 0 ? ` +${currentOkxTpPct}%` : ''} pe OKX (Trailing TP TB5 activ local).`;
+      } else {
+        entry.lastError = `Amend TP rezervă eșuat (${err?.message || 'eroare OKX'}) — rămâne la TP inițial.`;
+      }
     } finally {
       this.inFlightTrailingActions.delete(bot.algoId);
       entry.lastUpdatedAt = Date.now();
@@ -8303,6 +8431,30 @@ export class BtcXPerpSignalMonitor {
     if (bot.state !== 'running') {
       bot.trailingTp = { ...entry };
       return;
+    }
+
+    const hasInitialOkxTp =
+      (bot.tpMarginPct !== undefined && bot.tpMarginPct > 0) ||
+      (bot.tpTriggerPx !== undefined && bot.tpTriggerPx > 0);
+    if (entry.reserveTpAmendFailed && !hasInitialOkxTp) {
+      // Auto-vindecare stare persistată: dacă botul nu are TP pe OKX, mesajul 55163/TP inițial era fals-pozitiv.
+      entry.reserveTpAmendFailed = false;
+      if (
+        entry.lastError &&
+        (isOkxAmendUnsupportedError(entry.lastError) ||
+          entry.lastError.includes('TP rezervă') ||
+          entry.lastError.includes('TP inițial'))
+      ) {
+        entry.lastError = undefined;
+      }
+    } else if (
+      entry.reserveTpAmendFailed &&
+      entry.lastError &&
+      isOkxAmendUnsupportedError(entry.lastError) &&
+      entry.lastError.includes('current app version')
+    ) {
+      const okxTp = bot.tpMarginPct ?? 0;
+      entry.lastError = `OKX nu suportă modificarea TP rezervă prin API pe acest bot (cod 55163) — botul rămâne la TP inițial${okxTp > 0 ? ` +${okxTp}%` : ''} pe OKX (Trailing TP TB5 activ local).`;
     }
 
     if (!freshTelemetry) {
@@ -8353,8 +8505,23 @@ export class BtcXPerpSignalMonitor {
       }
 
       const floor = entry.floorPnlPct ?? parseFloat((entry.peakPnlPct - entry.pullbackPp).toFixed(2));
-      if (netPct <= floor) {
-        await this.executeTrailingTpClose(bot, entry, netPct, floor);
+      let tpEval: XPerpManualStopEvaluation | null = null;
+      let effectiveNetPct = netPct;
+      if (
+        !bot.algoId.toLowerCase().startsWith('grid') &&
+        netPct <= floor + 5.0 &&
+        Boolean(this.okxPort.getOrderBook) &&
+        !this.inFlightTrailingActions.has(bot.algoId) &&
+        (!entry.lastActionAt || now - entry.lastActionAt >= 10_000)
+      ) {
+        tpEval = await this.evaluateManualStopForBot(bot, '1', { reuseFreshBot: true });
+        if (tpEval.dataStatus === 'VALID' && tpEval.estimatedStopPnlPct !== null) {
+          effectiveNetPct = Math.min(netPct, tpEval.estimatedStopPnlPct);
+        }
+      }
+
+      if (effectiveNetPct <= floor) {
+        await this.executeTrailingTpClose(bot, entry, effectiveNetPct, floor, tpEval);
       }
       bot.trailingTp = { ...entry };
       return;
@@ -8367,7 +8534,8 @@ export class BtcXPerpSignalMonitor {
     bot: BtcMonitoredBot,
     entry: XPerpTrailingTpState,
     netPct: number,
-    floor: number
+    floor: number,
+    precomputedEvaluation?: XPerpManualStopEvaluation | null
   ): Promise<void> {
     if (!this.trailingControlPort) return;
     if (this.inFlightTrailingActions.has(bot.algoId)) return;
@@ -8395,7 +8563,8 @@ export class BtcXPerpSignalMonitor {
         closeSource: 'TRAILING_TP',
         sourceLabel: `Trailing TP declanșat (Peak ${peakStr} · Prag +${floor.toFixed(2)}%)`,
         stopType: '1',
-        reuseFreshBot: true,
+        reuseFreshBot: Boolean(precomputedEvaluation),
+        precomputedEvaluation,
       });
 
       if (closeRes.ok) {

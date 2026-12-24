@@ -2728,7 +2728,12 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                                         </strong>
                                       </>
                                     )}
-                                  {t.lastError && <div className="text-rose-300">⚠ {t.lastError}</div>}
+                                  {t.lastError && (
+                                    <div className={t.reserveTpAmendFailed ? 'text-amber-300/90' : 'text-rose-300'}>
+                                      {t.reserveTpAmendFailed ? 'ℹ ' : '⚠ '}
+                                      {t.lastError}
+                                    </div>
+                                  )}
                                 </div>
                               )}
                             </div>

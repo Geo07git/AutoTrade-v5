@@ -1420,6 +1420,179 @@ test('Trailing TP & Close Guard succeed when OKX grid details omit last/markPx (
   }
 });
 
+test('OKX totalPnl fee-dedup, EXTREME+RPI slippage cushion, multi-row hedge pos, and proactive realizable Trailing TP trigger', async () => {
+  const dir = makeTempDir();
+  try {
+    // 1. Direct evaluator check: OKX totalPnl == gridProfit + floatProfit (already includes fees) must NOT subtract accumulated fees twice
+    const okxFeeIncludedBot = makeValidBot({
+      direction: 'neutral',
+      investedMarginUSD: 13.87,
+      gridProfitUSD: 1.41,
+      floatProfitUSD: -1.0965, // sum = +0.3135 (+2.26%)
+      totalPnlUSD: 0.3135,      // matches grid + float (+2.26%)
+      feeUSD: -0.118,
+      fundingFeeUSD: 0.014,
+      currentPx: 0.9521,
+      exactPosContracts: -39,
+      exactNotionalUSD: 37.13,
+    });
+    const evalClean = evaluateManualStopProtection({
+      bot: okxFeeIncludedBot,
+      autoManagement: { manualStopProtectionEnabled: true, maxManualStopLossPct: 0.5 },
+      orderBook: {
+        bids: [[0.9519, 100]],
+        asks: [[0.9533, 100]],
+        fetchedAt: NOW_MS - 100,
+      },
+      takerFeeRate: 0.0005,
+      contractSpec: { ctVal: 1, ctMult: 1, ctType: 'linear' },
+      positionSideHint: 'short',
+      nowMs: NOW_MS,
+    });
+    // Expect ~ +0.3135 - 0.0186 (fee) - 0.0468 (slippage) = +0.2481 (+1.79%), NOT double-subtracting -0.104 fee/funding
+    ok(
+      evalClean.estimatedStopPnlPct !== null && evalClean.estimatedStopPnlPct > 1.4,
+      `Does not double-count accumulated fees when OKX totalPnl equals grid+float (got ${evalClean.estimatedStopPnlPct}%)`
+    );
+
+    // EXTREME volatility + 90.78% RPI adds conservative execution cushion (23 bps on ~$37.18 = ~-$0.0855 extra)
+    const evalVolatile = evaluateManualStopProtection({
+      bot: okxFeeIncludedBot,
+      autoManagement: { manualStopProtectionEnabled: true, maxManualStopLossPct: 0.5 },
+      orderBook: {
+        bids: [[0.9519, 100]],
+        asks: [[0.9533, 100]],
+        fetchedAt: NOW_MS - 100,
+      },
+      takerFeeRate: 0.0005,
+      contractSpec: { ctVal: 1, ctMult: 1, ctType: 'linear' },
+      positionSideHint: 'short',
+      nowMs: NOW_MS,
+      volatilityRegime: 'EXTREME',
+      rpiSharePct: 90.78,
+    });
+    ok(
+      (evalVolatile.totalExecutionSlippageUSD ?? 0) < (evalClean.totalExecutionSlippageUSD ?? 0) - 0.05,
+      'EXTREME volatility + high RPI increases conservative execution slippage estimate'
+    );
+
+    // 2. BtcXPerpSignalMonitor: multi-row hedge positions (row 0 = 0 long, row 1 = 39 short) + proactive realizable Trailing TP
+    let totalPnlUSD = 0.90; // +6.49% -> arms Trailing TP
+    let floatProfitUSD = -0.51;
+    let botState: 'running' | 'stopped' = 'running';
+    let askPx = 0.9533;
+    const stopCalls: string[] = [];
+
+    const makeNeutralRaw = () => ({
+      algoId: '7005000000000000001',
+      instId: 'BTW-USD_UM_XPERP-311024',
+      direction: 'neutral',
+      state: botState,
+      last: '0.9521',
+      minPx: '0.88',
+      maxPx: '1.02',
+      gridNum: '36',
+      lever: '10',
+      actualLever: '2.7',
+      investment: '13.87',
+      investmentCcy: 'USDC',
+      liqPx: '1.15',
+      tpRatio: '0.50',
+      slRatio: '0.15',
+      totalPnl: String(totalPnlUSD),
+      gridProfit: '1.41',
+      floatProfit: String(floatProfitUSD),
+      fee: '-0.118',
+      fundingFee: '0.014',
+      arbitrageNum: '91',
+      cTime: String(Date.now() - 6_000_000),
+      uTime: String(Date.now()),
+    });
+
+    const monitor = new BtcXPerpSignalMonitor(
+      {
+        hasCredentials: () => true,
+        isCredentialsPermanentlyFailed: () => false,
+        resolveLiveInstrumentId: async () => 'BTW-USD_UM_XPERP-311024',
+        getKlines: async () => [],
+        getTickerPrice: async () => 0.9521,
+        fetchMarketIntelligenceExtras: async () => ({
+          openInterestUSD: 10_000_000,
+          fundingRatePct: 0.01,
+          nextFundingRatePct: 0.01,
+          orderBookImbalance: 0,
+          orderBookDepthUSD: 100_000,
+          spreadBps: 15,
+        }),
+        getNativeContractGridBots: async (mode) =>
+          mode === 'pending' ? (botState === 'running' ? [makeNeutralRaw()] : []) : [],
+        getNativeContractGridDetails: async () => makeNeutralRaw(),
+        getNativeContractGridPositions: async () => [
+          { pos: '0', avgPx: '0', notionalUsd: '0', posSide: 'long' },
+          { pos: '39', avgPx: '0.93', notionalUsd: '37.13', posSide: 'short' },
+        ],
+        getOrderBook: async () => ({
+          bids: [[0.9519, 50]],
+          asks: [[askPx, 50]],
+          ts: Date.now(),
+        }),
+        getContractSpec: () => ({ ctVal: 1, ctMult: 1, ctType: 'linear' }),
+      },
+      {
+        asset: 'TOP_MOVER',
+        dataDir: dir,
+        trailingControlPort: {
+          amendNativeContractGrid: async () => true,
+          stopNativeContractGrid: async (p) => {
+            stopCalls.push(p.algoId);
+            botState = 'stopped';
+            return true;
+          },
+          closeNativeContractGridPosition: async () => true,
+          getTakerFeeRate: () => 0.0005,
+        },
+      }
+    );
+
+    monitor.updateConfig({
+      trackedAlgoIds: ['7005000000000000001'],
+      autoManagement: {
+        ...DEFAULT_AUTO_MANAGEMENT_CONFIG,
+        autoAttachTrailingTp: false,
+        autoBreakEvenLock: false,
+        manualStopProtectionEnabled: true,
+        maxManualStopLossPct: 0.5,
+      },
+    });
+
+    await monitor.syncMonitoredBots();
+    await monitor.configureBotTrailingTp({
+      algoId: '7005000000000000001',
+      enabled: true,
+      initialTpPct: 5.0,
+      pullbackPp: 0.75,
+      reserveTpPct: 25,
+    });
+    const armed = await monitor.syncMonitoredBots();
+    eq(armed.activeBots[0].trailingTp?.status, 'ARMED', 'Trailing TP armed near +6.3%');
+    const floor = armed.activeBots[0].trailingTp!.floorPnlPct!;
+
+    // Hedge position row 1 (short 39 contracts) must be detected cleanly in preview
+    const preview = await monitor.previewManualStop({ algoId: '7005000000000000001' });
+    eq(preview.evaluation?.inventorySide, 'SHORT', 'selects non-zero hedge row 1 (SHORT)');
+    eq(preview.evaluation?.remainingContracts, 39, 'reads exact 39 contracts from hedge row 1');
+
+    // Display netPct stays just ABOVE floor (+0.10pp above), while wider Ask book pushes realizable Bid/Ask PnL <= floor -> proactive close!
+    totalPnlUSD = Number((((floor + 0.30) / 100) * 13.87).toFixed(4));
+    floatProfitUSD = Number((totalPnlUSD - 1.41).toFixed(4));
+    askPx = 0.9555; // wider Ask slippage drops realizable stop PnL below floor
+    await monitor.syncMonitoredBots();
+    eq(stopCalls.length, 1, 'Trailing TP closes proactively when realizable Bid/Ask PnL drops <= floor');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 async function run() {
   let passed = 0;
   for (const t of tests) {

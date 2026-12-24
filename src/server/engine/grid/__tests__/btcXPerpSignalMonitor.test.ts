@@ -6639,6 +6639,179 @@ test('Counter-signal stop (Point 9): OFF by default; when ON stops opposite bot,
   }
 });
 
+test('neutral bots without OKX TP skip reserve-TP amend & self-heal stale 55163 errors; bots with OKX TP handle 55163 cleanly', async () => {
+  const dir = makeTempDir();
+  try {
+    let amendCalls = 0;
+    let botNoTpPnl = '0.02';
+    let botWithTpPnl = '0.05';
+    let stopCalls = 0;
+
+    const rawNoTp = () => ({
+      algoId: '4214539138495918080',
+      instId: 'BTW-USD_UM_XPERP-311024',
+      direction: 'neutral',
+      state: 'running',
+      last: '0.9831',
+      minPx: '0.9000',
+      maxPx: '1.0600',
+      gridNum: '32',
+      lever: '10',
+      actualLever: '2.0',
+      investment: '13.82',
+      investmentCcy: 'USDC',
+      liqPx: '0.7522',
+      // No tpRatio / tpTriggerPx configured on OKX (TP —)
+      totalPnl: botNoTpPnl,
+      pnlRatio: String(Number(botNoTpPnl) / 13.82),
+      gridProfit: '0.02',
+      floatProfit: String(Number(botNoTpPnl) - 0.02),
+      fee: '0',
+      fundingFee: '0',
+      arbitrageNum: '1',
+      cTime: String(Date.now() - 600_000),
+      uTime: String(Date.now()),
+    });
+
+    const rawWithTp = () => ({
+      algoId: '4214539138495918081',
+      instId: 'BTW-USD_UM_XPERP-311024',
+      direction: 'neutral',
+      state: 'running',
+      last: '0.9831',
+      minPx: '0.9000',
+      maxPx: '1.0600',
+      gridNum: '32',
+      lever: '10',
+      actualLever: '2.0',
+      investment: '20',
+      investmentCcy: 'USDC',
+      liqPx: '0.7522',
+      tpRatio: '0.05',
+      totalPnl: botWithTpPnl,
+      pnlRatio: String(Number(botWithTpPnl) / 20),
+      gridProfit: '0.05',
+      floatProfit: String(Number(botWithTpPnl) - 0.05),
+      fee: '0',
+      fundingFee: '0',
+      arbitrageNum: '2',
+      cTime: String(Date.now() - 600_000),
+      uTime: String(Date.now()),
+    });
+
+    const okxPort: BtcReadOnlyOkxPort = {
+      hasCredentials: () => true,
+      isCredentialsPermanentlyFailed: () => false,
+      resolveLiveInstrumentId: async () => 'BTW-USD_UM_XPERP-311024',
+      getKlines: async () => [],
+      getTickerPrice: async () => 0.9831,
+      fetchMarketIntelligenceExtras: async () => null,
+      getNativeContractGridBots: async (mode) => (mode === 'pending' ? [rawNoTp(), rawWithTp()] : []),
+      getNativeContractGridDetails: async (id) =>
+        id === '4214539138495918080' ? rawNoTp() : rawWithTp(),
+      getNativeContractGridPositions: async () => [
+        { pos: '1', avgPx: '0.9831', notionalUsd: '9.83', posSide: 'long' },
+      ],
+      getOrderBook: async () => ({
+        bids: [[0.983, 100]],
+        asks: [[0.9832, 100]],
+        ts: Date.now(),
+      }),
+    };
+
+    const controlPort: XPerpTrailingControlPort = {
+      amendNativeContractGrid: async () => {
+        amendCalls += 1;
+        throw new Error(
+          'OKX API Error [1]: Unknown error (sCode 55163: This feature isn’t supported in your current app version. Update to the latest version and try again.)'
+        );
+      },
+      stopNativeContractGrid: async () => {
+        stopCalls += 1;
+        return true;
+      },
+      closeNativeContractGridPosition: async () => true,
+      getTakerFeeRate: () => 0.0005,
+    };
+
+    const monitor = new BtcXPerpSignalMonitor(okxPort, {
+      asset: 'TOP_MOVER',
+      dataDir: dir,
+      trailingControlPort: controlPort,
+    });
+    monitor.updateConfig({
+      topMoverSelection: 'SCANNER',
+      selectedTopMoverInstId: 'BTW-USD_UM_XPERP-311024',
+    });
+
+    await monitor.syncMonitoredBots();
+
+    // 1) Neutral bot with NO OKX TP: must NOT call amend-order-algo at all
+    const resNoTp = await monitor.configureBotTrailingTp({
+      algoId: '4214539138495918080',
+      enabled: true,
+      initialTpPct: 7.5,
+      pullbackPp: 1,
+    });
+    eq(resNoTp.success, true, 'enables Trailing TP on neutral bot without OKX TP');
+    eq(amendCalls, 0, 'skips OKX amend-order-algo completely when bot has no OKX TP');
+    eq(resNoTp.trailingTp?.reserveTpAmendFailed, false, 'does not flag reserveTpAmendFailed when no OKX TP exists');
+    eq(resNoTp.trailingTp?.lastError, undefined, 'produces zero error banners when no OKX TP exists');
+
+    // Seed stale persisted 55163 error (like VPS state from before fix) -> next sync auto-heals it
+    (monitor as any).state.botTrailingTpStates['4214539138495918080'].reserveTpAmendFailed = true;
+    (monitor as any).state.botTrailingTpStates['4214539138495918080'].lastError =
+      'Amend TP rezervă eșuat (OKX API Error [1]: Unknown error (sCode 55163: This feature isn’t supported in your current app version. Update to the latest version and try again.)) — rămâne la TP inițial.';
+    const sHealed = await monitor.syncMonitoredBots();
+    const healedNoTp = sHealed.activeBots.find((b) => b.algoId === '4214539138495918080');
+    eq(healedNoTp?.trailingTp?.reserveTpAmendFailed, false, 'auto-heals stale reserveTpAmendFailed when bot has no OKX TP');
+    eq(healedNoTp?.trailingTp?.lastError, undefined, 'clears stale 55163 error banner on next sync');
+    eq(amendCalls, 0, 'still does not call amend-order-algo after healing');
+
+    // 2) Neutral bot WITH OKX TP (+5%): attempts amend once, catches sCode 55163 gracefully, never retries
+    const resWithTp = await monitor.configureBotTrailingTp({
+      algoId: '4214539138495918081',
+      enabled: true,
+      initialTpPct: 5,
+      pullbackPp: 1,
+    });
+    eq(resWithTp.success, true, 'keeps Trailing TP active despite OKX 55163');
+    eq(amendCalls, 1, 'calls amend-order-algo once when OKX bot actually has initial TP < reserve');
+    eq(resWithTp.trailingTp?.reserveTpAmendFailed, true, 'marks reserveTpAmendFailed=true so it will not spam OKX');
+    ok(
+      Boolean(
+        resWithTp.trailingTp?.lastError &&
+          resWithTp.trailingTp.lastError.includes('55163') &&
+          resWithTp.trailingTp.lastError.includes('TP inițial +5%') &&
+          !resWithTp.trailingTp.lastError.includes('Update to the latest version')
+      ),
+      `formats clean Romanian 55163 info message (got: ${resWithTp.trailingTp?.lastError})`
+    );
+
+    // Subsequent syncs do NOT retry amend-order-algo and still arm/close Trailing TP locally
+    botWithTpPnl = '1.2'; // +6% > +5% initial TP -> ARMED
+    await monitor.syncMonitoredBots();
+    eq(amendCalls, 1, 'does not retry amend-order-algo after 55163');
+    const armedBot = monitor.getFullStatus().activeBots.find((b) => b.algoId === '4214539138495918081');
+    eq(armedBot?.trailingTp?.status, 'ARMED', 'Trailing TP arms locally even after 55163');
+
+    // Manual amend_tp_sl also returns clear Romanian 55163 message
+    const ctrlRes = await monitor.controlActiveBot({
+      algoId: '4214539138495918081',
+      action: 'amend_tp_sl',
+      tpMarginPct: 12,
+    });
+    eq(ctrlRes.success, false, 'manual amend_tp_sl reports failure cleanly');
+    ok(
+      Boolean(ctrlRes.error?.includes('55163') && ctrlRes.error?.includes('OKX')),
+      `manual amend_tp_sl explains 55163 cleanly (got: ${ctrlRes.error})`
+    );
+    eq(stopCalls, 0, 'did not unintentionally stop bots');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

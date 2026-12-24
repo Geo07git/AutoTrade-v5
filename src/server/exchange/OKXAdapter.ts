@@ -3901,6 +3901,16 @@ export class OKXAdapter implements IExecutionAdapter {
       params.isDemo
     );
     const item = res?.data?.[0];
+    if (
+      res?.code === '0' &&
+      (item?.sCode === '55163' ||
+        (typeof item?.sMsg === 'string' &&
+          item.sMsg.toLowerCase().includes('current app version')))
+    ) {
+      throw new Error(
+        `OKX API Error [${res.code}]: ${res.msg || 'Unsupported'} (sCode ${item.sCode || '55163'}: ${item.sMsg || 'not supported in current app version'})`
+      );
+    }
     return res?.code === '0' && (!item?.sCode || item.sCode === '0');
   }
 
