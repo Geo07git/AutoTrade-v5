@@ -1295,6 +1295,131 @@ test('POST /api/bot/btc-signals/config whitelists TB5 Close Guard fields and mon
   }
 });
 
+test('Trailing TP & Close Guard succeed when OKX grid details omit last/markPx (relying on getTickerPrice or orderBook mid-price)', async () => {
+  const dir = makeTempDir();
+  try {
+    let totalPnlUSD = 0.42; // +3.0% on 14 USDC margin
+    let floatProfitUSD = 0.05;
+    let botState: 'running' | 'stopped' = 'running';
+    let tickerAvailable = true;
+    const stopCalls: string[] = [];
+
+    // Real OKX orders-algo-pending / orders-algo-details frequently omit last/markPx/idxPx
+    const makeRawWithoutLast = () => ({
+      algoId: '7004000000000000001',
+      instId: 'ZEC-USD_UM_XPERP-310530',
+      direction: 'long',
+      state: botState,
+      last: '',
+      minPx: '90',
+      maxPx: '110',
+      gridNum: '20',
+      lever: '5',
+      actualLever: '2.0',
+      investment: '14',
+      investmentCcy: 'USDC',
+      liqPx: '70',
+      tpRatio: '0.50',
+      slRatio: '0.15',
+      totalPnl: String(totalPnlUSD),
+      gridProfit: '0.45',
+      floatProfit: String(floatProfitUSD),
+      fee: '-0.08',
+      fundingFee: '0.00',
+      arbitrageNum: '26',
+      cTime: String(Date.now() - 3_600_000),
+      uTime: String(Date.now()),
+    });
+
+    const monitor = new BtcXPerpSignalMonitor(
+      {
+        hasCredentials: () => true,
+        isCredentialsPermanentlyFailed: () => false,
+        resolveLiveInstrumentId: async () => 'ZEC-USD_UM_XPERP-310530',
+        getKlines: async () => [],
+        getTickerPrice: async () => (tickerAvailable ? 100 : null),
+        fetchMarketIntelligenceExtras: async () => ({
+          openInterestUSD: 50_000_000,
+          fundingRatePct: 0.01,
+          nextFundingRatePct: 0.01,
+          orderBookImbalance: 0,
+          orderBookDepthUSD: 500_000,
+          spreadBps: 2,
+        }),
+        getNativeContractGridBots: async (mode) =>
+          mode === 'pending' ? (botState === 'running' ? [makeRawWithoutLast()] : []) : [],
+        getNativeContractGridDetails: async () => makeRawWithoutLast(),
+        getNativeContractGridPositions: async () => [
+          { pos: '0.2', avgPx: '100', notionalUsd: '20', posSide: 'long' },
+        ],
+        getOrderBook: async () => ({
+          bids: [[99.95, 50]],
+          asks: [[100.05, 50]],
+          ts: Date.now(),
+        }),
+        getContractSpec: () => ({ ctVal: 1, ctMult: 1, ctType: 'linear' }),
+      },
+      {
+        asset: 'ZEC',
+        dataDir: dir,
+        trailingControlPort: {
+          amendNativeContractGrid: async () => true,
+          stopNativeContractGrid: async (p) => {
+            stopCalls.push(p.algoId);
+            botState = 'stopped';
+            return true;
+          },
+          closeNativeContractGridPosition: async () => true,
+          getTakerFeeRate: () => 0.001,
+        },
+      }
+    );
+
+    monitor.updateConfig({
+      autoManagement: {
+        ...DEFAULT_AUTO_MANAGEMENT_CONFIG,
+        autoAttachTrailingTp: false,
+        autoBreakEvenLock: false,
+        manualStopProtectionEnabled: true,
+        maxManualStopLossPct: 0.5,
+      },
+    });
+
+    // 1. Sync gets price from getTickerPrice -> rawTelemetryPresence.hasPrice must be true
+    const s1 = await monitor.syncMonitoredBots();
+    eq(s1.activeBots.length, 1, 'bot synced cleanly');
+    eq(s1.activeBots[0].currentPx, 100, 'fallback ticker price populated currentPx');
+    eq(s1.activeBots[0].rawTelemetryPresence?.hasPrice, true, 'rawTelemetryPresence.hasPrice=true when fallback ticker price succeeded');
+
+    // 2. Even if getTickerPrice fails transiently (e.g. VPS rate limit), live orderBook mid-price resolves preview cleanly
+    tickerAvailable = false;
+    const previewRes = await monitor.previewManualStop({ algoId: '7004000000000000001' });
+    eq(previewRes.success, true, 'previewManualStop succeeds');
+    eq(previewRes.evaluation?.dataStatus, 'VALID', 'derives live currentPx from valid orderBook when ticker transiently unavailable');
+    eq(previewRes.evaluation?.blocked, false, 'does not block valid profitable stop with DATA_UNAVAILABLE');
+
+    // 3. Trailing TP arms at +3.0% and closes cleanly on pullback to +1.7% instead of looping DATA_UNAVAILABLE
+    tickerAvailable = true;
+    await monitor.configureBotTrailingTp({
+      algoId: '7004000000000000001',
+      enabled: true,
+      initialTpPct: 1.0,
+      pullbackPp: 0.75,
+      reserveTpPct: 25,
+    });
+    const sArm = await monitor.syncMonitoredBots();
+    eq(sArm.activeBots[0].trailingTp?.status, 'ARMED', 'Trailing TP armed');
+
+    totalPnlUSD = 0.28; // +2.0% gross -> net after exit cost drops <= floor
+    floatProfitUSD = -0.09;
+    await monitor.syncMonitoredBots();
+    eq(stopCalls.length, 1, 'Trailing TP executes close instead of blocking with DATA_UNAVAILABLE: lipsesc preț curent instrument');
+    eq(botState, 'stopped', 'Bot stopped cleanly on OKX');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 async function run() {
   let passed = 0;
   for (const t of tests) {

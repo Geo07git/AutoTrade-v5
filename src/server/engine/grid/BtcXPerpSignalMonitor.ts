@@ -4405,6 +4405,7 @@ export class BtcXPerpSignalMonitor {
       detailsErrored?: boolean;
       syncErrored?: boolean;
       syncErrorMessage?: string;
+      priceVerified?: boolean;
     }
   ): BtcMonitoredBot {
     const rawTelemetryPresence = buildRawTelemetryPresence({
@@ -4459,6 +4460,12 @@ export class BtcXPerpSignalMonitor {
         : undefined;
     const rawPx = this.extractRawTickerPrice(raw);
     const currentPx = rawPx > 0 ? rawPx : (fallbackPrice > 0 ? fallbackPrice : 0);
+    if (
+      currentPx > 0 &&
+      (rawPx > 0 || telemetryMeta?.priceVerified !== false)
+    ) {
+      rawTelemetryPresence.hasPrice = true;
+    }
     const openPx = parseFloat(raw.openPx || raw.runPx || raw.triggerPx || '0') || undefined;
     const liqPx = parseFloat(raw.liqPx || '0') || undefined;
 
@@ -4857,32 +4864,38 @@ export class BtcXPerpSignalMonitor {
       if (instId && this.state.currentPrice > 0) {
         perSyncPriceCache.set(instId, this.state.currentPrice);
       }
-      const getFallbackPriceForInst = async (rowInstId?: string, algoId?: string): Promise<number> => {
+      const getFallbackPriceForInst = async (
+        rowInstId?: string,
+        algoId?: string
+      ): Promise<{ price: number; verified: boolean }> => {
         const cleanInst = String(rowInstId || '').trim();
-        if (!cleanInst) return 0;
+        if (!cleanInst) return { price: 0, verified: false };
         if (cleanInst === instId && this.state.currentPrice > 0) {
-          return this.state.currentPrice;
+          return { price: this.state.currentPrice, verified: true };
         }
         if (perSyncPriceCache.has(cleanInst)) {
-          return perSyncPriceCache.get(cleanInst)!;
+          return { price: perSyncPriceCache.get(cleanInst)!, verified: true };
         }
         const fetched = await this.okxPort.getTickerPrice(cleanInst).catch(() => null);
         if (fetched && fetched > 0) {
           perSyncPriceCache.set(cleanInst, fetched);
-          return fetched;
+          return { price: fetched, verified: true };
         }
         const candMatch = this.resolveSameInstrumentFallbackPrice(cleanInst);
         if (candMatch > 0) {
           perSyncPriceCache.set(cleanInst, candMatch);
-          return candMatch;
+          return { price: candMatch, verified: true };
         }
         if (algoId) {
           const prev = prevActiveByAlgoId.get(algoId);
           if (prev && prev.instId === cleanInst && prev.currentPx > 0) {
-            return prev.currentPx;
+            return {
+              price: prev.currentPx,
+              verified: Boolean(prev.rawTelemetryPresence?.hasPrice),
+            };
           }
         }
-        return 0;
+        return { price: 0, verified: false };
       };
 
       const activeBots: BtcMonitoredBot[] = [];
@@ -4903,11 +4916,12 @@ export class BtcXPerpSignalMonitor {
         if (this.assetSpec.asset === 'TOP_MOVER' && botInst) {
           this.okxPort.registerRpiSymbols?.([botInst]);
         }
-        const fallbackPx = await getFallbackPriceForInst(botInst, algoId);
-        const mapped = this.mapRawBot(merged, fallbackPx, {
+        const fallbackInfo = await getFallbackPriceForInst(botInst, algoId);
+        const mapped = this.mapRawBot(merged, fallbackInfo.price, {
           observedAt: Date.now(),
           detailsFetched: Boolean(details),
           detailsErrored,
+          priceVerified: fallbackInfo.verified,
         });
         if (mapped.state === 'running' || mapped.state === 'stopping') {
           activeBots.push(mapped);
@@ -4939,11 +4953,12 @@ export class BtcXPerpSignalMonitor {
         if (this.assetSpec.asset === 'TOP_MOVER' && botInst) {
           this.okxPort.registerRpiSymbols?.([botInst]);
         }
-        const fallbackPx = await getFallbackPriceForInst(botInst, trackedId);
-        const mapped = this.mapRawBot(details, fallbackPx, {
+        const fallbackInfo = await getFallbackPriceForInst(botInst, trackedId);
+        const mapped = this.mapRawBot(details, fallbackInfo.price, {
           observedAt: Date.now(),
           detailsFetched: true,
           detailsErrored: false,
+          priceVerified: fallbackInfo.verified,
         });
         if (mapped.state === 'running' || mapped.state === 'stopping') {
           activeBots.push(mapped);
@@ -4989,10 +5004,11 @@ export class BtcXPerpSignalMonitor {
           continue;
         }
 
-        const fallbackPx = await getFallbackPriceForInst(merged.instId, closedId);
+        const fallbackInfo = await getFallbackPriceForInst(merged.instId, closedId);
         const closedBot = this.mapRawBot(
           { ...merged, state: remState === 'no_close_position' ? 'no_close_position' : 'stopped' },
-          fallbackPx
+          fallbackInfo.price,
+          { priceVerified: fallbackInfo.verified }
         );
         closedBot.confirmedClosedAt = Date.now();
         const explicitClosePx = parseFloat(merged.closePx || merged.avgPx || '') || null;
@@ -6712,14 +6728,24 @@ export class BtcXPerpSignalMonitor {
         const mergedDet = this.mergeRawAndDetails({ instId: bot.instId }, details);
         const detInst = String(mergedDet.instId || bot.instId || '');
         let fallbackPx = this.resolveSameInstrumentFallbackPrice(detInst, bot.currentPx);
+        let tickerPriceVerified = this.resolveSameInstrumentFallbackPrice(detInst) > 0;
         if (this.extractRawTickerPrice(mergedDet) <= 0 && detInst) {
           const tickerPx = await this.okxPort.getTickerPrice(detInst).catch(() => null);
           if (tickerPx && tickerPx > 0) {
             fallbackPx = tickerPx;
+            tickerPriceVerified = true;
           }
         }
-        const refreshed = this.mapRawBot(mergedDet, fallbackPx);
+        const refreshed = this.mapRawBot(mergedDet, fallbackPx, {
+          observedAt: Date.now(),
+          detailsFetched: true,
+          detailsErrored: false,
+          priceVerified: tickerPriceVerified || Boolean(bot.rawTelemetryPresence?.hasPrice),
+        });
         bot.currentPx = refreshed.currentPx || bot.currentPx;
+        if (refreshed.rawTelemetryPresence) {
+          bot.rawTelemetryPresence = refreshed.rawTelemetryPresence;
+        }
         if (refreshed.bandPositionPct !== null) {
           bot.bandPositionPct = refreshed.bandPositionPct;
         }
@@ -6877,6 +6903,9 @@ export class BtcXPerpSignalMonitor {
 
         if ((justArmedBe && effectiveNetPct > nextFloor) || effectiveNetPct > nextFloor) {
           protect.profitLockFloorConfirmations = 0;
+          if (protect.lastError?.includes('STOP normal BLOCAT') || protect.lastError?.includes('Close Guard')) {
+            protect.lastError = undefined;
+          }
         } else {
           const reqConfs = protect.acceleratedLockActive
             ? 1
@@ -7375,6 +7404,7 @@ export class BtcXPerpSignalMonitor {
     let positionSideHint: 'long' | 'short' | 'net' | null =
       evalBot.direction === 'short' ? 'short' : evalBot.direction === 'long' ? 'long' : null;
 
+    let tickerChecked = false;
     if (!canReuseFreshDetails && this.okxPort.getNativeContractGridDetails) {
       let detErrored = false;
       const details = await this.okxPort
@@ -7389,15 +7419,21 @@ export class BtcXPerpSignalMonitor {
           const mergedDet = this.mergeRawAndDetails({ instId: bot.instId }, details);
           const detInst = String(mergedDet.instId || bot.instId || '');
           let fallbackPx = this.resolveSameInstrumentFallbackPrice(detInst, bot.currentPx);
+          let priceVerified = this.resolveSameInstrumentFallbackPrice(detInst) > 0;
           if (this.extractRawTickerPrice(mergedDet) <= 0 && detInst) {
+            tickerChecked = true;
             const tickerPx = await this.okxPort.getTickerPrice(detInst).catch(() => null);
-            if (tickerPx && tickerPx > 0) fallbackPx = tickerPx;
+            if (tickerPx && tickerPx > 0) {
+              fallbackPx = tickerPx;
+              priceVerified = true;
+            }
           }
           const refreshTs = Date.now();
           const refreshed = this.mapRawBot(mergedDet, fallbackPx, {
             observedAt: refreshTs,
             detailsFetched: true,
             detailsErrored: false,
+            priceVerified: priceVerified || Boolean(bot.rawTelemetryPresence?.hasPrice),
           });
           refreshed.exactPosContracts = bot.exactPosContracts;
           refreshed.exactPosAvgPx = bot.exactPosAvgPx;
@@ -7504,6 +7540,14 @@ export class BtcXPerpSignalMonitor {
       }
     }
 
+    if ((!evalBot.rawTelemetryPresence?.hasPrice || !(evalBot.currentPx > 0)) && !tickerChecked && evalBot.instId) {
+      const liveTickerPx = await this.okxPort.getTickerPrice(evalBot.instId).catch(() => null);
+      if (liveTickerPx && liveTickerPx > 0) {
+        evalBot.currentPx = liveTickerPx;
+        if (evalBot.rawTelemetryPresence) evalBot.rawTelemetryPresence.hasPrice = true;
+      }
+    }
+
     let orderBook: ManualStopOrderBookInput | null = null;
     let orderBookErrored = false;
     if (this.okxPort.getOrderBook && evalBot.instId) {
@@ -7518,6 +7562,29 @@ export class BtcXPerpSignalMonitor {
           asks: Array.isArray(rawBook.asks) ? rawBook.asks : [],
           fetchedAt: rawBook.ts && rawBook.ts > 1_000_000_000_000 ? rawBook.ts : fetchedAt,
         };
+      }
+    }
+
+    if ((!evalBot.rawTelemetryPresence?.hasPrice || !(evalBot.currentPx > 0)) && orderBook && !orderBookErrored) {
+      let bestBid = 0;
+      for (const row of orderBook.bids) {
+        const px = Array.isArray(row) ? Number(row[0]) : NaN;
+        const sz = Array.isArray(row) ? Number(row[1]) : NaN;
+        if (Number.isFinite(px) && px > 0 && Number.isFinite(sz) && sz > 0 && px > bestBid) {
+          bestBid = px;
+        }
+      }
+      let bestAsk = Number.POSITIVE_INFINITY;
+      for (const row of orderBook.asks) {
+        const px = Array.isArray(row) ? Number(row[0]) : NaN;
+        const sz = Array.isArray(row) ? Number(row[1]) : NaN;
+        if (Number.isFinite(px) && px > 0 && Number.isFinite(sz) && sz > 0 && px < bestAsk) {
+          bestAsk = px;
+        }
+      }
+      if (bestBid > 0 && Number.isFinite(bestAsk) && bestAsk > 0 && bestBid <= bestAsk) {
+        evalBot.currentPx = Number(((bestBid + bestAsk) / 2).toFixed(8));
+        if (evalBot.rawTelemetryPresence) evalBot.rawTelemetryPresence.hasPrice = true;
       }
     }
 
@@ -8421,14 +8488,17 @@ export class BtcXPerpSignalMonitor {
         const mergedDet = this.mergeRawAndDetails({ instId: cachedBot.instId }, details);
         const botInst = String(mergedDet.instId || cachedBot.instId || '');
         let fallbackPx = this.resolveSameInstrumentFallbackPrice(botInst, cachedBot.currentPx);
+        let fastPriceVerified = this.resolveSameInstrumentFallbackPrice(botInst) > 0;
         if (this.extractRawTickerPrice(mergedDet) <= 0 && botInst) {
           if (fastPriceCache.has(botInst)) {
             fallbackPx = fastPriceCache.get(botInst)!;
+            fastPriceVerified = true;
           } else {
             const tickerPx = await this.okxPort.getTickerPrice(botInst).catch(() => null);
             if (tickerPx && tickerPx > 0) {
               fastPriceCache.set(botInst, tickerPx);
               fallbackPx = tickerPx;
+              fastPriceVerified = true;
             }
           }
         }
@@ -8436,6 +8506,7 @@ export class BtcXPerpSignalMonitor {
           observedAt: Date.now(),
           detailsFetched: true,
           detailsErrored: false,
+          priceVerified: fastPriceVerified || Boolean(cachedBot.rawTelemetryPresence?.hasPrice),
         });
         if (refreshed.state === 'stopped' || refreshed.state === 'no_close_position') {
           sawClosure = true;

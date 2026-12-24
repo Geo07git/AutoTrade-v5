@@ -205,12 +205,18 @@ export function buildRawTelemetryPresence(params: {
     const n = Number(val);
     return Number.isFinite(n);
   };
+  const isPositiveField = (val: unknown): boolean => {
+    if (val === undefined || val === null || val === '') return false;
+    const n = Number(val);
+    return Number.isFinite(n) && n > 0;
+  };
 
   const hasRawPrice =
-    isFiniteField(raw?.last) ||
-    isFiniteField(raw?.markPx) ||
-    isFiniteField(raw?.idxPx) ||
-    isFiniteField(raw?.px);
+    isPositiveField(raw?.last) ||
+    isPositiveField(raw?.curPx) ||
+    isPositiveField(raw?.markPx) ||
+    isPositiveField(raw?.idxPx) ||
+    isPositiveField(raw?.px);
 
   return {
     observedAt,
