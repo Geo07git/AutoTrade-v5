@@ -2458,13 +2458,13 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                       <td className="py-2.5 px-2 text-right align-top font-mono whitespace-nowrap">
                         <div className={`font-black ${bot.totalPnlUSD >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
                           {bot.totalPnlUSD >= 0 ? '+' : ''}
-                          {bot.totalPnlUSD.toFixed(2)} ({bot.totalPnlPct >= 0 ? '+' : ''}
+                          {bot.totalPnlUSD.toFixed(4)} ({bot.totalPnlPct >= 0 ? '+' : ''}
                           {bot.totalPnlPct.toFixed(2)}%)
                         </div>
                         <div className="text-[12px] font-bold text-[#040404] bg-[#f5f50d] underline">
                           G:{bot.gridProfitUSD >= 0 ? '+' : ''}
-                          {bot.gridProfitUSD.toFixed(2)} · U:{bot.floatProfitUSD >= 0 ? '+' : ''}
-                          {bot.floatProfitUSD.toFixed(2)} · {bot.arbitrageNum}arb
+                          {bot.gridProfitUSD.toFixed(4)} · U:{bot.floatProfitUSD >= 0 ? '+' : ''}
+                          {bot.floatProfitUSD.toFixed(4)} · {bot.arbitrageNum}arb
                         </div>
                         {(bot.unitEconomics?.isStagnant || bot.withdrawAdvisory?.status === 'RECOMMENDED') && (
                           <div className="text-[10px] font-bold">
