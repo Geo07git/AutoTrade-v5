@@ -3,9 +3,11 @@ import os from 'os';
 import path from 'path';
 import type { BtcMonitoredBot, XPerpAutoManagementConfig } from '../../../../shared/types';
 import {
+  buildCloseAuditRecord,
   evaluateManualStopProtection,
   MANUAL_STOP_BOOK_STALE_DEFAULT_MS,
   MANUAL_STOP_STALE_DEFAULT_MS,
+  reconcileCloseAuditWithClosedBot,
   resolveManualStopConfig,
 } from '../manualStopProtection';
 import {
@@ -14,6 +16,7 @@ import {
   type BtcReadOnlyOkxPort,
   type XPerpTrailingControlPort,
 } from '../BtcXPerpSignalMonitor';
+import { OKXAdapter } from '../../../exchange/OKXAdapter';
 import { OKXNativeGridEngine } from '../OKXNativeGridEngine';
 import { DEFAULT_GRID_ANALYZER_THRESHOLDS, GridBotAnalyzer } from '../GridBotAnalyzer';
 import { GridJournal } from '../GridJournal';
@@ -1590,6 +1593,321 @@ test('OKX totalPnl fee-dedup, EXTREME+RPI slippage cushion, multi-row hedge pos,
     eq(stopCalls.length, 1, 'Trailing TP closes proactively when realizable Bid/Ask PnL drops <= floor');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 10. Bot #4214539138495918080 audit regression: Break-Even @ +0.80% vs +1.00% floor,
+//     no currentPx/stopPx substitution into actualExecPx, closePx immutability, and book.ts propagation
+// ---------------------------------------------------------------------------
+test('Bot #4214539138495918080: Break-Even closes at +0.80% (<= +1.00%), actualExecPx stays null without closePx (ignores ticker/stopPx $0.9396), preserves valid closePx, and propagates OKX book ts', async () => {
+  // 1. Direct reconciliation unit checks: missing closePx must stay null (never closedBot.currentPx)
+  const botSnap = makeValidBot({
+    algoId: '4214539138495918080',
+    instId: 'BTW-USD_UM_XPERP-311024',
+    direction: 'neutral',
+    investedMarginUSD: 13.82,
+    currentPx: 0.954,
+    gridProfitUSD: 0.46,
+    floatProfitUSD: -0.308,
+    feeUSD: -0.055,
+    fundingFeeUSD: 0,
+    totalPnlUSD: 0.152, // +1.10% pre-close display
+    exactPosContracts: -23.9,
+    exactNotionalUSD: 22.8,
+  });
+  const preEval = evaluateManualStopProtection({
+    bot: botSnap,
+    autoManagement: { manualStopProtectionEnabled: true, maxManualStopLossPct: 0.5, allowForceStop: true },
+    orderBook: { bids: [[0.953, 50]], asks: [[0.9536, 50]], fetchedAt: NOW_MS - 100 },
+    takerFeeRate: 0.0005,
+    contractSpec: { ctVal: 1, ctMult: 1, ctType: 'linear' },
+    positionSideHint: 'short',
+    nowMs: NOW_MS,
+  });
+  eq(preEval.decision, 'ALLOW_STOP', 'ALLOW_STOP remains functional');
+  const baseAudit = buildCloseAuditRecord({
+    bot: botSnap,
+    evaluation: preEval,
+    closeSource: 'BREAK_EVEN',
+    sourceLabel: 'Break-Even declanșat · prag +1.00%',
+    protectionDecision: 'ALLOW_STOP',
+  });
+  eq(baseAudit.actualExecPx, null, 'initial buildCloseAuditRecord leaves actualExecPx as null');
+
+  // Reconcile without explicitClosePx while ticker drops to $0.9396 -> actualExecPx MUST remain null
+  const closedWithoutFill = { ...botSnap, state: 'stopped' as const, currentPx: 0.9396, totalPnlUSD: 0.105, totalPnlPct: 0.76 };
+  const recNull = reconcileCloseAuditWithClosedBot(baseAudit, closedWithoutFill, null);
+  eq(recNull.actualExecPx, null, 'missing explicitClosePx keeps actualExecPx=null instead of $0.9396 ticker');
+  eq(recNull.finalNetPnlPct, 0.76, 'still reconciles finalNetPnlPct cleanly');
+
+  // Reconcile with valid explicitClosePx ($0.9537), then later reconcile without it while currentPx=$0.9396 -> keeps $0.9537
+  const recConfirmed = reconcileCloseAuditWithClosedBot(baseAudit, { ...closedWithoutFill, currentPx: 0.954 }, 0.9537);
+  eq(recConfirmed.actualExecPx, 0.9537, 'accepts valid explicitClosePx');
+  const recRepeated = reconcileCloseAuditWithClosedBot(recConfirmed, closedWithoutFill);
+  eq(recRepeated.actualExecPx, 0.9537, 'repeated reconciliation does not overwrite confirmed actualExecPx with $0.9396');
+  const recAttemptOverwrite = reconcileCloseAuditWithClosedBot(recConfirmed, closedWithoutFill, 0.9396);
+  eq(recAttemptOverwrite.actualExecPx, 0.9537, 'previously confirmed actualExecPx is immutable across repeated syncs');
+
+  // 2. Full BtcXPerpSignalMonitor scenario reproducing Bot #4214539138495918080 (no closePx, adversarial stopPx & ticker drop to $0.9396)
+  const dirNoClosePx = makeTempDir();
+  const dirWithClosePx = makeTempDir();
+  try {
+    const setupScenario = async (dir: string, historyExtra: Record<string, any>) => {
+      let botState: 'running' | 'stopped' = 'running';
+      let currentLastPx = '0.954';
+      let totalPnlUSD = 0.42; // +3.04% arms Break-Even cleanly above +1.00%
+      let floatProfitUSD = -0.04;
+      const stopCalls: string[] = [];
+
+      const makeRaw = () => ({
+        algoId: '4214539138495918080',
+        instId: 'BTW-USD_UM_XPERP-311024',
+        direction: 'neutral',
+        state: botState,
+        last: currentLastPx,
+        minPx: '0.9000',
+        maxPx: '1.0600',
+        gridNum: '32',
+        lever: '10',
+        actualLever: '1.65',
+        investment: '13.82',
+        investmentCcy: 'USDC',
+        liqPx: '1.15',
+        tpRatio: '0.50',
+        slRatio: '0.15',
+        totalPnl: String(totalPnlUSD),
+        gridProfit: '0.46',
+        floatProfit: String(floatProfitUSD),
+        fee: '-0.055',
+        fundingFee: '0',
+        arbitrageNum: '25',
+        cTime: String(Date.now() - 4_000_000),
+        uTime: String(Date.now()),
+        ...(botState === 'stopped' ? historyExtra : {}),
+      });
+
+      const monitor = new BtcXPerpSignalMonitor(
+        {
+          hasCredentials: () => true,
+          isCredentialsPermanentlyFailed: () => false,
+          resolveLiveInstrumentId: async () => 'BTW-USD_UM_XPERP-311024',
+          getKlines: async () => [],
+          getTickerPrice: async () => Number(currentLastPx),
+          fetchMarketIntelligenceExtras: async () => ({
+            openInterestUSD: 5_000_000,
+            fundingRatePct: 0.01,
+            nextFundingRatePct: 0.01,
+            orderBookImbalance: 0,
+            orderBookDepthUSD: 50_000,
+            spreadBps: 8,
+          }),
+          getNativeContractGridBots: async (mode) =>
+            mode === 'pending'
+              ? botState === 'running'
+                ? [makeRaw()]
+                : []
+              : botState === 'stopped'
+              ? [makeRaw()]
+              : [],
+          getNativeContractGridDetails: async () => makeRaw(),
+          getNativeContractGridPositions: async () => [
+            { pos: '0', avgPx: '0', notionalUsd: '0', posSide: 'long' },
+            { pos: '23.9', avgPx: '0.941', notionalUsd: '22.80', posSide: 'short' },
+          ],
+          getOrderBook: async () => ({
+            bids: [[0.953, 100]],
+            asks: [[0.9536, 100]],
+            ts: Date.now(),
+          }),
+          getContractSpec: () => ({ ctVal: 1, ctMult: 1, ctType: 'linear' }),
+        },
+        {
+          asset: 'TOP_MOVER',
+          dataDir: dir,
+          trailingControlPort: {
+            amendNativeContractGrid: async () => true,
+            stopNativeContractGrid: async (p) => {
+              stopCalls.push(p.algoId);
+              botState = 'stopped';
+              currentLastPx = '0.954'; // reported exit price after market close
+              totalPnlUSD = 0.105; // +0.76% final net PnL
+              floatProfitUSD = -0.355;
+              return true;
+            },
+            closeNativeContractGridPosition: async () => true,
+            getTakerFeeRate: () => 0.0005,
+          },
+        }
+      );
+
+      monitor.updateConfig({
+        trackedAlgoIds: ['4214539138495918080'],
+        autoManagement: {
+          ...DEFAULT_AUTO_MANAGEMENT_CONFIG,
+          autoAttachTrailingTp: false,
+          autoBreakEvenLock: true,
+          enableProgressiveProfitLock: false,
+          breakEvenActivatePct: 1.5,
+          breakEvenFloorPct: 1.0,
+          profitLockConfirmations: 1,
+          manualStopProtectionEnabled: true,
+          maxManualStopLossPct: 0.5,
+        },
+      });
+
+      // Step 1: Arm Break-Even
+      const sArm = await monitor.syncMonitoredBots();
+      eq(sArm.activeBots[0]?.autoProtection?.breakEvenArmed, true, 'Break-Even armed');
+
+      // Step 2: Pre-close display is +1.10% (> +1.00% floor), realizable after fee (-$0.0114) + Ask slippage (-$0.029) drops to ~+0.80% (<= +1.00%) -> triggers & ALLOW_STOP!
+      currentLastPx = '0.9524';
+      totalPnlUSD = 0.152; // +1.10% on $13.82
+      floatProfitUSD = -0.308;
+      await monitor.syncMonitoredBots();
+      eq(stopCalls.length, 1, 'Break-Even triggers at ~+0.80% realizable under +1.00% floor');
+      eq(botState, 'stopped', 'Bot closed via ALLOW_STOP');
+
+      // Step 3: Sync closure detection at exit price $0.954
+      const sClosed1 = await monitor.syncMonitoredBots();
+      const closed1 = sClosed1.newlyClosedBots[0];
+      ok(Boolean(closed1?.closeTelemetry), 'closeTelemetry attached on closure');
+      eq(closed1.closeTelemetry?.protectionDecision, 'ALLOW_STOP', 'audit records ALLOW_STOP');
+      ok(
+        (closed1.closeTelemetry?.estimatedNetPnlPct ?? 0) <= 1.0 &&
+          (closed1.closeTelemetry?.estimatedNetPnlPct ?? 0) > 0.5,
+        `estimatedNetPnlPct triggers around +0.80% (got ${closed1.closeTelemetry?.estimatedNetPnlPct})`
+      );
+
+      // Step 4: Subsequent sync cycles after market ticker drops to $0.9396 must NOT mutate closeTelemetry.actualExecPx or postMortem.exitPrice
+      currentLastPx = '0.9396';
+      await monitor.syncMonitoredBots();
+      await monitor.syncMonitoredBots();
+
+      const status = monitor.getFullStatus();
+      const archived = status.attributionRecords?.find((r) => r.algoId === '4214539138495918080');
+      const recentClosed = status.recentClosedBots.find((b) => b.algoId === '4214539138495918080');
+      return { closed1, archived, recentClosed };
+    };
+
+    // Case A: OKX gives stopPx='0.9396' and NO closePx -> stopPx and ticker $0.9396 must NEVER leak into actualExecPx
+    const caseNoClosePx = await setupScenario(dirNoClosePx, { stopPx: '0.9396' });
+    eq(caseNoClosePx.closed1.closeTelemetry?.actualExecPx, null, 'stopPx/ticker never used as actualExecPx when closePx missing');
+    eq(caseNoClosePx.recentClosed?.closeTelemetry?.actualExecPx, null, 'ticker drop to $0.9396 leaves actualExecPx=null across syncs');
+    eq(caseNoClosePx.archived?.closeTelemetry?.actualExecPx, null, 'attribution closeTelemetry keeps actualExecPx=null');
+    eq(caseNoClosePx.archived?.postMortem?.exitPrice, 0.954, 'postMortem.exitPrice stays frozen at $0.954');
+
+    // Case B: OKX gives explicit valid closePx='0.9538' -> preserved across repeated syncs even when ticker later drops to $0.9396
+    const caseWithClosePx = await setupScenario(dirWithClosePx, { closePx: '0.9538', stopPx: '0.9396' });
+    eq(caseWithClosePx.closed1.closeTelemetry?.actualExecPx, 0.9538, 'uses valid merged.closePx instead of stopPx/ticker');
+    eq(caseWithClosePx.recentClosed?.closeTelemetry?.actualExecPx, 0.9538, 'valid closePx preserved when ticker drops to $0.9396');
+    eq(caseWithClosePx.archived?.closeTelemetry?.actualExecPx, 0.9538, 'attribution archive preserves valid closePx across repeated syncs');
+
+    // 3. OKXAdapter.getOrderBook propagates exchange book.ts and handles missing ts fallback cleanly
+    const adapter = new OKXAdapter('', '', '', false, 'EEA');
+    const exchangeBookTs = Date.now() - 45_000; // 45s old (> 30s book stale cutoff!)
+    (adapter as any).request = async () => ({
+      code: '0',
+      data: [{ bids: [['0.9530', '100']], asks: [['0.9536', '100']], ts: String(exchangeBookTs) }],
+    });
+    const bookWithTs = await adapter.getOrderBook('BTW-USD_UM_XPERP-311024', 100);
+    eq(bookWithTs.ts, exchangeBookTs, 'OKXAdapter.getOrderBook propagates exchange ts');
+
+    (adapter as any).request = async () => ({
+      code: '0',
+      data: [{ bids: [['0.9530', '100']], asks: [['0.9536', '100']] }],
+    });
+    const bookWithoutTs = await adapter.getOrderBook('BTW-USD_UM_XPERP-311024', 100);
+    eq(bookWithoutTs.ts, undefined, 'OKXAdapter.getOrderBook returns undefined ts when OKX omits ts');
+
+    // Verify BtcXPerpSignalMonitor detects STALE when OKXAdapter returns an aged exchange book.ts (>30s)
+    const staleMonitorDir = makeTempDir();
+    try {
+      const staleMonitor = new BtcXPerpSignalMonitor(
+        {
+          hasCredentials: () => true,
+          isCredentialsPermanentlyFailed: () => false,
+          resolveLiveInstrumentId: async () => 'BTW-USD_UM_XPERP-311024',
+          getKlines: async () => [],
+          getTickerPrice: async () => 0.9533,
+          fetchMarketIntelligenceExtras: async () => ({
+            openInterestUSD: 5_000_000,
+            fundingRatePct: 0.01,
+            nextFundingRatePct: 0.01,
+            orderBookImbalance: 0,
+            orderBookDepthUSD: 50_000,
+            spreadBps: 8,
+          }),
+          getNativeContractGridBots: async (mode) =>
+            mode === 'pending'
+              ? [
+                  {
+                    algoId: '4214539138495918080',
+                    instId: 'BTW-USD_UM_XPERP-311024',
+                    direction: 'neutral',
+                    state: 'running',
+                    last: '0.9533',
+                    minPx: '0.90',
+                    maxPx: '1.06',
+                    gridNum: '32',
+                    lever: '10',
+                    investment: '13.82',
+                    totalPnl: '0.152',
+                    gridProfit: '0.46',
+                    floatProfit: '-0.308',
+                    fee: '-0.055',
+                    fundingFee: '0',
+                    arbitrageNum: '25',
+                    cTime: String(Date.now() - 3_600_000),
+                    uTime: String(Date.now()),
+                  },
+                ]
+              : [],
+          getNativeContractGridDetails: async () => ({
+            algoId: '4214539138495918080',
+            instId: 'BTW-USD_UM_XPERP-311024',
+            direction: 'neutral',
+            state: 'running',
+            last: '0.9533',
+            minPx: '0.90',
+            maxPx: '1.06',
+            gridNum: '32',
+            lever: '10',
+            investment: '13.82',
+            totalPnl: '0.152',
+            gridProfit: '0.46',
+            floatProfit: '-0.308',
+            fee: '-0.055',
+            fundingFee: '0',
+            arbitrageNum: '25',
+            cTime: String(Date.now() - 3_600_000),
+            uTime: String(Date.now()),
+          }),
+          getNativeContractGridPositions: async () => [
+            { pos: '23.9', avgPx: '0.941', notionalUsd: '22.80', posSide: 'short' },
+          ],
+          getOrderBook: (inst, d) => {
+            (adapter as any).request = async () => ({
+              code: '0',
+              data: [{ bids: [['0.9530', '100']], asks: [['0.9536', '100']], ts: String(Date.now() - 45_000) }],
+            });
+            return adapter.getOrderBook(inst, d);
+          },
+          getContractSpec: () => ({ ctVal: 1, ctMult: 1, ctType: 'linear' }),
+        },
+        { asset: 'TOP_MOVER', dataDir: staleMonitorDir }
+      );
+      staleMonitor.updateConfig({ trackedAlgoIds: ['4214539138495918080'] });
+      await staleMonitor.syncMonitoredBots();
+      const stalePreview = await staleMonitor.previewManualStop({ algoId: '4214539138495918080' });
+      eq(stalePreview.success, true, 'stalePreview returns evaluation');
+      eq(stalePreview.evaluation?.dataStatus, 'STALE', 'monitor uses OKX exchange book.ts to detect STALE order book');
+    } finally {
+      fs.rmSync(staleMonitorDir, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(dirNoClosePx, { recursive: true, force: true });
+    fs.rmSync(dirWithClosePx, { recursive: true, force: true });
   }
 });
 

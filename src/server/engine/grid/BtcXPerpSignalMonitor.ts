@@ -5045,7 +5045,9 @@ export class BtcXPerpSignalMonitor {
           { priceVerified: fallbackInfo.verified }
         );
         closedBot.confirmedClosedAt = Date.now();
-        const explicitClosePx = parseFloat(merged.closePx || merged.stopPx || '') || null;
+        const rawClosePx = parseFloat(String(merged.closePx ?? ''));
+        const explicitClosePx =
+          Number.isFinite(rawClosePx) && rawClosePx > 0 ? rawClosePx : null;
         const storedCloseTelemetry = this.state.botCloseTelemetryByAlgoId?.[closedId];
         if (storedCloseTelemetry) {
           closedBot.closeTelemetry = reconcileCloseAuditWithClosedBot(
@@ -5762,11 +5764,27 @@ export class BtcXPerpSignalMonitor {
     } else if (!postMortem.closeReasonLabel && bot.closeReasonLabel) {
       postMortem.closeReasonLabel = bot.closeReasonLabel;
     }
-    const existingCloseTelemetry =
+    const rawExistingCloseTelemetry =
       bot.closeTelemetry ||
       this.state.botCloseTelemetryByAlgoId?.[bot.algoId] ||
       prevArchived?.closeTelemetry ||
       postMortem?.closeTelemetry;
+    const confirmedPrevExecPx =
+      typeof prevArchived?.closeTelemetry?.actualExecPx === 'number' &&
+      Number.isFinite(prevArchived.closeTelemetry.actualExecPx) &&
+      prevArchived.closeTelemetry.actualExecPx > 0
+        ? prevArchived.closeTelemetry.actualExecPx
+        : null;
+    const existingCloseTelemetry =
+      rawExistingCloseTelemetry &&
+      !(
+        typeof rawExistingCloseTelemetry.actualExecPx === 'number' &&
+        Number.isFinite(rawExistingCloseTelemetry.actualExecPx) &&
+        rawExistingCloseTelemetry.actualExecPx > 0
+      ) &&
+      confirmedPrevExecPx !== null
+        ? { ...rawExistingCloseTelemetry, actualExecPx: confirmedPrevExecPx }
+        : rawExistingCloseTelemetry;
     const reconciledCloseTelemetry = existingCloseTelemetry
       ? reconcileCloseAuditWithClosedBot(existingCloseTelemetry, bot)
       : undefined;

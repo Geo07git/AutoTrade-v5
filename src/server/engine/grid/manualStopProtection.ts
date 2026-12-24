@@ -711,15 +711,19 @@ export function reconcileCloseAuditWithClosedBot(
   closedBot: BtcMonitoredBot,
   explicitClosePx?: number | null
 ): XPerpCloseAuditRecord {
-  const actualExecPx =
-    explicitClosePx !== undefined &&
-    explicitClosePx !== null &&
+  const hasConfirmedAuditExecPx =
+    typeof audit.actualExecPx === 'number' &&
+    Number.isFinite(audit.actualExecPx) &&
+    audit.actualExecPx > 0;
+  const hasValidExplicitClosePx =
+    typeof explicitClosePx === 'number' &&
     Number.isFinite(explicitClosePx) &&
-    explicitClosePx > 0
-      ? explicitClosePx
-      : closedBot.currentPx > 0
-      ? closedBot.currentPx
-      : audit.actualExecPx;
+    explicitClosePx > 0;
+  const actualExecPx = hasConfirmedAuditExecPx
+    ? audit.actualExecPx
+    : hasValidExplicitClosePx
+    ? explicitClosePx
+    : null;
 
   const finalNetPnlUSD = Number.isFinite(closedBot.totalPnlUSD)
     ? round4(closedBot.totalPnlUSD)

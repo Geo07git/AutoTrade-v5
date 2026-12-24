@@ -2052,7 +2052,10 @@ export class OKXAdapter implements IExecutionAdapter {
   /**
    * Fetches order book depth for an instrument
    */
-  public async getOrderBook(symbol: string, depth: number = 20): Promise<{ bids: [number, number][]; asks: [number, number][] }> {
+  public async getOrderBook(
+    symbol: string,
+    depth: number = 20
+  ): Promise<{ bids: [number, number][]; asks: [number, number][]; ts?: number }> {
     const instId = this.normalizeSymbol(symbol);
     try {
       const res = await this.request('GET', `/api/v5/market/books?instId=${instId}&sz=${depth}`, undefined, false);
@@ -2060,7 +2063,9 @@ export class OKXAdapter implements IExecutionAdapter {
         const book = res.data[0];
         const bids: [number, number][] = (book.bids || []).map((b: string[]) => [parseFloat(b[0]), parseFloat(b[1])]);
         const asks: [number, number][] = (book.asks || []).map((a: string[]) => [parseFloat(a[0]), parseFloat(a[1])]);
-        return { bids, asks };
+        const parsedTs = parseInt(String(book.ts ?? ''), 10);
+        const ts = Number.isFinite(parsedTs) && parsedTs > 1_000_000_000_000 ? parsedTs : undefined;
+        return ts !== undefined ? { bids, asks, ts } : { bids, asks };
       }
       return { bids: [], asks: [] };
     } catch (err: any) {
