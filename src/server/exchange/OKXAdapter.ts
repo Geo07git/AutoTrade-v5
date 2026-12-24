@@ -554,6 +554,7 @@ export class OKXAdapter implements IExecutionAdapter {
       }>;
     } | null;
   } | null = null;
+  private topGainerInFlight = new Map<string, Promise<any>>();
 
   // Rate-limiting & balance cache to avoid OKX 429 Too Many Requests (50011)
   private cachedEquity: number = 0;
@@ -572,31 +573,125 @@ export class OKXAdapter implements IExecutionAdapter {
   private static readonly BALANCE_CACHE_TTL_MS = 8_000;
 
   // ---------------------------------------------------------------------------
-  // Public market-data pacing
+  // Live-first Request Governance: global 429 cooldown + priority pacing +
+  // single-flight & short-TTL caches shared across all monitors & engines.
   // ---------------------------------------------------------------------------
-  // OKX allows ~40 requests / 2 s per IP on /market/candles. The agent universe scan used to fire
-  // 5 workers x 4 requests concurrently (~20 in flight) and collected a 429/50011 storm: every
-  // cycle still completed, but each throttle added 1.2-2.2 s of backoff and a second failed retry
-  // silently drops a symbol, which then fails the two-scan confirmation for reasons unrelated to
-  // the market. One token bucket per process keeps every caller (scanner, analyzer, reconciler)
-  // under the limit instead of relying on each of them to be polite.
   private static readonly PUBLIC_RATE_PER_SEC = 15;
+  private static readonly PUBLIC_RATE_LIVE_BOT_PER_SEC = 12;
   private static readonly PUBLIC_RATE_BURST = 20;
   private publicTokens = OKXAdapter.PUBLIC_RATE_BURST;
   private publicTokensAt = Date.now();
   private publicPaceChain: Promise<unknown> = Promise.resolve();
 
+  private static readonly AUTH_READ_RATE_PER_SEC = 8;
+  private static readonly AUTH_READ_BURST = 10;
+  private authReadTokens = OKXAdapter.AUTH_READ_BURST;
+  private authReadTokensAt = Date.now();
+  private authReadWaiters: Array<{ priority: number; seq: number; resolve: () => void }> = [];
+  private authReadSeq = 0;
+  private authReadDraining = false;
+
+  private lastRateLimitAt = 0;
+  private rateLimitCooldownUntil = 0;
+  private consecutiveRateLimits = 0;
+  private liveBotSupervisionActiveUntil = 0;
+
+  private static readonly NATIVE_PENDING_CACHE_TTL_MS = 3_500;
+  private static readonly NATIVE_HISTORY_CACHE_TTL_MS = 20_000;
+  private static readonly NATIVE_DETAILS_CACHE_TTL_MS = 2_500;
+  private static readonly NATIVE_POSITIONS_CACHE_TTL_MS = 2_500;
+  private static readonly NATIVE_SUBORDERS_LIVE_CACHE_TTL_MS = 10_000;
+  private static readonly NATIVE_SUBORDERS_FILLED_CACHE_TTL_MS = 20_000;
+  private static readonly TICKER_PRICE_CACHE_TTL_MS = 2_000;
+  private static readonly ORDER_BOOK_CACHE_TTL_MS = 1_500;
+
+  private nativeGridListCache = new Map<string, { at: number; rows: any[] }>();
+  private nativeGridListInFlight = new Map<string, Promise<{ ok: boolean; rows: any[]; error?: string }>>();
+  private nativeGridDetailsCache = new Map<string, { at: number; row: any | null }>();
+  private nativeGridDetailsInFlight = new Map<string, Promise<{ ok: boolean; row: any | null; error?: string }>>();
+  private nativeGridPositionsCache = new Map<string, { at: number; rows: any[] }>();
+  private nativeGridPositionsInFlight = new Map<string, Promise<{ ok: boolean; rows: any[]; error?: string }>>();
+  private nativeGridSubOrdersCache = new Map<string, { at: number; rows: any[] }>();
+  private nativeGridSubOrdersInFlight = new Map<string, Promise<{ ok: boolean; rows: any[]; error?: string }>>();
+
+  private tickerPriceCache = new Map<string, { at: number; price: number }>();
+  private tickerPriceInFlight = new Map<string, Promise<number | null>>();
+  private orderBookCache = new Map<string, { at: number; book: { bids: [number, number][]; asks: [number, number][]; ts?: number } }>();
+  private orderBookInFlight = new Map<string, Promise<{ bids: [number, number][]; asks: [number, number][]; ts?: number }>>();
+
+  public markLiveBotSupervisionActive(active: boolean = true): void {
+    if (active) {
+      this.liveBotSupervisionActiveUntil = Date.now() + 90_000;
+    } else {
+      this.liveBotSupervisionActiveUntil = 0;
+    }
+  }
+
+  public hasActiveLiveBotSupervision(): boolean {
+    return Date.now() < this.liveBotSupervisionActiveUntil;
+  }
+
+  public recordRateLimitHit(cooldownMs?: number): void {
+    const now = Date.now();
+    this.lastRateLimitAt = now;
+    this.consecutiveRateLimits = Math.min(4, this.consecutiveRateLimits + 1);
+    const backoff = cooldownMs ?? Math.min(15_000, 4_000 * this.consecutiveRateLimits);
+    this.rateLimitCooldownUntil = Math.max(this.rateLimitCooldownUntil, now + backoff);
+  }
+
+  public getRateLimitCooldownRemainingMs(): number {
+    return Math.max(0, this.rateLimitCooldownUntil - Date.now());
+  }
+
+  public isRateLimitCooldownActive(): boolean {
+    return Date.now() < this.rateLimitCooldownUntil;
+  }
+
+  public getLastRateLimitAt(): number {
+    return this.lastRateLimitAt;
+  }
+
+  public invalidateNativeGridCaches(algoId?: string): void {
+    this.nativeGridListCache.clear();
+    if (algoId) {
+      const cleanId = String(algoId);
+      for (const k of Array.from(this.nativeGridDetailsCache.keys())) {
+        if (k.startsWith(`${cleanId}|`)) this.nativeGridDetailsCache.delete(k);
+      }
+      for (const k of Array.from(this.nativeGridPositionsCache.keys())) {
+        if (k.startsWith(`${cleanId}|`)) this.nativeGridPositionsCache.delete(k);
+      }
+      for (const k of Array.from(this.nativeGridSubOrdersCache.keys())) {
+        if (k.startsWith(`${cleanId}|`)) this.nativeGridSubOrdersCache.delete(k);
+      }
+    } else {
+      this.nativeGridDetailsCache.clear();
+      this.nativeGridPositionsCache.clear();
+      this.nativeGridSubOrdersCache.clear();
+    }
+  }
+
   /** Serialised token bucket: concurrent callers queue here instead of bursting into a 429. */
-  private async pacePublicRequest(): Promise<void> {
+  private async pacePublicRequest(isLowPriority: boolean = false): Promise<void> {
+    if (isLowPriority) {
+      const cooldownMs = this.getRateLimitCooldownRemainingMs();
+      if (cooldownMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, Math.min(cooldownMs, 6_000)));
+      }
+    }
     const step = this.publicPaceChain.then(async () => {
       const now = Date.now();
+      const rate =
+        this.hasActiveLiveBotSupervision() && isLowPriority
+          ? OKXAdapter.PUBLIC_RATE_LIVE_BOT_PER_SEC
+          : OKXAdapter.PUBLIC_RATE_PER_SEC;
       this.publicTokens = Math.min(
         OKXAdapter.PUBLIC_RATE_BURST,
-        this.publicTokens + ((now - this.publicTokensAt) / 1000) * OKXAdapter.PUBLIC_RATE_PER_SEC
+        this.publicTokens + ((now - this.publicTokensAt) / 1000) * rate
       );
       this.publicTokensAt = now;
       if (this.publicTokens < 1) {
-        const waitMs = Math.ceil(((1 - this.publicTokens) / OKXAdapter.PUBLIC_RATE_PER_SEC) * 1000);
+        const waitMs = Math.ceil(((1 - this.publicTokens) / rate) * 1000);
         await new Promise((resolve) => setTimeout(resolve, waitMs));
         this.publicTokens = 0;
         this.publicTokensAt = Date.now();
@@ -606,6 +701,50 @@ export class OKXAdapter implements IExecutionAdapter {
     });
     this.publicPaceChain = step.catch(() => undefined);
     await step;
+  }
+
+  /**
+   * Priority-ordered token bucket for authenticated READ requests:
+   * priority 0 (live bot supervision) always drains ahead of priority 1/2 (history/sub-orders/archive).
+   */
+  private async paceAuthReadRequest(priority: 0 | 1 | 2 = 1): Promise<void> {
+    await new Promise<void>((resolve) => {
+      this.authReadWaiters.push({ priority, seq: ++this.authReadSeq, resolve });
+      this.authReadWaiters.sort((a, b) => (a.priority !== b.priority ? a.priority - b.priority : a.seq - b.seq));
+      if (!this.authReadDraining) {
+        void this.drainAuthReadWaiters();
+      }
+    });
+  }
+
+  private async drainAuthReadWaiters(): Promise<void> {
+    this.authReadDraining = true;
+    try {
+      while (this.authReadWaiters.length > 0) {
+        const now = Date.now();
+        this.authReadTokens = Math.min(
+          OKXAdapter.AUTH_READ_BURST,
+          this.authReadTokens + ((now - this.authReadTokensAt) / 1000) * OKXAdapter.AUTH_READ_RATE_PER_SEC
+        );
+        this.authReadTokensAt = now;
+        if (this.authReadTokens < 1) {
+          const waitMs = Math.max(
+            20,
+            Math.ceil(((1 - this.authReadTokens) / OKXAdapter.AUTH_READ_RATE_PER_SEC) * 1000)
+          );
+          await new Promise((resolve) => setTimeout(resolve, waitMs));
+          continue;
+        }
+        this.authReadTokens -= 1;
+        const next = this.authReadWaiters.shift();
+        next?.resolve();
+      }
+    } finally {
+      this.authReadDraining = false;
+      if (this.authReadWaiters.length > 0) {
+        void this.drainAuthReadWaiters();
+      }
+    }
   }
 
   /** Short-TTL candle cache: the analyzer re-reads the same (instId, bar) every ~16 s. */
@@ -854,15 +993,21 @@ export class OKXAdapter implements IExecutionAdapter {
     isAuth: boolean = false,
     signal?: AbortSignal,
     retryOtherDomain: boolean = true,
-    retryCount: number = 0
+    retryCount: number = 0,
+    authPriority: 0 | 1 | 2 = 1
   ): Promise<any> {
     if (signal?.aborted) {
       throw new Error(`OKX request aborted: ${path}`);
     }
 
-    // Pace public market-data reads only: order placement must never queue behind a candle fetch.
+    // Pace public market-data reads (live-bot ticker/orderbook stay high-priority; scanner candles/stats yield on cooldown).
     if (!isAuth && (path.startsWith('/api/v5/market/') || path.startsWith('/api/v5/public/'))) {
-      await this.pacePublicRequest();
+      const isLiveQuote =
+        path.startsWith('/api/v5/market/ticker') || path.startsWith('/api/v5/market/books');
+      await this.pacePublicRequest(!isLiveQuote);
+    } else if (isAuth && method.toUpperCase() === 'GET') {
+      // Pace authenticated READ calls only; trading mutations (POST) never queue behind monitoring reads.
+      await this.paceAuthReadRequest(authPriority);
     }
 
     const timestamp = new Date().toISOString();
@@ -943,14 +1088,17 @@ export class OKXAdapter implements IExecutionAdapter {
       } catch {}
 
       const maxRetries = isAuth ? 2 : 1;
-      if ((res.status === 429 || parsedCode === '50011' || text.includes('Too Many Requests')) && retryCount < maxRetries && !signal?.aborted) {
-        const retryAfter = isAuth ? 2500 + Math.random() * 2000 : 1200 + Math.random() * 1000;
-        console.warn(`[OKXAdapter] Rate limited (HTTP 429 / 50011) on ${path} (retry ${retryCount + 1}/${maxRetries}). Backing off for ${Math.round(retryAfter)}ms.`);
-        await new Promise((resolve) => setTimeout(resolve, retryAfter));
-        if (signal?.aborted) {
-          throw new Error(`OKX request aborted during 429 backoff: ${path}`);
+      if ((res.status === 429 || parsedCode === '50011' || text.includes('Too Many Requests')) && !signal?.aborted) {
+        this.recordRateLimitHit();
+        if (retryCount < maxRetries) {
+          const retryAfter = isAuth ? 2500 + Math.random() * 2000 : 1200 + Math.random() * 1000;
+          console.warn(`[OKXAdapter] Rate limited (HTTP 429 / 50011) on ${path} (retry ${retryCount + 1}/${maxRetries}). Backing off for ${Math.round(retryAfter)}ms.`);
+          await new Promise((resolve) => setTimeout(resolve, retryAfter));
+          if (signal?.aborted) {
+            throw new Error(`OKX request aborted during 429 backoff: ${path}`);
+          }
+          return this.request(method, path, body, isAuth, signal, retryOtherDomain, retryCount + 1, authPriority);
         }
-        return this.request(method, path, body, isAuth, signal, retryOtherDomain, retryCount + 1);
       }
 
       // OKX upstream transient timeout / server busy (e.g. 50004: "API endpoint request timeout.")
@@ -973,7 +1121,7 @@ export class OKXAdapter implements IExecutionAdapter {
         if (signal?.aborted) {
           throw new Error(`OKX request aborted during timeout retry: ${path}`);
         }
-        return this.request(method, path, body, isAuth, signal, retryOtherDomain, retryCount + 1);
+        return this.request(method, path, body, isAuth, signal, retryOtherDomain, retryCount + 1, authPriority);
       }
 
       if (parsedCode === '50110' || text.includes('50110') || text.includes('whitelist') || text.includes('IP')) {
@@ -995,7 +1143,7 @@ export class OKXAdapter implements IExecutionAdapter {
         const originalBase = this.restBaseUrl;
         this.restBaseUrl = altUrl;
         try {
-          const altRes = await this.request(method, path, body, isAuth, signal, false, retryCount);
+          const altRes = await this.request(method, path, body, isAuth, signal, false, retryCount, authPriority);
           if (altUrl.includes('eea')) {
             this.setRegion('EEA');
           } else {
@@ -1026,8 +1174,21 @@ export class OKXAdapter implements IExecutionAdapter {
       const subMsg = data.data?.[0]?.sMsg;
       const subDetail = subMsg ? ` (sCode ${subCode}: ${subMsg})` : (subCode ? ` (sCode ${subCode})` : '');
 
-      // OKX transient error codes returned with HTTP 200
       const maxRetries = isAuth ? 2 : 1;
+      if (data.code === '50011' && !signal?.aborted) {
+        this.recordRateLimitHit();
+        if (retryCount < maxRetries) {
+          const retryAfter = isAuth ? 2500 + Math.random() * 2000 : 1200 + Math.random() * 1000;
+          console.warn(`[OKXAdapter] OKX rate limit code [50011] on ${path} (retry ${retryCount + 1}/${maxRetries}). Backing off for ${Math.round(retryAfter)}ms.`);
+          await new Promise((resolve) => setTimeout(resolve, retryAfter));
+          if (signal?.aborted) {
+            throw new Error(`OKX request aborted during 50011 backoff: ${path}`);
+          }
+          return this.request(method, path, body, isAuth, signal, retryOtherDomain, retryCount + 1, authPriority);
+        }
+      }
+
+      // OKX transient error codes returned with HTTP 200
       const isTransientCode =
         data.code === '50004' ||
         data.code === '50001' ||
@@ -1043,7 +1204,7 @@ export class OKXAdapter implements IExecutionAdapter {
         if (signal?.aborted) {
           throw new Error(`OKX request aborted during retry: ${path}`);
         }
-        return this.request(method, path, body, isAuth, signal, retryOtherDomain, retryCount + 1);
+        return this.request(method, path, body, isAuth, signal, retryOtherDomain, retryCount + 1, authPriority);
       }
 
       if (data.code === '50110' || data.msg?.includes('whitelist') || data.msg?.includes('IP')) {
@@ -1055,6 +1216,7 @@ export class OKXAdapter implements IExecutionAdapter {
       throw new Error(`OKX API Error [${data.code}]: ${data.msg || 'Unknown error'}${subDetail}`);
     }
 
+    this.consecutiveRateLimits = 0;
     return data;
   }
 
@@ -2022,21 +2184,52 @@ export class OKXAdapter implements IExecutionAdapter {
   }
 
   /**
-   * Fetches latest ticker price
+   * Fetches latest ticker price (with 2s short-TTL cache & single-flight deduplication)
    */
   public async getTickerPrice(symbol: string): Promise<number | null> {
     const instId = this.normalizeSymbol(symbol);
-    try {
-      const res = await this.request('GET', `/api/v5/market/ticker?instId=${instId}`, undefined, false);
-      if (res.code === '0' && Array.isArray(res.data) && res.data.length > 0) {
-        const last = parseFloat(res.data[0].last);
-        return isNaN(last) ? null : last;
-      }
-      return null;
-    } catch (err: any) {
-      console.error(`[OKXAdapter] Failed to get ticker price for ${instId}:`, err?.message || err);
-      return null;
+    const now = Date.now();
+    const cached = this.tickerPriceCache.get(instId);
+    if (cached && now - cached.at < OKXAdapter.TICKER_PRICE_CACHE_TTL_MS) {
+      return cached.price;
     }
+    if (
+      this.cachedFuturesTickers &&
+      now - this.cachedFuturesTickers.at < 4_000
+    ) {
+      const bulkHit = this.cachedFuturesTickers.rows.find((r: any) => r?.instId === instId);
+      const bulkPx = bulkHit ? parseFloat(bulkHit.last) : NaN;
+      if (Number.isFinite(bulkPx) && bulkPx > 0) {
+        this.tickerPriceCache.set(instId, { at: now, price: bulkPx });
+        return bulkPx;
+      }
+    }
+    const existingInFlight = this.tickerPriceInFlight.get(instId);
+    if (existingInFlight) {
+      return existingInFlight;
+    }
+    const promise = (async (): Promise<number | null> => {
+      try {
+        const res = await this.request('GET', `/api/v5/market/ticker?instId=${instId}`, undefined, false);
+        if (res.code === '0' && Array.isArray(res.data) && res.data.length > 0) {
+          const last = parseFloat(res.data[0].last);
+          if (!isNaN(last) && last > 0) {
+            if (this.tickerPriceCache.size > 300) this.tickerPriceCache.clear();
+            this.tickerPriceCache.set(instId, { at: Date.now(), price: last });
+            return last;
+          }
+          return isNaN(last) ? null : last;
+        }
+        return null;
+      } catch (err: any) {
+        console.error(`[OKXAdapter] Failed to get ticker price for ${instId}:`, err?.message || err);
+        return null;
+      } finally {
+        this.tickerPriceInFlight.delete(instId);
+      }
+    })();
+    this.tickerPriceInFlight.set(instId, promise);
+    return promise;
   }
 
   public setLeverageConfig(leverage: string | number, marginMode: 'cross' | 'isolated' = 'cross') {
@@ -2050,28 +2243,47 @@ export class OKXAdapter implements IExecutionAdapter {
   }
 
   /**
-   * Fetches order book depth for an instrument
+   * Fetches order book depth for an instrument (with 1.5s short-TTL cache & single-flight dedup)
    */
   public async getOrderBook(
     symbol: string,
     depth: number = 20
   ): Promise<{ bids: [number, number][]; asks: [number, number][]; ts?: number }> {
     const instId = this.normalizeSymbol(symbol);
-    try {
-      const res = await this.request('GET', `/api/v5/market/books?instId=${instId}&sz=${depth}`, undefined, false);
-      if (res.code === '0' && Array.isArray(res.data) && res.data.length > 0) {
-        const book = res.data[0];
-        const bids: [number, number][] = (book.bids || []).map((b: string[]) => [parseFloat(b[0]), parseFloat(b[1])]);
-        const asks: [number, number][] = (book.asks || []).map((a: string[]) => [parseFloat(a[0]), parseFloat(a[1])]);
-        const parsedTs = parseInt(String(book.ts ?? ''), 10);
-        const ts = Number.isFinite(parsedTs) && parsedTs > 1_000_000_000_000 ? parsedTs : undefined;
-        return ts !== undefined ? { bids, asks, ts } : { bids, asks };
-      }
-      return { bids: [], asks: [] };
-    } catch (err: any) {
-      console.error(`[OKXAdapter] Failed to get orderbook for ${instId}:`, err?.message || err);
-      return { bids: [], asks: [] };
+    const cacheKey = `${instId}|${depth}`;
+    const now = Date.now();
+    const cached = this.orderBookCache.get(cacheKey);
+    if (cached && now - cached.at < OKXAdapter.ORDER_BOOK_CACHE_TTL_MS) {
+      return cached.book;
     }
+    const existingInFlight = this.orderBookInFlight.get(cacheKey);
+    if (existingInFlight) {
+      return existingInFlight;
+    }
+    const promise = (async () => {
+      try {
+        const res = await this.request('GET', `/api/v5/market/books?instId=${instId}&sz=${depth}`, undefined, false);
+        if (res.code === '0' && Array.isArray(res.data) && res.data.length > 0) {
+          const book = res.data[0];
+          const bids: [number, number][] = (book.bids || []).map((b: string[]) => [parseFloat(b[0]), parseFloat(b[1])]);
+          const asks: [number, number][] = (book.asks || []).map((a: string[]) => [parseFloat(a[0]), parseFloat(a[1])]);
+          const parsedTs = parseInt(String(book.ts ?? ''), 10);
+          const ts = Number.isFinite(parsedTs) && parsedTs > 1_000_000_000_000 ? parsedTs : undefined;
+          const out = ts !== undefined ? { bids, asks, ts } : { bids, asks };
+          if (this.orderBookCache.size > 150) this.orderBookCache.clear();
+          this.orderBookCache.set(cacheKey, { at: Date.now(), book: out });
+          return out;
+        }
+        return { bids: [], asks: [] };
+      } catch (err: any) {
+        console.error(`[OKXAdapter] Failed to get orderbook for ${instId}:`, err?.message || err);
+        return { bids: [], asks: [] };
+      } finally {
+        this.orderBookInFlight.delete(cacheKey);
+      }
+    })();
+    this.orderBookInFlight.set(cacheKey, promise);
+    return promise;
   }
 
   /**
@@ -2208,9 +2420,51 @@ export class OKXAdapter implements IExecutionAdapter {
       (options?.excludeBaseAssets ?? ['BTC', 'ETH', 'ZEC']).map((s) => String(s).trim().toUpperCase())
     );
     const cacheKey = `${maxPriceUSDT}|${minTurnover24hUSDT}|${maxZeroVolumeHours}|${minMedianHourlyTurnoverUSD}|${Array.from(excludeSet).sort().join(',')}`;
-    if (this.topGainerCache && this.topGainerCache.key === cacheKey && Date.now() - this.topGainerCache.at < 15_000) {
-      return this.topGainerCache.result;
+    const cacheTtlMs = this.hasActiveLiveBotSupervision() ? 90_000 : 60_000;
+    if (this.topGainerCache && this.topGainerCache.key === cacheKey) {
+      const age = Date.now() - this.topGainerCache.at;
+      if (age < cacheTtlMs || (this.isRateLimitCooldownActive() && age < 300_000)) {
+        return this.topGainerCache.result;
+      }
     }
+    const existingScan = this.topGainerInFlight.get(cacheKey);
+    if (existingScan) {
+      return existingScan;
+    }
+    const scanPromise = (async () => {
+      try {
+        return await this.computeTopGainerXPerpCandidate({
+          cacheKey,
+          maxPriceUSDT,
+          minTurnover24hUSDT,
+          maxZeroVolumeHours,
+          minMedianHourlyTurnoverUSD,
+          excludeSet,
+        });
+      } finally {
+        this.topGainerInFlight.delete(cacheKey);
+      }
+    })();
+    this.topGainerInFlight.set(cacheKey, scanPromise);
+    return scanPromise;
+  }
+
+  private async computeTopGainerXPerpCandidate(params: {
+    cacheKey: string;
+    maxPriceUSDT: number;
+    minTurnover24hUSDT: number;
+    maxZeroVolumeHours: number;
+    minMedianHourlyTurnoverUSD: number;
+    excludeSet: Set<string>;
+  }): Promise<NonNullable<OKXAdapter['topGainerCache']>['result']> {
+    const {
+      cacheKey,
+      maxPriceUSDT,
+      minTurnover24hUSDT,
+      maxZeroVolumeHours,
+      minMedianHourlyTurnoverUSD,
+      excludeSet,
+    } = params;
 
     if (
       this.instrumentFilters.size === 0 ||
@@ -3686,14 +3940,15 @@ export class OKXAdapter implements IExecutionAdapter {
     path: string,
     body?: any,
     isAuth: boolean = false,
-    forceDemo?: boolean
+    forceDemo?: boolean,
+    authPriority: 0 | 1 | 2 = 1
   ): Promise<any> {
     const prevDemo = this.isDemo;
     if (typeof forceDemo === 'boolean') {
       this.isDemo = forceDemo;
     }
     try {
-      return await this.request(method, path, body, isAuth);
+      return await this.request(method, path, body, isAuth, undefined, true, 0, authPriority);
     } finally {
       this.isDemo = prevDemo;
     }
@@ -3709,7 +3964,7 @@ export class OKXAdapter implements IExecutionAdapter {
     body?: any,
     signal?: AbortSignal
   ): Promise<any> {
-    return this.request(method, path, body, true, signal);
+    return this.request(method, path, body, true, signal, true, 0, 2);
   }
 
   /**
@@ -3916,7 +4171,9 @@ export class OKXAdapter implements IExecutionAdapter {
         `OKX API Error [${res.code}]: ${res.msg || 'Unsupported'} (sCode ${item.sCode || '55163'}: ${item.sMsg || 'not supported in current app version'})`
       );
     }
-    return res?.code === '0' && (!item?.sCode || item.sCode === '0');
+    const ok = res?.code === '0' && (!item?.sCode || item.sCode === '0');
+    if (ok) this.invalidateNativeGridCaches(params.algoId);
+    return ok;
   }
 
   /**
@@ -4004,6 +4261,7 @@ export class OKXAdapter implements IExecutionAdapter {
     }
 
     if (success) {
+      this.invalidateNativeGridCaches(params.algoId);
       return true;
     }
 
@@ -4042,7 +4300,9 @@ export class OKXAdapter implements IExecutionAdapter {
       params.isDemo
     );
     const item = res?.data?.[0];
-    return res?.code === '0' && (!item?.sCode || item.sCode === '0');
+    const ok = res?.code === '0' && (!item?.sCode || item.sCode === '0');
+    if (ok) this.invalidateNativeGridCaches(params.algoId);
+    return ok;
   }
 
   /**
@@ -4071,32 +4331,90 @@ export class OKXAdapter implements IExecutionAdapter {
         'Restricție IP Whitelist OKX [50110]. Adaugă IP-ul serverului în cheia API OKX.';
       return [];
     }
-    const instFilter = instId ? `&instId=${encodeURIComponent(instId)}` : '';
-    const endpoint =
-      mode === 'history'
-        ? `/api/v5/tradingBot/grid/orders-algo-history?algoOrdType=contract_grid${instFilter}&limit=50`
-        : `/api/v5/tradingBot/grid/orders-algo-pending?algoOrdType=contract_grid${instFilter}&limit=50`;
-    try {
-      const res = await this.requestWithEnvOverride('GET', endpoint, undefined, true, isDemo);
-      if (res?.code === '0' && Array.isArray(res.data)) {
-        this.lastNativeGridError = '';
-        if (includeAllDirections) {
-          return res.data;
-        }
-        return res.data.filter((b: any) => !b.direction || b.direction === 'neutral');
+
+    const filterRows = (rows: any[]): any[] => {
+      let out = rows;
+      if (instId) {
+        out = out.filter((b: any) => String(b?.instId || '') === instId);
       }
-      this.lastNativeGridError = `OKX ${mode} code=${res?.code || '?'}: ${res?.msg || 'răspuns invalid'}`;
-    } catch (err: any) {
-      this.lastNativeGridError = err?.message || `Eroare OKX la citirea ${mode}`;
+      if (includeAllDirections) return out;
+      return out.filter((b: any) => !b.direction || b.direction === 'neutral');
+    };
+
+    const envFlag = typeof isDemo === 'boolean' ? String(isDemo) : String(this.isDemo);
+    const ttlMs =
+      mode === 'history'
+        ? OKXAdapter.NATIVE_HISTORY_CACHE_TTL_MS
+        : OKXAdapter.NATIVE_PENDING_CACHE_TTL_MS;
+    const allCacheKey = `${mode}|${envFlag}|ALL`;
+    const cacheKey = `${mode}|${envFlag}|${instId || 'ALL'}`;
+    const now = Date.now();
+
+    const cachedAll = this.nativeGridListCache.get(allCacheKey);
+    if (cachedAll && now - cachedAll.at < ttlMs) {
+      this.lastNativeGridError = '';
+      return filterRows(cachedAll.rows);
     }
-    return [];
+    const cachedExact = this.nativeGridListCache.get(cacheKey);
+    if (cachedExact && now - cachedExact.at < ttlMs) {
+      this.lastNativeGridError = '';
+      return filterRows(cachedExact.rows);
+    }
+
+    const inFlightKey = instId ? cacheKey : allCacheKey;
+    let inFlight = this.nativeGridListInFlight.get(allCacheKey) || this.nativeGridListInFlight.get(inFlightKey);
+    if (!inFlight) {
+      const instFilter = instId ? `&instId=${encodeURIComponent(instId)}` : '';
+      const endpoint =
+        mode === 'history'
+          ? `/api/v5/tradingBot/grid/orders-algo-history?algoOrdType=contract_grid${instFilter}&limit=50`
+          : `/api/v5/tradingBot/grid/orders-algo-pending?algoOrdType=contract_grid${instFilter}&limit=50`;
+      const priority: 0 | 1 = mode === 'pending' ? 0 : 1;
+      inFlight = (async () => {
+        try {
+          const res = await this.requestWithEnvOverride(
+            'GET',
+            endpoint,
+            undefined,
+            true,
+            isDemo,
+            priority
+          );
+          if (res?.code === '0' && Array.isArray(res.data)) {
+            this.lastNativeGridError = '';
+            this.nativeGridListCache.set(inFlightKey, { at: Date.now(), rows: res.data });
+            return { ok: true, rows: res.data };
+          }
+          const msg = `OKX ${mode} code=${res?.code || '?'}: ${res?.msg || 'răspuns invalid'}`;
+          this.lastNativeGridError = msg;
+          return { ok: false, rows: [], error: msg };
+        } catch (err: any) {
+          const msg = err?.message || `Eroare OKX la citirea ${mode}`;
+          this.lastNativeGridError = msg;
+          return { ok: false, rows: [], error: msg };
+        } finally {
+          this.nativeGridListInFlight.delete(inFlightKey);
+        }
+      })();
+      this.nativeGridListInFlight.set(inFlightKey, inFlight);
+    }
+
+    const outcome = await inFlight;
+    if (!outcome.ok) {
+      return [];
+    }
+    return filterRows(outcome.rows);
   }
 
   /**
    * 7. Fetch Detailed Telemetry for a Native Contract Grid Bot on OKX:
    * GET /api/v5/tradingBot/grid/orders-algo-details?algoOrdType=contract_grid&algoId=...
    */
-  public async getNativeContractGridDetails(algoId: string, isDemo?: boolean): Promise<any | null> {
+  public async getNativeContractGridDetails(
+    algoId: string,
+    isDemo?: boolean,
+    options?: { throwOnError?: boolean; forceRefresh?: boolean }
+  ): Promise<any | null> {
     if (
       !this.hasCredentials() ||
       this.credentialsPermanentlyFailed ||
@@ -4105,62 +4423,69 @@ export class OKXAdapter implements IExecutionAdapter {
     ) {
       return null;
     }
-    try {
-      const res = await this.requestWithEnvOverride(
-        'GET',
-        `/api/v5/tradingBot/grid/orders-algo-details?algoOrdType=contract_grid&algoId=${encodeURIComponent(algoId)}`,
-        undefined,
-        true,
-        isDemo
-      );
-      if (res?.code === '0' && Array.isArray(res.data) && res.data.length > 0) {
-        return res.data[0];
-      }
-    } catch (err: any) {
-      const msg = err?.message || '';
-      if (msg && !msg.includes('51400')) {
-        this.lastNativeGridError = msg;
+    const envFlag = typeof isDemo === 'boolean' ? String(isDemo) : String(this.isDemo);
+    const cacheKey = `${algoId}|${envFlag}`;
+    if (!options?.forceRefresh) {
+      const cached = this.nativeGridDetailsCache.get(cacheKey);
+      if (cached && Date.now() - cached.at < OKXAdapter.NATIVE_DETAILS_CACHE_TTL_MS) {
+        return cached.row;
       }
     }
-    return null;
+
+    let inFlight = this.nativeGridDetailsInFlight.get(cacheKey);
+    if (!inFlight) {
+      inFlight = (async () => {
+        try {
+          const res = await this.requestWithEnvOverride(
+            'GET',
+            `/api/v5/tradingBot/grid/orders-algo-details?algoOrdType=contract_grid&algoId=${encodeURIComponent(algoId)}`,
+            undefined,
+            true,
+            isDemo,
+            0
+          );
+          if (res?.code === '0') {
+            const row = Array.isArray(res.data) && res.data.length > 0 ? res.data[0] : null;
+            if (this.nativeGridDetailsCache.size > 150) this.nativeGridDetailsCache.clear();
+            this.nativeGridDetailsCache.set(cacheKey, { at: Date.now(), row });
+            return { ok: true, row };
+          }
+          const codeStr = String(res?.code || '');
+          const msg = `OKX details code=${codeStr || '?'}: ${res?.msg || 'răspuns invalid'}`;
+          if (codeStr === '51400') {
+            return { ok: true, row: null };
+          }
+          this.lastNativeGridError = msg;
+          return { ok: false, row: null, error: msg };
+        } catch (err: any) {
+          const msg = err?.message || 'Eroare OKX la citirea orders-algo-details';
+          if (msg.includes('51400')) {
+            return { ok: true, row: null };
+          }
+          this.lastNativeGridError = msg;
+          return { ok: false, row: null, error: msg };
+        } finally {
+          this.nativeGridDetailsInFlight.delete(cacheKey);
+        }
+      })();
+      this.nativeGridDetailsInFlight.set(cacheKey, inFlight);
+    }
+
+    const outcome = await inFlight;
+    if (!outcome.ok && options?.throwOnError) {
+      throw new Error(outcome.error || 'OKX orders-algo-details error');
+    }
+    return outcome.row;
   }
 
   /**
    * 8. Fetch exact live positions held by a Native Contract Grid Bot on OKX:
    * GET /api/v5/tradingBot/grid/positions?algoOrdType=contract_grid&algoId=...
    */
-  public async getNativeContractGridPositions(algoId: string, isDemo?: boolean): Promise<any[]> {
-    if (
-      !this.hasCredentials() ||
-      this.credentialsPermanentlyFailed ||
-      this.ipWhitelistFailed ||
-      !algoId
-    ) {
-      return [];
-    }
-    try {
-      const res = await this.requestWithEnvOverride(
-        'GET',
-        `/api/v5/tradingBot/grid/positions?algoOrdType=contract_grid&algoId=${encodeURIComponent(algoId)}`,
-        undefined,
-        true,
-        isDemo
-      );
-      if (res?.code === '0' && Array.isArray(res.data)) {
-        return res.data;
-      }
-    } catch {}
-    return [];
-  }
-
-  /**
-   * 9. Fetch live or filled sub-orders of a Native Contract Grid Bot on OKX:
-   * GET /api/v5/tradingBot/grid/sub-orders?algoOrdType=contract_grid&algoId=...&type=live|filled
-   */
-  public async getNativeContractGridSubOrders(
+  public async getNativeContractGridPositions(
     algoId: string,
-    type: 'live' | 'filled' = 'live',
-    isDemo?: boolean
+    isDemo?: boolean,
+    options?: { throwOnError?: boolean; forceRefresh?: boolean }
   ): Promise<any[]> {
     if (
       !this.hasCredentials() ||
@@ -4170,19 +4495,136 @@ export class OKXAdapter implements IExecutionAdapter {
     ) {
       return [];
     }
-    try {
-      const res = await this.requestWithEnvOverride(
-        'GET',
-        `/api/v5/tradingBot/grid/sub-orders?algoOrdType=contract_grid&algoId=${encodeURIComponent(algoId)}&type=${type}`,
-        undefined,
-        true,
-        isDemo
-      );
-      if (res?.code === '0' && Array.isArray(res.data)) {
-        return res.data;
+    const envFlag = typeof isDemo === 'boolean' ? String(isDemo) : String(this.isDemo);
+    const cacheKey = `${algoId}|${envFlag}`;
+    if (!options?.forceRefresh) {
+      const cached = this.nativeGridPositionsCache.get(cacheKey);
+      if (cached && Date.now() - cached.at < OKXAdapter.NATIVE_POSITIONS_CACHE_TTL_MS) {
+        return cached.rows;
       }
-    } catch {}
-    return [];
+    }
+
+    let inFlight = this.nativeGridPositionsInFlight.get(cacheKey);
+    if (!inFlight) {
+      inFlight = (async () => {
+        try {
+          const res = await this.requestWithEnvOverride(
+            'GET',
+            `/api/v5/tradingBot/grid/positions?algoOrdType=contract_grid&algoId=${encodeURIComponent(algoId)}`,
+            undefined,
+            true,
+            isDemo,
+            0
+          );
+          if (res?.code === '0' && Array.isArray(res.data)) {
+            if (this.nativeGridPositionsCache.size > 150) this.nativeGridPositionsCache.clear();
+            this.nativeGridPositionsCache.set(cacheKey, { at: Date.now(), rows: res.data });
+            return { ok: true, rows: res.data };
+          }
+          const codeStr = String(res?.code || '');
+          if (codeStr === '51400') {
+            return { ok: true, rows: [] };
+          }
+          return {
+            ok: false,
+            rows: [],
+            error: `OKX grid/positions code=${codeStr || '?'}: ${res?.msg || 'răspuns invalid'}`,
+          };
+        } catch (err: any) {
+          const msg = err?.message || 'Eroare OKX la citirea grid/positions';
+          if (msg.includes('51400')) {
+            return { ok: true, rows: [] };
+          }
+          return { ok: false, rows: [], error: msg };
+        } finally {
+          this.nativeGridPositionsInFlight.delete(cacheKey);
+        }
+      })();
+      this.nativeGridPositionsInFlight.set(cacheKey, inFlight);
+    }
+
+    const outcome = await inFlight;
+    if (!outcome.ok && options?.throwOnError) {
+      throw new Error(outcome.error || 'OKX grid/positions error');
+    }
+    return outcome.rows;
+  }
+
+  /**
+   * 9. Fetch live or filled sub-orders of a Native Contract Grid Bot on OKX:
+   * GET /api/v5/tradingBot/grid/sub-orders?algoOrdType=contract_grid&algoId=...&type=live|filled
+   */
+  public async getNativeContractGridSubOrders(
+    algoId: string,
+    type: 'live' | 'filled' = 'live',
+    isDemo?: boolean,
+    options?: { throwOnError?: boolean; forceRefresh?: boolean }
+  ): Promise<any[]> {
+    if (
+      !this.hasCredentials() ||
+      this.credentialsPermanentlyFailed ||
+      this.ipWhitelistFailed ||
+      !algoId
+    ) {
+      return [];
+    }
+    const envFlag = typeof isDemo === 'boolean' ? String(isDemo) : String(this.isDemo);
+    const cacheKey = `${algoId}|${type}|${envFlag}`;
+    const ttlMs =
+      type === 'filled'
+        ? OKXAdapter.NATIVE_SUBORDERS_FILLED_CACHE_TTL_MS
+        : OKXAdapter.NATIVE_SUBORDERS_LIVE_CACHE_TTL_MS;
+    if (!options?.forceRefresh) {
+      const cached = this.nativeGridSubOrdersCache.get(cacheKey);
+      if (cached && Date.now() - cached.at < ttlMs) {
+        return cached.rows;
+      }
+    }
+
+    let inFlight = this.nativeGridSubOrdersInFlight.get(cacheKey);
+    if (!inFlight) {
+      inFlight = (async () => {
+        try {
+          const res = await this.requestWithEnvOverride(
+            'GET',
+            `/api/v5/tradingBot/grid/sub-orders?algoOrdType=contract_grid&algoId=${encodeURIComponent(algoId)}&type=${type}`,
+            undefined,
+            true,
+            isDemo,
+            1
+          );
+          if (res?.code === '0' && Array.isArray(res.data)) {
+            if (this.nativeGridSubOrdersCache.size > 200) this.nativeGridSubOrdersCache.clear();
+            this.nativeGridSubOrdersCache.set(cacheKey, { at: Date.now(), rows: res.data });
+            return { ok: true, rows: res.data };
+          }
+          const codeStr = String(res?.code || '');
+          if (codeStr === '51400') {
+            return { ok: true, rows: [] };
+          }
+          return {
+            ok: false,
+            rows: [],
+            error: `OKX grid/sub-orders(${type}) code=${codeStr || '?'}: ${res?.msg || 'răspuns invalid'}`,
+          };
+        } catch (err: any) {
+          const msg = err?.message || `Eroare OKX la citirea grid/sub-orders(${type})`;
+          if (msg.includes('51400')) {
+            return { ok: true, rows: [] };
+          }
+          return { ok: false, rows: [], error: msg };
+        } finally {
+          this.nativeGridSubOrdersInFlight.delete(cacheKey);
+        }
+      })();
+      this.nativeGridSubOrdersInFlight.set(cacheKey, inFlight);
+    }
+
+    const outcome = await inFlight;
+    if (!outcome.ok && options?.throwOnError) {
+      throw new Error(outcome.error || `OKX grid/sub-orders(${type}) error`);
+    }
+    return outcome.rows;
   }
 
   /**

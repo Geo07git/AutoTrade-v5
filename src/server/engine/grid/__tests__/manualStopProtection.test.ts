@@ -1828,6 +1828,7 @@ test('Bot #4214539138495918080: Break-Even closes at +0.80% (<= +1.00%), actualE
       code: '0',
       data: [{ bids: [['0.9530', '100']], asks: [['0.9536', '100']] }],
     });
+    (adapter as any).orderBookCache?.clear?.();
     const bookWithoutTs = await adapter.getOrderBook('BTW-USD_UM_XPERP-311024', 100);
     eq(bookWithoutTs.ts, undefined, 'OKXAdapter.getOrderBook returns undefined ts when OKX omits ts');
 
@@ -1902,6 +1903,7 @@ test('Bot #4214539138495918080: Break-Even closes at +0.80% (<= +1.00%), actualE
               code: '0',
               data: [{ bids: [['0.9530', '100']], asks: [['0.9536', '100']], ts: String(Date.now() - 45_000) }],
             });
+            (adapter as any).orderBookCache?.clear?.();
             return adapter.getOrderBook(inst, d);
           },
           getContractSpec: () => ({ ctVal: 1, ctMult: 1, ctType: 'linear' }),
