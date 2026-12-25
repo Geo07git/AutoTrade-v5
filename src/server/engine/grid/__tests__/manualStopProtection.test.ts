@@ -4,10 +4,14 @@ import path from 'path';
 import type { BtcMonitoredBot, XPerpAutoManagementConfig } from '../../../../shared/types';
 import {
   buildCloseAuditRecord,
+  computeMinimumAcceptedPnlPct,
+  computeMinimumAcceptedPnlUSD,
+  evaluateExecutionToleranceGate,
   evaluateManualStopProtection,
   MANUAL_STOP_BOOK_STALE_DEFAULT_MS,
   MANUAL_STOP_STALE_DEFAULT_MS,
   reconcileCloseAuditWithClosedBot,
+  resolveExecutionToleranceConfig,
   resolveManualStopConfig,
 } from '../manualStopProtection';
 import {
@@ -1238,6 +1242,10 @@ test('POST /api/bot/btc-signals/config whitelists TB5 Close Guard fields and mon
   ok(routeSlice.includes('cleanAuto.maxManualStopLossPct'), 'cleanAuto whitelists maxManualStopLossPct');
   ok(routeSlice.includes('cleanAuto.allowForceStop'), 'cleanAuto whitelists allowForceStop');
   ok(routeSlice.includes('v < 0 || v > 100'), 'server route validates maxManualStopLossPct range 0..100');
+  ok(routeSlice.includes('cleanAuto.executionTolerancePct'), 'cleanAuto whitelists executionTolerancePct');
+  ok(routeSlice.includes('cleanAuto.executionToleranceMaxWaitMs'), 'cleanAuto whitelists executionToleranceMaxWaitMs');
+  ok(routeSlice.includes('tol < 0 || tol > 50'), 'server route validates executionTolerancePct range 0..50');
+  ok(routeSlice.includes('waitMs < 5000 || waitMs > 300000'), 'server route validates executionToleranceMaxWaitMs range 5000..300000');
 
   const dir = makeTempDir();
   try {
@@ -2005,6 +2013,628 @@ test('Bot #4214539138495918080: Break-Even closes at +0.80% (<= +1.00%), actualE
   } finally {
     fs.rmSync(dirNoClosePx, { recursive: true, force: true });
     fs.rmSync(dirWithClosePx, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 13. Execution Tolerance: Pure Formula, Gate States & Wait Timeout Decisions
+// ---------------------------------------------------------------------------
+test('Execution Tolerance pure formula computes exact minimumAcceptedPnL and enforces WAIT / EXECUTE / TIMEOUT / EMERGENCY_BYPASS', () => {
+  const cfg = resolveExecutionToleranceConfig({
+    executionTolerancePct: 5,
+    executionToleranceMaxWaitMs: 45_000,
+  });
+  eq(cfg.executionTolerancePct, 5, 'keeps 5% tolerance');
+  eq(cfg.executionToleranceMaxWaitMs, 45_000, 'keeps 45s max wait');
+
+  const clamped = resolveExecutionToleranceConfig({
+    executionTolerancePct: 99,
+    executionToleranceMaxWaitMs: 1_000,
+  });
+  eq(clamped.executionTolerancePct, 50, 'clamps tolerance to max 50%');
+  eq(clamped.executionToleranceMaxWaitMs, 5_000, 'clamps max wait to min 5s');
+
+  // Prompt example: trigger at +4%, tolerance 5% => minimum +3.80%
+  const minPct = computeMinimumAcceptedPnlPct(4.0, 5);
+  eq(minPct, 3.8, '+4% with 5% tolerance yields exact +3.80%');
+  eq(computeMinimumAcceptedPnlUSD(4.0, 5), 3.8, '+$4.00 with 5% tolerance yields exact +$3.80');
+
+  const pending = {
+    algoId: '4214779982041833472',
+    instId: 'BTW-USD_UM_XPERP-311024',
+    closeSource: 'TRAILING_TP' as const,
+    sourceLabel: 'Trailing TP',
+    triggerFloorPct: 3.5,
+    initialEstimatedPnlPct: 4.0,
+    initialEstimatedPnlUSD: 0.56,
+    minimumAcceptedPnlPct: minPct,
+    minimumAcceptedPnlUSD: computeMinimumAcceptedPnlUSD(0.56, 5),
+    executionTolerancePct: 5,
+    startedAt: NOW_MS,
+    expiresAt: NOW_MS + 45_000,
+    lastReevaluatedAt: NOW_MS,
+    lastReevaluatedPnlPct: 4.0,
+    lastReevaluatedPnlUSD: 0.56,
+    reevaluationsCount: 0,
+    status: 'WAITING' as const,
+  };
+
+  // Reevaluated >= +3.80% => EXECUTE
+  const passExact = evaluateExecutionToleranceGate({
+    pending,
+    reevaluatedPnlPct: 3.8,
+    dataStatus: 'VALID',
+    nowMs: NOW_MS + 2_000,
+  });
+  eq(passExact.action, 'EXECUTE', 'executes when reevaluated PnL equals +3.80%');
+  eq(passExact.outcome, 'CONFIRMED_WITHIN_TOLERANCE', 'records CONFIRMED_WITHIN_TOLERANCE');
+
+  // Reevaluated < +3.80% => WAIT
+  const belowMin = evaluateExecutionToleranceGate({
+    pending,
+    reevaluatedPnlPct: 3.55,
+    dataStatus: 'VALID',
+    nowMs: NOW_MS + 5_000,
+  });
+  eq(belowMin.action, 'WAIT', 'waits when reevaluated PnL (+3.55%) < +3.80%');
+  eq(belowMin.outcome, 'WAIT_PENDING', 'records WAIT_PENDING');
+  eq(belowMin.minimumAcceptedPnlPct, 3.8, 'keeps minimumAcceptedPnlPct fixed at +3.80%');
+
+  // Timeout recovered above trigger floor (+3.65% > +3.50%) => EXPIRED_RECOVERED
+  const recovered = evaluateExecutionToleranceGate({
+    pending,
+    reevaluatedPnlPct: 3.65,
+    dataStatus: 'VALID',
+    nowMs: NOW_MS + 46_000,
+  });
+  eq(recovered.action, 'EXPIRED_RECOVERED', 'resumes ARMED monitoring if recovered above floor at timeout');
+  eq(recovered.outcome, 'WAIT_TIMEOUT_RECOVERED_ABOVE_FLOOR', 'records WAIT_TIMEOUT_RECOVERED_ABOVE_FLOOR');
+
+  // Timeout still below floor (+3.20% <= +3.50%) => EXPIRED_EXECUTE
+  const expiredExec = evaluateExecutionToleranceGate({
+    pending,
+    reevaluatedPnlPct: 3.2,
+    dataStatus: 'VALID',
+    nowMs: NOW_MS + 46_000,
+  });
+  eq(expiredExec.action, 'EXPIRED_EXECUTE', 'executes fallback on timeout if PnL <= trigger floor');
+  eq(expiredExec.outcome, 'WAIT_TIMEOUT_EXECUTED', 'records WAIT_TIMEOUT_EXECUTED');
+
+  // Unblockable emergency bypass
+  const bypass = evaluateExecutionToleranceGate({
+    pending,
+    reevaluatedPnlPct: 2.0,
+    dataStatus: 'VALID',
+    nowMs: NOW_MS + 5_000,
+    isEmergencyBypass: true,
+  });
+  eq(bypass.action, 'BYPASS', 'emergency path never blocked by execution tolerance');
+  eq(bypass.outcome, 'EMERGENCY_BYPASS', 'records EMERGENCY_BYPASS');
+});
+
+// ---------------------------------------------------------------------------
+// 14. End-to-End Two-Stage Confirmation (Trailing TP & Break-Even), Fixed Ref, Emergency Bypass & OKX Confirmation
+// ---------------------------------------------------------------------------
+test('Two-stage execution tolerance freezes Stage 1 ref, re-evaluates fresh L2+suborders+positions, waits below 3.80%, executes on recovery, confirms OKX zero pos, and never blocks emergency close', async () => {
+  const dir1 = makeTempDir();
+  const dir2 = makeTempDir();
+  try {
+    // Scenario A: Trailing TP triggers at ~+4.00% -> Stage 2 live L2 slippage drops to ~+3.50% -> WAITS without recalculating initial ref -> next dip +3.20% still keeps ref +4.00% -> recovers to +3.85% -> EXECUTES & confirms OKX terminal state + zero residual position
+    let botState: 'running' | 'no_close_position' | 'stopped' = 'running';
+    let totalPnlUSD = 5.6; // peak +5.60% on $100 margin -> pullback 1.6pp (floor +4.60%)
+    let gridProfitUSD = 4.6;
+    let floatProfitUSD = 1.0;
+    let bidPx = 99.95;
+    let bidQty = 50;
+    let posContracts = '1';
+    let detailsCalls = 0;
+    let posCalls = 0;
+    let subOrderCalls = 0;
+    let orderBookCalls = 0;
+    let dropStage2BidOnThisSync = false;
+    let triggerSyncObCalls = 0;
+    const stopCalls: string[] = [];
+    const closePosCalls: string[] = [];
+
+    const makeRaw = () => ({
+      algoId: '7009000000000000001',
+      instId: 'BTW-USD_UM_XPERP-311024',
+      direction: 'neutral',
+      state: botState,
+      last: '100',
+      minPx: '90',
+      maxPx: '110',
+      gridNum: '20',
+      lever: '10',
+      actualLever: '5.0',
+      investment: '100',
+      investmentCcy: 'USDC',
+      liqPx: '60',
+      tpRatio: '0.20',
+      slRatio: '0.20',
+      totalPnl: String(totalPnlUSD),
+      gridProfit: String(gridProfitUSD),
+      floatProfit: String(floatProfitUSD),
+      fee: '0',
+      fundingFee: '0',
+      arbitrageNum: '40',
+      closePx: botState === 'stopped' ? '99.92' : undefined,
+      cTime: String(Date.now() - 3_600_000),
+      uTime: String(Date.now()),
+    });
+
+    const monitorA = new BtcXPerpSignalMonitor(
+      {
+        hasCredentials: () => true,
+        isCredentialsPermanentlyFailed: () => false,
+        resolveLiveInstrumentId: async () => 'BTW-USD_UM_XPERP-311024',
+        getKlines: async () => [],
+        getTickerPrice: async () => 100,
+        fetchMarketIntelligenceExtras: async () => ({
+          openInterestUSD: 10_000_000,
+          fundingRatePct: 0.01,
+          nextFundingRatePct: 0.01,
+          orderBookImbalance: 0,
+          orderBookDepthUSD: 250_000,
+          spreadBps: 5,
+        }),
+        getNativeContractGridBots: async (mode) =>
+          mode === 'pending'
+            ? botState === 'running'
+              ? [makeRaw()]
+              : []
+            : botState !== 'running'
+            ? [makeRaw()]
+            : [],
+        getNativeContractGridDetails: async () => {
+          detailsCalls++;
+          return makeRaw();
+        },
+        getNativeContractGridPositions: async () => {
+          posCalls++;
+          return Number(posContracts) === 0
+            ? []
+            : [{ pos: posContracts, avgPx: '99', notionalUsd: String(Number(posContracts) * 100), posSide: 'long' }];
+        },
+        getNativeContractGridSubOrders: async () => {
+          subOrderCalls++;
+          return [];
+        },
+        getOrderBook: async () => {
+          orderBookCalls++;
+          if (dropStage2BidOnThisSync) {
+            triggerSyncObCalls++;
+            if (triggerSyncObCalls >= 2) {
+              bidPx = 99.60; // Stage 2 live re-eval drops to +3.50% < +3.80% min!
+              dropStage2BidOnThisSync = false;
+            }
+          }
+          return {
+            bids: [[bidPx, bidQty]],
+            asks: [[100.05, 50]],
+            ts: Date.now(),
+          };
+        },
+        getContractSpec: () => ({ ctVal: 1, ctMult: 1, ctType: 'linear' }),
+      },
+      {
+        asset: 'TOP_MOVER',
+        dataDir: dir1,
+        postCloseVerifyDelayMs: 0,
+        trailingControlPort: {
+          amendNativeContractGrid: async () => true,
+          stopNativeContractGrid: async (p) => {
+            stopCalls.push(p.algoId);
+            // First returns no_close_position with residual 0.5 contracts to test post-close verification & close-position fallback!
+            botState = 'no_close_position';
+            posContracts = '0.5';
+            totalPnlUSD = 3.84;
+            floatProfitUSD = -0.76;
+            return true;
+          },
+          closeNativeContractGridPosition: async (p) => {
+            closePosCalls.push(p.algoId);
+            botState = 'stopped';
+            posContracts = '0';
+            return true;
+          },
+          getTakerFeeRate: () => 0.001,
+        },
+      }
+    );
+
+    monitorA.updateConfig({
+      trackedAlgoIds: ['7009000000000000001'],
+      autoManagement: {
+        ...DEFAULT_AUTO_MANAGEMENT_CONFIG,
+        autoAttachTrailingTp: false,
+        autoBreakEvenLock: false,
+        manualStopProtectionEnabled: true,
+        maxManualStopLossPct: 1.0,
+        executionTolerancePct: 5,
+        executionToleranceMaxWaitMs: 45_000,
+      },
+    });
+
+    await monitorA.syncMonitoredBots();
+    await monitorA.configureBotTrailingTp({
+      algoId: '7009000000000000001',
+      enabled: true,
+      initialTpPct: 4.5,
+      pullbackPp: 1.0,
+      reserveTpPct: 20,
+    });
+    // Peak +5.60% -> pullback floor +4.60%
+    const armedRes = await monitorA.syncMonitoredBots();
+    eq(armedRes.activeBots[0]?.trailingTp?.status, 'ARMED', 'Trailing TP armed at +5.60%');
+
+    // Trigger at +4.10% gross (Stage 1 bid=100.00 => 4.10 - 0.10 fee = +4.00%, minAccepted = +3.80%)
+    // Stage 2 re-eval flips bidPx=99.60 => +3.50% < +3.80% -> WAIT!
+    totalPnlUSD = 4.1;
+    floatProfitUSD = -0.5;
+    bidPx = 100.0;
+    detailsCalls = 0;
+    posCalls = 0;
+    subOrderCalls = 0;
+    orderBookCalls = 0;
+    triggerSyncObCalls = 0;
+    dropStage2BidOnThisSync = true;
+    const waitRes1 = await monitorA.syncMonitoredBots();
+    eq(stopCalls.length, 0, 'does not call stop-order-algo when Stage 2 reeval (+3.50%) < +3.80%');
+    const waitState1 = waitRes1.activeBots[0]?.executionToleranceWait;
+    ok(Boolean(waitState1), 'attaches executionToleranceWait onto active bot');
+    eq(waitState1?.status, 'WAITING', 'sets status WAITING');
+    approx(waitState1?.initialEstimatedPnlPct, 4.0, 0.02, 'fixes initialEstimatedPnlPct at +4.00%');
+    approx(waitState1?.minimumAcceptedPnlPct, 3.8, 0.02, 'computes minimumAcceptedPnlPct at +3.80%');
+    approx(waitState1?.lastReevaluatedPnlPct, 3.6, 0.02, 'records Stage 2 reevaluated PnL +3.60%');
+    ok(detailsCalls >= 2 && posCalls >= 2 && subOrderCalls >= 2 && orderBookCalls >= 2, 'Stage 2 re-queried fresh OKX details, positions, sub-orders & L2 book');
+
+    // Second WAIT check dips further to +3.20% -> reference MUST remain fixed at +4.00% / +3.80% (never recalculated down!)
+    bidPx = 99.30; // -0.70 slippage - 0.0993 fee => 4.10 - 0.80 = +3.30% < +3.80%
+    const waitRes2 = await monitorA.syncMonitoredBots();
+    eq(stopCalls.length, 0, 'still waits on second check (+3.30% < +3.80%)');
+    const waitState2 = waitRes2.activeBots[0]?.executionToleranceWait;
+    approx(waitState2?.initialEstimatedPnlPct, 4.0, 0.02, 'initialEstimatedPnlPct never recalculated down');
+    approx(waitState2?.minimumAcceptedPnlPct, 3.8, 0.02, 'minimumAcceptedPnlPct stays locked at +3.80%');
+    eq(waitState2?.reevaluationsCount, 2, 'increments reevaluationsCount cleanly');
+
+    // Third check recovers to +3.85% >= +3.80% -> EXECUTES + post-close confirms no_close_position -> close-position -> stopped + pos=0!
+    bidPx = 99.85; // -0.15 slippage - 0.0999 fee => 4.10 - 0.25 = +3.85% >= +3.80%
+    await monitorA.syncMonitoredBots();
+    eq(stopCalls.length, 1, 'executes stop-order-algo once reevaluated PnL recovers >= +3.80%');
+    eq(closePosCalls.length, 1, 'calls close-position fallback during OKX confirmation when no_close_position has residual 0.5 pos');
+
+    const closedStatus = monitorA.getFullStatus();
+    const audit = closedStatus.recentCloseAuditRecords?.find((r) => r.algoId === '7009000000000000001');
+    ok(Boolean(audit), 'persists close audit record immediately on close');
+    eq(audit?.executionGateOutcome, 'CONFIRMED_WITHIN_TOLERANCE', 'audit records CONFIRMED_WITHIN_TOLERANCE');
+    approx(audit?.initialEstimatedPnlPct, 4.0, 0.02, 'audit preserves initial +4.00% reference');
+    approx(audit?.minimumAcceptedPnlPct, 3.8, 0.02, 'audit preserves +3.80% minimum accepted');
+    approx(audit?.reevaluatedEstimatedPnlPct, 3.85, 0.02, 'audit records Stage 2 confirming +3.85%');
+    eq(audit?.okxTerminalState, 'stopped', 'confirms OKX terminal state = stopped');
+    eq(audit?.okxTerminalPositionContracts, 0, 'confirms OKX terminal position = 0');
+    eq(audit?.finalNetPnlPct, 3.84, 'reconciles final OKX net PnL immediately');
+
+    // Scenario B: Break-Even wait is immediately bypassed by Emergency / Force Stop + AUTO-LIMIT bot bypasses native gate
+    let emergBotState: 'running' | 'stopped' = 'running';
+    let emergPnl = 4.0; // netRealizable > +3.0% activates BE (floor +1.0%)
+    let emergBid = 100.0;
+    const emergStopCalls: string[] = [];
+    const autoLimitStopCalls: string[] = [];
+    let dropEmergStage2Bid = false;
+    let emergSyncObCalls = 0;
+
+    const makeRawB = () => ({
+      algoId: '7009000000000000002',
+      instId: 'ETH-USD_UM_XPERP-310530',
+      direction: 'long',
+      state: emergBotState,
+      last: '100',
+      minPx: '90',
+      maxPx: '110',
+      gridNum: '20',
+      lever: '10',
+      actualLever: '5.0',
+      investment: '100',
+      investmentCcy: 'USDC',
+      liqPx: '60',
+      tpRatio: '0.20',
+      slRatio: '0.20',
+      totalPnl: String(emergPnl),
+      gridProfit: '1.0',
+      floatProfit: String(emergPnl - 1.0),
+      fee: '0',
+      fundingFee: '0',
+      arbitrageNum: '10',
+      cTime: String(Date.now() - 3_600_000),
+      uTime: String(Date.now()),
+    });
+
+    const monitorB = new BtcXPerpSignalMonitor(
+      {
+        hasCredentials: () => true,
+        isCredentialsPermanentlyFailed: () => false,
+        resolveLiveInstrumentId: async () => 'ETH-USD_UM_XPERP-310530',
+        getKlines: async () => [],
+        getTickerPrice: async () => 100,
+        fetchMarketIntelligenceExtras: async () => ({
+          openInterestUSD: 10_000_000,
+          fundingRatePct: 0.01,
+          nextFundingRatePct: 0.01,
+          orderBookImbalance: 0,
+          orderBookDepthUSD: 250_000,
+          spreadBps: 5,
+        }),
+        getNativeContractGridBots: async (mode) =>
+          mode === 'pending'
+            ? emergBotState === 'running'
+              ? [makeRawB()]
+              : []
+            : emergBotState === 'stopped'
+            ? [makeRawB()]
+            : [],
+        getNativeContractGridDetails: async () => makeRawB(),
+        getNativeContractGridPositions: async () =>
+          emergBotState === 'stopped'
+            ? []
+            : [{ pos: '1', avgPx: '99', notionalUsd: '100', posSide: 'long' }],
+        getOrderBook: async () => {
+          if (dropEmergStage2Bid) {
+            emergSyncObCalls++;
+            if (emergSyncObCalls >= 2) {
+              emergBid = 99.60; // drops to +0.50% < minimum +0.855%
+              dropEmergStage2Bid = false;
+            }
+          }
+          return {
+            bids: [[emergBid, 50]],
+            asks: [[100.05, 50]],
+            ts: Date.now(),
+          };
+        },
+        getContractSpec: () => ({ ctVal: 1, ctMult: 1, ctType: 'linear' }),
+      },
+      {
+        asset: 'ETH',
+        dataDir: dir2,
+        postCloseVerifyDelayMs: 0,
+        onStopBotViaTradeBot: async (algoId) => {
+          autoLimitStopCalls.push(algoId);
+          return { success: true };
+        },
+        trailingControlPort: {
+          amendNativeContractGrid: async () => true,
+          stopNativeContractGrid: async (p) => {
+            emergStopCalls.push(p.algoId);
+            emergBotState = 'stopped';
+            return true;
+          },
+          closeNativeContractGridPosition: async () => true,
+          getTakerFeeRate: () => 0.001,
+        },
+      }
+    );
+
+    monitorB.updateConfig({
+      trackedAlgoIds: ['7009000000000000002'],
+      autoManagement: {
+        ...DEFAULT_AUTO_MANAGEMENT_CONFIG,
+        autoAttachTrailingTp: false,
+        autoBreakEvenLock: true,
+        enableProgressiveProfitLock: false,
+        breakEvenActivatePct: 3.0,
+        breakEvenFloorPct: 1.0,
+        profitLockConfirmations: 1,
+        manualStopProtectionEnabled: true,
+        maxManualStopLossPct: 1.0,
+        executionTolerancePct: 5,
+        executionToleranceMaxWaitMs: 45_000,
+      },
+    });
+
+    await monitorB.syncMonitoredBots(); // Arms Break-Even at +3.2%
+    emergPnl = 1.0; // Stage 1 est = 1.0 - 0.1 = +0.90%, minAccepted = +0.855%, Stage 2 drops to +0.50% => WAITS!
+    emergBid = 100.0;
+    emergSyncObCalls = 0;
+    dropEmergStage2Bid = true;
+    const beWait = await monitorB.syncMonitoredBots();
+    eq(emergStopCalls.length, 0, 'Break-Even enters WAITING when Stage 2 drops below tolerance');
+    eq(beWait.activeBots[0]?.executionToleranceWait?.status, 'WAITING', 'Break-Even wait active');
+
+    // Unblockable emergency STOP while WAITING executes immediately with EMERGENCY_BYPASS
+    const emergRes = await monitorB.controlActiveBot({
+      algoId: '7009000000000000002',
+      action: 'stop',
+      closeSource: 'IA_ASG_EMERGENCY',
+      sourceLabel: 'IA-ASG Emergency Test',
+      isCriticalSafetyException: true,
+      exceptionJustification: 'Critical liquidation risk test',
+    });
+    eq(emergRes.success, true, 'IA_ASG_EMERGENCY bypasses execution tolerance wait immediately');
+    eq(emergStopCalls.length, 1, 'stopNativeContractGrid executed immediately on emergency');
+    eq(emergRes.auditRecord?.executionGateOutcome, 'EMERGENCY_BYPASS', 'audit records EMERGENCY_BYPASS');
+    eq(
+      (monitorB as any).state.botExecutionWaitStates?.['7009000000000000002'],
+      undefined,
+      'clears pending wait state after emergency bypass'
+    );
+
+    // AUTO-LIMIT bot ('grid...') delegates directly to onStopBotViaTradeBot untouched
+    const autoRes = await (monitorB as any).executeNativeProfitExitWithTolerance({
+      bot: makeValidBot({ algoId: 'grid_btc_autolimit_1', instId: 'BTC-USD_UM_XPERP' }),
+      closeSource: 'BREAK_EVEN',
+      sourceLabel: 'BE Auto-Limit',
+      triggerFloorPct: 1.0,
+      initialDisplayNetPct: 1.0,
+    });
+    eq(autoRes.status, 'EXECUTED', 'AUTO-LIMIT path stays untouched and routes directly');
+    eq(autoLimitStopCalls[0], 'grid_btc_autolimit_1', 'calls onStopBotViaTradeBot without tolerance delay');
+
+    // Scenario C: Max wait expiration when recovered above floor cancels wait cleanly; when still below floor executes fallback
+    let plBotState: 'running' | 'stopped' = 'running';
+    let plPnl = 2.5;
+    let plBid = 100.0;
+    const plStopCalls: string[] = [];
+    let dropPlStage2 = false;
+    let plObCalls = 0;
+    const dir3 = makeTempDir();
+    try {
+      const makeRawC = () => ({
+        algoId: '7009000000000000003',
+        instId: 'ZEC-USD_UM_XPERP-310530',
+        direction: 'long',
+        state: plBotState,
+        last: '100',
+        minPx: '90',
+        maxPx: '110',
+        gridNum: '20',
+        lever: '10',
+        actualLever: '5.0',
+        investment: '100',
+        investmentCcy: 'USDC',
+        liqPx: '60',
+        tpRatio: '0.20',
+        slRatio: '0.20',
+        totalPnl: String(plPnl),
+        gridProfit: '1.5',
+        floatProfit: String(plPnl - 1.5),
+        fee: '0',
+        fundingFee: '0',
+        arbitrageNum: '12',
+        cTime: String(Date.now() - 3_600_000),
+        uTime: String(Date.now()),
+      });
+      const monitorC = new BtcXPerpSignalMonitor(
+        {
+          hasCredentials: () => true,
+          isCredentialsPermanentlyFailed: () => false,
+          resolveLiveInstrumentId: async () => 'ZEC-USD_UM_XPERP-310530',
+          getKlines: async () => [],
+          getTickerPrice: async () => 100,
+          fetchMarketIntelligenceExtras: async () => ({
+            openInterestUSD: 10_000_000,
+            fundingRatePct: 0.01,
+            nextFundingRatePct: 0.01,
+            orderBookImbalance: 0,
+            orderBookDepthUSD: 250_000,
+            spreadBps: 5,
+          }),
+          getNativeContractGridBots: async (mode) =>
+            mode === 'pending'
+              ? plBotState === 'running'
+                ? [makeRawC()]
+                : []
+              : plBotState === 'stopped'
+              ? [makeRawC()]
+              : [],
+          getNativeContractGridDetails: async () => makeRawC(),
+          getNativeContractGridPositions: async () =>
+            plBotState === 'stopped' ? [] : [{ pos: '1', avgPx: '99', notionalUsd: '100', posSide: 'long' }],
+          getOrderBook: async () => {
+            if (dropPlStage2) {
+              plObCalls++;
+              if (plObCalls >= 2) {
+                plBid = 99.65;
+                dropPlStage2 = false;
+              }
+            }
+            return { bids: [[plBid, 50]], asks: [[100.05, 50]], ts: Date.now() };
+          },
+          getContractSpec: () => ({ ctVal: 1, ctMult: 1, ctType: 'linear' }),
+        },
+        {
+          asset: 'ZEC',
+          dataDir: dir3,
+          postCloseVerifyDelayMs: 0,
+          trailingControlPort: {
+            amendNativeContractGrid: async () => true,
+            stopNativeContractGrid: async (p) => {
+              plStopCalls.push(p.algoId);
+              plBotState = 'stopped';
+              return true;
+            },
+            closeNativeContractGridPosition: async () => true,
+            getTakerFeeRate: () => 0.001,
+          },
+        }
+      );
+      monitorC.updateConfig({
+        trackedAlgoIds: ['7009000000000000003'],
+        autoManagement: {
+          ...DEFAULT_AUTO_MANAGEMENT_CONFIG,
+          autoAttachTrailingTp: false,
+          autoBreakEvenLock: true,
+          enableProgressiveProfitLock: true,
+          breakEvenActivatePct: 3.0,
+          breakEvenFloorPct: 1.0,
+          profitLockConfirmations: 1,
+          manualStopProtectionEnabled: true,
+          maxManualStopLossPct: 1.0,
+          executionTolerancePct: 5,
+          executionToleranceMaxWaitMs: 5_000,
+        },
+      });
+      await monitorC.syncMonitoredBots(); // sync baseline
+      const testBot = monitorC.getFullStatus().activeBots[0];
+      // Simulate Profit-Lock trigger at +2.50% -> Stage 2 drops -> WAITING -> timeout recovers above floor -> resumes monitoring
+      plBid = 100.0;
+      plObCalls = 0;
+      dropPlStage2 = true;
+      const w1 = await (monitorC as any).executeNativeProfitExitWithTolerance({
+        bot: testBot,
+        closeSource: 'PROFIT_LOCK',
+        sourceLabel: 'Profit-Lock',
+        triggerFloorPct: 2.2,
+        initialDisplayNetPct: 2.4,
+      });
+      eq(w1.status, 'WAITING', 'Profit-Lock enters WAITING when Stage 2 drops below minAccepted');
+      // Force expiration with PnL recovered above triggerFloorPct (+2.40% > +2.20%, still below minAccepted? Set tol floor at +2.45% and triggerFloorPct=2.20)
+      (monitorC as any).state.botExecutionWaitStates['7009000000000000003'].minimumAcceptedPnlPct = 2.6;
+      (monitorC as any).state.botExecutionWaitStates['7009000000000000003'].expiresAt = Date.now() - 100;
+      plBid = 100.0; // est = +2.40% (> 2.20% trigger floor, < 2.60% min)
+      const recRes = await (monitorC as any).executeNativeProfitExitWithTolerance({
+        bot: testBot,
+        closeSource: 'PROFIT_LOCK',
+        sourceLabel: 'Profit-Lock',
+        triggerFloorPct: 2.2,
+        initialDisplayNetPct: 2.4,
+      });
+      eq(recRes.status, 'EXPIRED_RECOVERED', 'cancels wait & resumes monitoring when timeout sees PnL > triggerFloorPct');
+      eq(plStopCalls.length, 0, 'does not stop bot when recovered above triggerFloorPct at timeout');
+
+      // Re-arm wait and expire below triggerFloorPct -> executes fallback WAIT_TIMEOUT_EXECUTED
+      dropPlStage2 = true;
+      plObCalls = 0;
+      plBid = 100.0;
+      await (monitorC as any).executeNativeProfitExitWithTolerance({
+        bot: testBot,
+        closeSource: 'PROFIT_LOCK',
+        sourceLabel: 'Profit-Lock',
+        triggerFloorPct: 2.2,
+        initialDisplayNetPct: 2.4,
+      });
+      (monitorC as any).state.botExecutionWaitStates['7009000000000000003'].expiresAt = Date.now() - 100;
+      plBid = 99.65; // +2.05% <= 2.20% trigger floor -> timeout executes fallback
+      const execTimeoutRes = await (monitorC as any).executeNativeProfitExitWithTolerance({
+        bot: testBot,
+        closeSource: 'PROFIT_LOCK',
+        sourceLabel: 'Profit-Lock',
+        triggerFloorPct: 2.2,
+        initialDisplayNetPct: 2.4,
+      });
+      eq(execTimeoutRes.status, 'EXECUTED', 'executes fallback stop on timeout while below floor');
+      eq(plStopCalls.length, 1, 'stopNativeContractGrid called on WAIT_TIMEOUT_EXECUTED');
+      eq(
+        execTimeoutRes.closeRes?.auditRecord?.executionGateOutcome,
+        'WAIT_TIMEOUT_EXECUTED',
+        'records WAIT_TIMEOUT_EXECUTED outcome'
+      );
+    } finally {
+      fs.rmSync(dir3, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(dir1, { recursive: true, force: true });
+    fs.rmSync(dir2, { recursive: true, force: true });
   }
 });
 

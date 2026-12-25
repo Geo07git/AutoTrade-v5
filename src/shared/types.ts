@@ -2369,6 +2369,7 @@ export interface BtcMonitoredBot {
   filledSubOrderSummary?: XPerpFilledSubOrderSummary;
   monitoringTelemetry?: XPerpBotMonitoringTelemetry;
   closeTelemetry?: XPerpCloseAuditRecord;
+  executionToleranceWait?: XPerpPendingExecutionExitState;
   cTime: number;
   uTime: number;
   confirmedClosedAt?: number;
@@ -2416,6 +2417,8 @@ export interface XPerpAutoManagementConfig {
   manualStopProtectionEnabled?: boolean;
   maxManualStopLossPct?: number;
   allowForceStop?: boolean;
+  executionTolerancePct?: number;
+  executionToleranceMaxWaitMs?: number;
 }
 
 export type XPerpManualStopDecision = 'ALLOW_STOP' | 'BLOCK_STOP';
@@ -2527,6 +2530,47 @@ export interface XPerpCloseAuditRecord {
   exceptionJustification?: string;
   closeSucceeded?: boolean;
   closeError?: string;
+  initialEstimatedPnlPct?: number | null;
+  initialEstimatedPnlUSD?: number | null;
+  minimumAcceptedPnlPct?: number | null;
+  minimumAcceptedPnlUSD?: number | null;
+  executionTolerancePct?: number | null;
+  reevaluatedEstimatedPnlPct?: number | null;
+  reevaluatedEstimatedPnlUSD?: number | null;
+  executionGateOutcome?: XPerpExecutionToleranceOutcome | null;
+  executionWaitDurationMs?: number | null;
+  executionReevaluationsCount?: number | null;
+  okxTerminalState?: string | null;
+  okxTerminalPositionContracts?: number | null;
+  okxTerminalConfirmedAt?: number | null;
+}
+
+export type XPerpExecutionToleranceOutcome =
+  | 'CONFIRMED_WITHIN_TOLERANCE'
+  | 'WAIT_PENDING'
+  | 'WAIT_TIMEOUT_EXECUTED'
+  | 'WAIT_TIMEOUT_RECOVERED_ABOVE_FLOOR'
+  | 'EMERGENCY_BYPASS'
+  | 'ALREADY_STOPPED_ON_OKX';
+
+export interface XPerpPendingExecutionExitState {
+  algoId: string;
+  instId: string;
+  closeSource: 'BREAK_EVEN' | 'PROFIT_LOCK' | 'TRAILING_TP';
+  sourceLabel: string;
+  triggerFloorPct: number;
+  initialEstimatedPnlPct: number;
+  initialEstimatedPnlUSD: number | null;
+  minimumAcceptedPnlPct: number;
+  minimumAcceptedPnlUSD: number | null;
+  executionTolerancePct: number;
+  startedAt: number;
+  expiresAt: number;
+  lastReevaluatedAt: number;
+  lastReevaluatedPnlPct: number | null;
+  lastReevaluatedPnlUSD: number | null;
+  reevaluationsCount: number;
+  status: 'WAITING';
 }
 
 export type XPerpInventoryAction =

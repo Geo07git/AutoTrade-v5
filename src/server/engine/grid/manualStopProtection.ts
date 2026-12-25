@@ -5,14 +5,18 @@ import type {
   XPerpCloseAuditRecord,
   XPerpCloseProtectionDecision,
   XPerpCloseSource,
+  XPerpExecutionToleranceOutcome,
   XPerpManualStopDataStatus,
   XPerpManualStopEvaluation,
+  XPerpPendingExecutionExitState,
 } from '../../../shared/types';
 import { computeContractNotionalUSD, type ContractNotionalSpec } from '../../exchange/OKXAdapter';
 
 export const MANUAL_STOP_STALE_DEFAULT_MS = 180_000;
 export const MANUAL_STOP_BOOK_STALE_DEFAULT_MS = 30_000;
 export const MANUAL_STOP_DEFAULT_MAX_LOSS_PCT = 1.0;
+export const DEFAULT_EXECUTION_TOLERANCE_PCT = 5;
+export const DEFAULT_EXECUTION_TOLERANCE_MAX_WAIT_MS = 45_000;
 
 export interface ManualStopOrderBookInput {
   bids: [number, number][];
@@ -146,6 +150,142 @@ export function resolveManualStopConfig(auto?: Partial<XPerpAutoManagementConfig
     protectionEnabled,
     maxManualStopLossPct,
     allowForceStop,
+  };
+}
+
+export function resolveExecutionToleranceConfig(auto?: Partial<XPerpAutoManagementConfig>): {
+  executionTolerancePct: number;
+  executionToleranceMaxWaitMs: number;
+} {
+  const rawTol = auto?.executionTolerancePct;
+  const executionTolerancePct =
+    rawTol !== undefined && Number.isFinite(Number(rawTol))
+      ? Number(Math.max(0, Math.min(50, Number(rawTol))).toFixed(2))
+      : DEFAULT_EXECUTION_TOLERANCE_PCT;
+  const rawWait = auto?.executionToleranceMaxWaitMs;
+  const executionToleranceMaxWaitMs =
+    rawWait !== undefined && Number.isFinite(Number(rawWait))
+      ? Math.max(5_000, Math.min(300_000, Math.round(Number(rawWait))))
+      : DEFAULT_EXECUTION_TOLERANCE_MAX_WAIT_MS;
+  return {
+    executionTolerancePct,
+    executionToleranceMaxWaitMs,
+  };
+}
+
+export function computeMinimumAcceptedPnlPct(
+  initialEstimatedPnlPct: number,
+  executionTolerancePct: number
+): number {
+  const tol = Math.max(0, Math.min(50, Number.isFinite(executionTolerancePct) ? executionTolerancePct : 0));
+  if (!Number.isFinite(initialEstimatedPnlPct)) return 0;
+  if (initialEstimatedPnlPct >= 0) {
+    return round4(initialEstimatedPnlPct * (1 - tol / 100));
+  }
+  return round4(initialEstimatedPnlPct - Math.abs(initialEstimatedPnlPct) * (tol / 100));
+}
+
+export function computeMinimumAcceptedPnlUSD(
+  initialEstimatedPnlUSD: number,
+  executionTolerancePct: number
+): number {
+  const tol = Math.max(0, Math.min(50, Number.isFinite(executionTolerancePct) ? executionTolerancePct : 0));
+  if (!Number.isFinite(initialEstimatedPnlUSD)) return 0;
+  if (initialEstimatedPnlUSD >= 0) {
+    return round4(initialEstimatedPnlUSD * (1 - tol / 100));
+  }
+  return round4(initialEstimatedPnlUSD - Math.abs(initialEstimatedPnlUSD) * (tol / 100));
+}
+
+export interface ExecutionToleranceGateEvaluation {
+  action: 'EXECUTE' | 'WAIT' | 'EXPIRED_EXECUTE' | 'EXPIRED_RECOVERED' | 'BYPASS';
+  outcome: XPerpExecutionToleranceOutcome;
+  minimumAcceptedPnlPct: number;
+  reevaluatedPnlPct: number | null;
+  waitDurationMs: number;
+  reason: string;
+}
+
+export function evaluateExecutionToleranceGate(params: {
+  pending: XPerpPendingExecutionExitState;
+  reevaluatedPnlPct: number | null;
+  dataStatus: XPerpManualStopDataStatus;
+  nowMs?: number;
+  isEmergencyBypass?: boolean;
+}): ExecutionToleranceGateEvaluation {
+  const {
+    pending,
+    reevaluatedPnlPct,
+    dataStatus,
+    nowMs = Date.now(),
+    isEmergencyBypass = false,
+  } = params;
+  const waitDurationMs = Math.max(0, nowMs - pending.startedAt);
+  const minimumAcceptedPnlPct = pending.minimumAcceptedPnlPct;
+
+  if (isEmergencyBypass) {
+    return {
+      action: 'BYPASS',
+      outcome: 'EMERGENCY_BYPASS',
+      minimumAcceptedPnlPct,
+      reevaluatedPnlPct,
+      waitDurationMs,
+      reason: 'Închidere de urgență: toleranța de execuție este ocolită imediat.',
+    };
+  }
+
+  const hasValidEval =
+    dataStatus === 'VALID' &&
+    reevaluatedPnlPct !== null &&
+    typeof reevaluatedPnlPct === 'number' &&
+    Number.isFinite(reevaluatedPnlPct);
+
+  if (hasValidEval && (reevaluatedPnlPct as number) >= minimumAcceptedPnlPct - 1e-6) {
+    return {
+      action: 'EXECUTE',
+      outcome: 'CONFIRMED_WITHIN_TOLERANCE',
+      minimumAcceptedPnlPct,
+      reevaluatedPnlPct,
+      waitDurationMs,
+      reason: `Confirmare reușită: PnL reevaluat ${(reevaluatedPnlPct as number) >= 0 ? '+' : ''}${(reevaluatedPnlPct as number).toFixed(2)}% ≥ minim acceptat ${minimumAcceptedPnlPct >= 0 ? '+' : ''}${minimumAcceptedPnlPct.toFixed(2)}% (inițial ${pending.initialEstimatedPnlPct >= 0 ? '+' : ''}${pending.initialEstimatedPnlPct.toFixed(2)}%, toleranță ${pending.executionTolerancePct}%).`,
+    };
+  }
+
+  if (nowMs < pending.expiresAt) {
+    const valStr = hasValidEval
+      ? `${(reevaluatedPnlPct as number) >= 0 ? '+' : ''}${(reevaluatedPnlPct as number).toFixed(2)}%`
+      : dataStatus;
+    return {
+      action: 'WAIT',
+      outcome: 'WAIT_PENDING',
+      minimumAcceptedPnlPct,
+      reevaluatedPnlPct: hasValidEval ? reevaluatedPnlPct : null,
+      waitDurationMs,
+      reason: `Așteptare toleranță (${Math.round(waitDurationMs / 1000)}s): PnL reevaluat ${valStr} < minim acceptat ${minimumAcceptedPnlPct >= 0 ? '+' : ''}${minimumAcceptedPnlPct.toFixed(2)}% (referință fixă ${pending.initialEstimatedPnlPct >= 0 ? '+' : ''}${pending.initialEstimatedPnlPct.toFixed(2)}%, tol ${pending.executionTolerancePct}%).`,
+    };
+  }
+
+  if (hasValidEval && (reevaluatedPnlPct as number) > pending.triggerFloorPct + 1e-6) {
+    return {
+      action: 'EXPIRED_RECOVERED',
+      outcome: 'WAIT_TIMEOUT_RECOVERED_ABOVE_FLOOR',
+      minimumAcceptedPnlPct,
+      reevaluatedPnlPct,
+      waitDurationMs,
+      reason: `Limita maximă de așteptare (${Math.round(waitDurationMs / 1000)}s) atinsă, dar PnL a revenit la ${(reevaluatedPnlPct as number) >= 0 ? '+' : ''}${(reevaluatedPnlPct as number).toFixed(2)}% > prag +${pending.triggerFloorPct.toFixed(2)}% — reluare monitorizare.`,
+    };
+  }
+
+  const fallbackStr = hasValidEval
+    ? `${(reevaluatedPnlPct as number) >= 0 ? '+' : ''}${(reevaluatedPnlPct as number).toFixed(2)}%`
+    : dataStatus;
+  return {
+    action: 'EXPIRED_EXECUTE',
+    outcome: 'WAIT_TIMEOUT_EXECUTED',
+    minimumAcceptedPnlPct,
+    reevaluatedPnlPct: hasValidEval ? reevaluatedPnlPct : null,
+    waitDurationMs,
+    reason: `Limita maximă de așteptare (${Math.round(waitDurationMs / 1000)}s) expirată cu PnL ${fallbackStr} < minim ${minimumAcceptedPnlPct >= 0 ? '+' : ''}${minimumAcceptedPnlPct.toFixed(2)}% — execuție fallback protejată de Close Guard.`,
   };
 }
 
@@ -613,6 +753,19 @@ export function evaluateManualStopProtection(
   };
 }
 
+export interface CloseAuditExecutionGateMeta {
+  initialEstimatedPnlPct?: number | null;
+  initialEstimatedPnlUSD?: number | null;
+  minimumAcceptedPnlPct?: number | null;
+  minimumAcceptedPnlUSD?: number | null;
+  executionTolerancePct?: number | null;
+  reevaluatedEstimatedPnlPct?: number | null;
+  reevaluatedEstimatedPnlUSD?: number | null;
+  executionGateOutcome?: XPerpExecutionToleranceOutcome | null;
+  executionWaitDurationMs?: number | null;
+  executionReevaluationsCount?: number | null;
+}
+
 export function buildCloseAuditRecord(params: {
   bot: BtcMonitoredBot;
   evaluation: XPerpManualStopEvaluation;
@@ -625,6 +778,7 @@ export function buildCloseAuditRecord(params: {
   completedAt?: number;
   closeSucceeded?: boolean;
   closeError?: string;
+  executionGateMeta?: CloseAuditExecutionGateMeta;
 }): XPerpCloseAuditRecord {
   const {
     bot,
@@ -638,6 +792,7 @@ export function buildCloseAuditRecord(params: {
     completedAt,
     closeSucceeded,
     closeError,
+    executionGateMeta,
   } = params;
 
   const grossPnlUSD =
@@ -705,6 +860,20 @@ export function buildCloseAuditRecord(params: {
     exceptionJustification,
     closeSucceeded,
     closeError,
+    ...(executionGateMeta
+      ? {
+          initialEstimatedPnlPct: executionGateMeta.initialEstimatedPnlPct ?? null,
+          initialEstimatedPnlUSD: executionGateMeta.initialEstimatedPnlUSD ?? null,
+          minimumAcceptedPnlPct: executionGateMeta.minimumAcceptedPnlPct ?? null,
+          minimumAcceptedPnlUSD: executionGateMeta.minimumAcceptedPnlUSD ?? null,
+          executionTolerancePct: executionGateMeta.executionTolerancePct ?? null,
+          reevaluatedEstimatedPnlPct: executionGateMeta.reevaluatedEstimatedPnlPct ?? null,
+          reevaluatedEstimatedPnlUSD: executionGateMeta.reevaluatedEstimatedPnlUSD ?? null,
+          executionGateOutcome: executionGateMeta.executionGateOutcome ?? null,
+          executionWaitDurationMs: executionGateMeta.executionWaitDurationMs ?? null,
+          executionReevaluationsCount: executionGateMeta.executionReevaluationsCount ?? null,
+        }
+      : {}),
   };
 }
 

@@ -2231,6 +2231,26 @@ async function startServer() {
         if (typeof a.allowForceStop === 'boolean') {
           cleanAuto.allowForceStop = a.allowForceStop;
         }
+        if (a.executionTolerancePct !== undefined) {
+          const tol = Number(a.executionTolerancePct);
+          if (!Number.isFinite(tol) || tol < 0 || tol > 50) {
+            return res.status(400).json({
+              success: false,
+              error: 'Toleranța de execuție (executionTolerancePct) trebuie să fie între 0% și 50%.',
+            });
+          }
+          cleanAuto.executionTolerancePct = Number(tol.toFixed(2));
+        }
+        if (a.executionToleranceMaxWaitMs !== undefined) {
+          const waitMs = Number(a.executionToleranceMaxWaitMs);
+          if (!Number.isFinite(waitMs) || waitMs < 5000 || waitMs > 300000) {
+            return res.status(400).json({
+              success: false,
+              error: 'Limita maximă de așteptare la execuție trebuie să fie între 5s (5000 ms) și 300s (300000 ms).',
+            });
+          }
+          cleanAuto.executionToleranceMaxWaitMs = Math.round(waitMs);
+        }
         patch.autoManagement = cleanAuto;
       }
 

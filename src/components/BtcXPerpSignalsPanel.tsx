@@ -387,6 +387,8 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
   const [trailingReserveInput, setTrailingReserveInput] = useState<string>('15');
   const [adaptiveSlInput, setAdaptiveSlInput] = useState<string>('1.5');
   const [maxManualStopLossInput, setMaxManualStopLossInput] = useState<string>('1.0');
+  const [executionToleranceInput, setExecutionToleranceInput] = useState<string>('5');
+  const [executionToleranceMaxWaitSecInput, setExecutionToleranceMaxWaitSecInput] = useState<string>('45');
 
   const status = statusByAsset[selectedAsset] || null;
   const effectiveSelectedSum =
@@ -549,6 +551,10 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
       setTrailingReserveInput(String(auto.defaultTrailingReserveTpPct ?? 15));
       setAdaptiveSlInput(String(auto.adaptiveTightSlPct ?? 1.5));
       setMaxManualStopLossInput(String(auto.maxManualStopLossPct ?? 1.0));
+      setExecutionToleranceInput(String(auto.executionTolerancePct ?? 5));
+      setExecutionToleranceMaxWaitSecInput(
+        String(Math.round((auto.executionToleranceMaxWaitMs ?? 45_000) / 1000))
+      );
     }
   }, [
     status?.config?.autoManagement?.breakEvenActivatePct,
@@ -560,6 +566,8 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
     status?.config?.autoManagement?.defaultTrailingReserveTpPct,
     status?.config?.autoManagement?.adaptiveTightSlPct,
     status?.config?.autoManagement?.maxManualStopLossPct,
+    status?.config?.autoManagement?.executionTolerancePct,
+    status?.config?.autoManagement?.executionToleranceMaxWaitMs,
   ]);
 
   const handleSelectAsset = (asset: XPerpAssetKey) => {
@@ -3091,6 +3099,20 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                                     {bot.autoProtection.totalAddedMarginUSD > 0 && (
                                       <span className="text-cyan-300">
                                         Marjă suplimentată: +${bot.autoProtection.totalAddedMarginUSD.toFixed(2)}
+                                      </span>
+                                    )}
+                                    {bot.executionToleranceWait?.status === 'WAITING' && (
+                                      <span className="text-amber-300">
+                                        · ⏳ Toleranță execuție ({bot.executionToleranceWait.closeSource}): inițial{' '}
+                                        {bot.executionToleranceWait.initialEstimatedPnlPct >= 0 ? '+' : ''}
+                                        {bot.executionToleranceWait.initialEstimatedPnlPct.toFixed(2)}% → min{' '}
+                                        {bot.executionToleranceWait.minimumAcceptedPnlPct >= 0 ? '+' : ''}
+                                        {bot.executionToleranceWait.minimumAcceptedPnlPct.toFixed(2)}%
+                                        {typeof bot.executionToleranceWait.lastReevaluatedPnlPct === 'number'
+                                          ? ` (reevaluat ${
+                                              bot.executionToleranceWait.lastReevaluatedPnlPct >= 0 ? '+' : ''
+                                            }${bot.executionToleranceWait.lastReevaluatedPnlPct.toFixed(2)}%)`
+                                          : ''}
                                       </span>
                                     )}
                                     {bot.autoProtection.lastAutoAction && (
@@ -8366,6 +8388,36 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                           className="w-12 bg-transparent text-rose-300 font-bold text-right focus:outline-none"
                         />
                       </label>
+                      <label
+                        className="flex items-center gap-1 bg-zinc-950 border border-zinc-800 rounded px-1.5 py-0.5"
+                        title="Toleranța procentuală acceptată între PnL-ul estimat la declanșare (BE / Profit-Lock / Trailing TP) și reevaluarea live înainte de închidere."
+                      >
+                        <span className="text-zinc-400">Toleranță execuție %</span>
+                        <input
+                          type="number"
+                          step="0.5"
+                          min={0}
+                          max={50}
+                          value={executionToleranceInput}
+                          onChange={(e) => setExecutionToleranceInput(e.target.value)}
+                          className="w-12 bg-transparent text-amber-300 font-bold text-right focus:outline-none"
+                        />
+                      </label>
+                      <label
+                        className="flex items-center gap-1 bg-zinc-950 border border-zinc-800 rounded px-1.5 py-0.5"
+                        title="Limita maximă de așteptare (secunde) pentru revenirea PnL-ului în toleranța configurată (5s–300s)."
+                      >
+                        <span className="text-zinc-400">Așteptare max (s)</span>
+                        <input
+                          type="number"
+                          step="5"
+                          min={5}
+                          max={300}
+                          value={executionToleranceMaxWaitSecInput}
+                          onChange={(e) => setExecutionToleranceMaxWaitSecInput(e.target.value)}
+                          className="w-12 bg-transparent text-cyan-300 font-bold text-right focus:outline-none"
+                        />
+                      </label>
                       <button
                         type="button"
                         disabled={isSavingConfig}
@@ -8378,9 +8430,27 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                             });
                             return;
                           }
+                          const tolPct = Number(executionToleranceInput);
+                          if (!Number.isFinite(tolPct) || tolPct < 0 || tolPct > 50) {
+                            onNotify({
+                              type: 'error',
+                              text: 'Toleranța de execuție trebuie să fie între 0% și 50%.',
+                            });
+                            return;
+                          }
+                          const waitSec = Number(executionToleranceMaxWaitSecInput);
+                          if (!Number.isFinite(waitSec) || waitSec < 5 || waitSec > 300) {
+                            onNotify({
+                              type: 'error',
+                              text: 'Limita maximă de așteptare trebuie să fie între 5s și 300s.',
+                            });
+                            return;
+                          }
                           void handleUpdateConfig({
                             autoManagement: {
                               maxManualStopLossPct: Number(maxLoss.toFixed(2)),
+                              executionTolerancePct: Number(tolPct.toFixed(2)),
+                              executionToleranceMaxWaitMs: Math.round(waitSec * 1000),
                             },
                           });
                         }}
@@ -8636,6 +8706,38 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                           : 'N/A'}
                       </span>
                     </span>
+                    {selectedClosedBot.closeTelemetry.executionGateOutcome && (
+                      <span>
+                        Confirmare 2-etape:{' '}
+                        <span className="text-cyan-300 font-mono">
+                          {selectedClosedBot.closeTelemetry.executionGateOutcome}
+                        </span>
+                        {selectedClosedBot.closeTelemetry.initialEstimatedPnlPct !== null &&
+                          selectedClosedBot.closeTelemetry.initialEstimatedPnlPct !== undefined &&
+                          selectedClosedBot.closeTelemetry.minimumAcceptedPnlPct !== null &&
+                          selectedClosedBot.closeTelemetry.minimumAcceptedPnlPct !== undefined && (
+                            <span className="text-zinc-300 font-mono">
+                              {' '}
+                              (inițial{' '}
+                              {selectedClosedBot.closeTelemetry.initialEstimatedPnlPct >= 0 ? '+' : ''}
+                              {selectedClosedBot.closeTelemetry.initialEstimatedPnlPct.toFixed(2)}% / min{' '}
+                              {selectedClosedBot.closeTelemetry.minimumAcceptedPnlPct >= 0 ? '+' : ''}
+                              {selectedClosedBot.closeTelemetry.minimumAcceptedPnlPct.toFixed(2)}%)
+                            </span>
+                          )}
+                      </span>
+                    )}
+                    {selectedClosedBot.closeTelemetry.okxTerminalState && (
+                      <span>
+                        Stare OKX:{' '}
+                        <span className="text-emerald-300 font-mono">
+                          {selectedClosedBot.closeTelemetry.okxTerminalState}
+                          {typeof selectedClosedBot.closeTelemetry.okxTerminalPositionContracts === 'number'
+                            ? ` (pos ${selectedClosedBot.closeTelemetry.okxTerminalPositionContracts})`
+                            : ''}
+                        </span>
+                      </span>
+                    )}
                     {selectedClosedBot.closeTelemetry.isCriticalSafetyException && (
                       <span className="text-amber-300 font-semibold">
                         EXCEPȚIE SIGURANȚĂ CRITICĂ: {selectedClosedBot.closeTelemetry.exceptionJustification || 'Confirmare critică'}
