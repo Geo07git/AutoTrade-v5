@@ -1534,7 +1534,8 @@ export const AnafTaxPanel: React.FC<AnafTaxPanelProps> = ({ controlToken, onNoti
         </div>
       )}
       <ConfirmActionModal
-        pending={pendingConfirm}
+        action={pendingConfirm}
+        isBusy={isSyncing || isSavingSettings || isUploadingCsv}
         onClose={() => setPendingConfirm(null)}
       />
     </div>

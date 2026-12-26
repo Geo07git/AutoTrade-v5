@@ -39,11 +39,13 @@ export interface ApplyToGridParams {
   gridNum: number;
   runType: '1' | '2';
   lever: number;
+  label?: string;
 }
 
 interface HistoricalGridResearchPanelProps {
   controlToken: string;
   onApplyToGrid: (params: ApplyToGridParams) => void;
+  onSelectAndAnalyzeInBtcTab?: (params: ApplyToGridParams) => void;
   onNotify: (banner: { type: 'success' | 'error' | 'info'; text: string }) => void;
   availableUniverse?: string[];
   externalSelectedSymbol?: string;
@@ -222,6 +224,7 @@ function fmtCompactUsd(val: number): string {
 export const HistoricalGridResearchPanel: React.FC<HistoricalGridResearchPanelProps> = ({
   controlToken,
   onApplyToGrid,
+  onSelectAndAnalyzeInBtcTab,
   onNotify,
   availableUniverse = [],
   externalSelectedSymbol,
@@ -376,6 +379,43 @@ export const HistoricalGridResearchPanel: React.FC<HistoricalGridResearchPanelPr
       type: 'success',
       text: `Parametrii 1H pentru ${item.instId} (${cfg.totalRangePct}% / ${cfg.gridNum} grile, $${fmtPrice(cfg.sizing.lowerPrice)}–$${fmtPrice(cfg.sizing.upperPrice)}) au fost transferați în Tab 1 pentru verificare manuală.`,
     });
+  };
+
+  const handleApplySimulationToGrid = (item: XPerp1hOpportunityItem, sim: XPerp1hSimulationMetrics, configLabel: string) => {
+    onApplyToGrid({
+      instId: item.instId,
+      minPx: sim.sizing.lowerPrice,
+      maxPx: sim.sizing.upperPrice,
+      gridNum: sim.gridNum,
+      runType: sim.gridType === 'GEOMETRIC' ? '2' : '1',
+      lever: sim.sizing.leverageRef || 10,
+      label: configLabel,
+    });
+    onNotify({
+      type: 'success',
+      text: `Parametrii (${configLabel}) pentru ${item.instId} (${sim.totalRangePct}% / ${sim.gridNum} grile, $${fmtPrice(sim.sizing.lowerPrice)}–$${fmtPrice(sim.sizing.upperPrice)}) au fost transferați în Tab 1 (OKX Native Grid).`,
+    });
+  };
+
+  const handleSelectAndAnalyzeInBtcTabOption = (
+    item: XPerp1hOpportunityItem,
+    sim: XPerp1hSimulationMetrics,
+    configLabel: string
+  ) => {
+    const params: ApplyToGridParams = {
+      instId: item.instId,
+      minPx: sim.sizing.lowerPrice,
+      maxPx: sim.sizing.upperPrice,
+      gridNum: sim.gridNum,
+      runType: sim.gridType === 'GEOMETRIC' ? '2' : '1',
+      lever: sim.sizing.leverageRef || 10,
+      label: configLabel,
+    };
+    if (onSelectAndAnalyzeInBtcTab) {
+      onSelectAndAnalyzeInBtcTab(params);
+    } else {
+      handleApplySimulationToGrid(item, sim, configLabel);
+    }
   };
 
   // -------------------------------------------------------------------------
@@ -1086,7 +1126,7 @@ export const HistoricalGridResearchPanel: React.FC<HistoricalGridResearchPanelPr
                                   </div>
                                   <div className="overflow-x-auto">
                                     <table className="w-full text-left border-collapse text-[10px] font-mono">
-                                      <thead>
+                                       <thead>
                                         <tr className="border-b border-zinc-800 text-zinc-500 uppercase">
                                           <th className="py-1 pr-2">Configurație</th>
                                           <th className="py-1 px-2">Interval / Grile</th>
@@ -1098,6 +1138,7 @@ export const HistoricalGridResearchPanel: React.FC<HistoricalGridResearchPanelPr
                                           <th className="py-1 px-2">DD Max</th>
                                           <th className="py-1 px-2">Timp Afară</th>
                                           <th className="py-1 px-2">Fezabilitate OKX</th>
+                                          <th className="py-1 px-2 text-right">Acțiuni Tab 1</th>
                                         </tr>
                                       </thead>
                                       <tbody className="divide-y divide-zinc-800/60">
@@ -1147,6 +1188,26 @@ export const HistoricalGridResearchPanel: React.FC<HistoricalGridResearchPanelPr
                                                 ) : (
                                                   <span className="text-rose-400">Infezabil (min ${row.sim.sizing.requiredMarginAt10xUSDT.toFixed(1)})</span>
                                                 )}
+                                              </td>
+                                              <td className="py-1.5 px-2 text-right whitespace-nowrap">
+                                                <div className="inline-flex items-center gap-1.5 justify-end">
+                                                  <button
+                                                    type="button"
+                                                    onClick={() => handleSelectAndAnalyzeInBtcTabOption(item, row.sim, row.label)}
+                                                    className="px-2 py-1 rounded bg-amber-400 hover:bg-amber-300 text-black font-bold text-[9px] cursor-pointer shadow whitespace-nowrap inline-flex items-center gap-1"
+                                                    title={`Selectează și analizează ${item.instId} (${row.label}) în Tab 1 (BTC/ETH/TOP MOVERS)`}
+                                                  >
+                                                    <span>Selectează & Analizează</span>
+                                                  </button>
+                                                  <button
+                                                    type="button"
+                                                    onClick={() => handleApplySimulationToGrid(item, row.sim, row.label)}
+                                                    className="px-2 py-1 rounded bg-cyan-500 hover:bg-cyan-400 text-black font-bold text-[9px] cursor-pointer shadow whitespace-nowrap inline-flex items-center gap-1"
+                                                    title={`Încarcă parametrii ${item.instId} (${row.label}) în Tab 1 (OKX Native Grid Builder)`}
+                                                  >
+                                                    <span>În Grid</span>
+                                                  </button>
+                                                </div>
                                               </td>
                                             </tr>
                                           ))}

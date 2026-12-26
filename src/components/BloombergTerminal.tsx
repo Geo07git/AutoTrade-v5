@@ -4616,6 +4616,53 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
                 text: `Parametrii optimizați pentru ${params.instId} (${params.minPx} - ${params.maxPx}, ${params.gridNum} grile, ${params.lever}x) au fost transferați în RAMURA 1!`,
               });
             }}
+            onSelectAndAnalyzeInBtcTab={async (params: ApplyToGridParams) => {
+              try {
+                await fetch('/api/bot/btc-signals/config', {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    'x-bot-token': controlToken,
+                  },
+                  body: JSON.stringify({
+                    asset: 'TOP_MOVER',
+                    topMoverSelection: 'SCANNER',
+                    selectedTopMoverInstId: params.instId,
+                  }),
+                });
+                void fetch('/api/bot/btc-signals/analyze', {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    'x-bot-token': controlToken,
+                  },
+                  body: JSON.stringify({ asset: 'TOP_MOVER' }),
+                });
+                setSelectedXPerpAsset('TOP_MOVER');
+                setActiveTab('BTC_SIGNALS');
+                setXperpPanelRefreshNonce((n) => n + 1);
+                setExternalNativeSymbol({
+                  instId: params.instId,
+                  minPx: params.minPx,
+                  maxPx: params.maxPx,
+                  gridNum: params.gridNum,
+                  runType: params.runType,
+                  lever: params.lever,
+                  source: 'RESEARCH',
+                  ts: Date.now(),
+                });
+                setLocalBanner({
+                  type: 'success',
+                  text: `${params.instId} [${params.label || 'Config Research'}] a fost selectat și analizat în Tab 1 (BTC/ETH/TOP MOVERS)!`,
+                });
+                onRefresh();
+              } catch (err: any) {
+                setLocalBanner({
+                  type: 'error',
+                  text: `Eroare la transferul ${params.instId} în Tab 1: ${err?.message || 'Eroare necunoscută'}`,
+                });
+              }
+            }}
             onNotify={(banner) => setLocalBanner(banner)}
             availableUniverse={universeSymbols}
           />

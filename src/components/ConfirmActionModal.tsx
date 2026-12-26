@@ -15,18 +15,22 @@ export interface PendingConfirmAction {
 }
 
 interface ConfirmActionModalProps {
-  action: PendingConfirmAction | null;
+  action?: PendingConfirmAction | null;
+  pending?: PendingConfirmAction | null;
   isBusy?: boolean;
   onClose: () => void;
 }
 
 export const ConfirmActionModal: React.FC<ConfirmActionModalProps> = ({
   action,
+  pending,
   isBusy = false,
   onClose,
 }) => {
+  const currentAction = action ?? pending ?? null;
+
   useEffect(() => {
-    if (!action) return;
+    if (!currentAction) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !isBusy) {
         onClose();
@@ -34,11 +38,11 @@ export const ConfirmActionModal: React.FC<ConfirmActionModalProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [action, isBusy, onClose]);
+  }, [currentAction, isBusy, onClose]);
 
-  if (!action) return null;
+  if (!currentAction) return null;
 
-  const tone: ConfirmActionTone = action.tone || 'warning';
+  const tone: ConfirmActionTone = currentAction.tone || 'warning';
 
   const borderToneClass =
     tone === 'danger'
@@ -97,10 +101,10 @@ export const ConfirmActionModal: React.FC<ConfirmActionModalProps> = ({
             </div>
             <div>
               <h3 className={`font-black text-sm sm:text-base tracking-wide leading-tight ${titleClass}`}>
-                {action.title}
+                {currentAction.title}
               </h3>
               <p className="text-[11px] text-zinc-400 mt-0.5">
-                {action.subtitle || 'Protecție anti-atingere accidentală (confirmare obligatorie)'}
+                {currentAction.subtitle || 'Protecție anti-atingere accidentală (confirmare obligatorie)'}
               </p>
             </div>
           </div>
@@ -116,10 +120,10 @@ export const ConfirmActionModal: React.FC<ConfirmActionModalProps> = ({
         </div>
 
         <div className={`border rounded p-3 space-y-2 text-xs leading-relaxed ${bodyBoxClass}`}>
-          <p className="font-semibold text-white">{action.description}</p>
-          {action.details && action.details.length > 0 && (
+          <p className="font-semibold text-white">{currentAction.description}</p>
+          {currentAction.details && currentAction.details.length > 0 && (
             <ul className="list-disc list-inside space-y-1 text-[11px] text-zinc-300 font-mono">
-              {action.details.map((item, idx) => (
+              {currentAction.details.map((item, idx) => (
                 <li key={idx}>{item}</li>
               ))}
             </ul>
@@ -133,20 +137,20 @@ export const ConfirmActionModal: React.FC<ConfirmActionModalProps> = ({
             onClick={onClose}
             className="w-full sm:w-auto min-h-[44px] sm:min-h-[38px] px-4 py-2 bg-zinc-900 hover:bg-zinc-800 text-zinc-200 border border-zinc-700 font-bold rounded text-xs cursor-pointer disabled:opacity-40"
           >
-            {action.cancelLabel || 'Anulează'}
+            {currentAction.cancelLabel || 'Anulează'}
           </button>
           <button
             type="button"
             disabled={isBusy}
             onClick={() => {
-              const run = action.onConfirm;
+              const run = currentAction.onConfirm;
               onClose();
               void run();
             }}
             className={`w-full sm:w-auto min-h-[44px] sm:min-h-[38px] px-4 py-2 font-black rounded text-xs flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-40 ${confirmBtnClass}`}
           >
             <CheckCircle2 className="w-4 h-4 shrink-0" />
-            <span>{isBusy ? 'Se execută...' : action.confirmLabel || 'Confirmă Acțiunea'}</span>
+            <span>{isBusy ? 'Se execută...' : currentAction.confirmLabel || 'Confirmă Acțiunea'}</span>
           </button>
         </div>
       </div>

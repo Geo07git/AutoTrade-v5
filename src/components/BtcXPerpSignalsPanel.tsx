@@ -573,21 +573,24 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
     }
   };
 
-  const handleUpdateConfig = async (patch: {
-    enabled?: boolean;
-    analysisIntervalSec?: number;
-    preferredGridNum?: number | null;
-    preferredDirectionMode?: XPerpDirectionOverrideMode;
-    topMoverSelection?: XPerpTopMoverSelectionMode;
-    selectedTopMoverInstId?: string | null;
-    trackedAlgoIds?: string[];
-    stopOnConfirmedCounterSignal?: boolean;
-    cooldownMinutes?: number;
-    telegramPreferences?: Partial<BtcTelegramPreferences>;
-    rpi?: Partial<RpiConfig>;
-    autoManagement?: Partial<XPerpAutoManagementConfig>;
-  }) => {
-    const targetAsset = selectedAsset;
+  const handleUpdateConfig = async (
+    patch: {
+      enabled?: boolean;
+      analysisIntervalSec?: number;
+      preferredGridNum?: number | null;
+      preferredDirectionMode?: XPerpDirectionOverrideMode;
+      topMoverSelection?: XPerpTopMoverSelectionMode;
+      selectedTopMoverInstId?: string | null;
+      trackedAlgoIds?: string[];
+      stopOnConfirmedCounterSignal?: boolean;
+      cooldownMinutes?: number;
+      telegramPreferences?: Partial<BtcTelegramPreferences>;
+      rpi?: Partial<RpiConfig>;
+      autoManagement?: Partial<XPerpAutoManagementConfig>;
+    },
+    overrideAsset?: XPerpAssetKey
+  ) => {
+    const targetAsset = overrideAsset ?? selectedAsset;
     setIsSavingConfig(true);
     try {
       const res = await fetch('/api/bot/btc-signals/config', {
@@ -707,8 +710,9 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
 
   const handleSelectScannerInstrument = (item: UpDownScannerInstrumentResult) => {
     const isAlreadySelected =
-      status?.topMoverSelection === 'SCANNER' &&
-      status?.selectedTopMoverInstId === item.instId;
+      statusByAsset.TOP_MOVER?.topMoverSelection === 'SCANNER' &&
+      statusByAsset.TOP_MOVER?.selectedTopMoverInstId === item.instId &&
+      selectedAsset === 'TOP_MOVER';
     if (isAlreadySelected) return;
     setPendingConfirm({
       title: `Selectare ${item.baseSymbol} în TOP MOVERS?`,
@@ -723,10 +727,14 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
       onConfirm: async () => {
         setSelectingScannerInstId(item.instId);
         try {
-          await handleUpdateConfig({
-            topMoverSelection: 'SCANNER',
-            selectedTopMoverInstId: item.instId,
-          });
+          setSelectedAsset('TOP_MOVER');
+          await handleUpdateConfig(
+            {
+              topMoverSelection: 'SCANNER',
+              selectedTopMoverInstId: item.instId,
+            },
+            'TOP_MOVER'
+          );
         } finally {
           setSelectingScannerInstId(null);
         }
@@ -6218,7 +6226,8 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
         </div>
       )}
       <ConfirmActionModal
-        pending={pendingConfirm}
+        action={pendingConfirm}
+        isBusy={isSavingConfig || isAnalyzingNow || Boolean(selectingScannerInstId)}
         onClose={() => setPendingConfirm(null)}
       />
     </div>

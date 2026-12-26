@@ -1045,7 +1045,7 @@ export const XPerpActiveBotsSupervisionPanel: React.FC<XPerpActiveBotsSupervisio
 
                     {/* Preț / Liq */}
                     <div className="flex items-center gap-1.5 font-mono whitespace-nowrap">
-                      <span className="font-bold text-white">
+                      <span className="font-bold text-white text-base" style={{ fontSize: '16px' }}>
                         {bot.currentPx > 0 ? formatUsd(bot.currentPx, botPriceDecimals) : '—'}
                       </span>
                       {bot.liqPx ? (

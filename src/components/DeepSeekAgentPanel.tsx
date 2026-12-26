@@ -1092,7 +1092,8 @@ export const DeepSeekAgentPanel: React.FC<DeepSeekAgentPanelProps> = ({
         respingerile si rezultatul.
       </div>
       <ConfirmActionModal
-        pending={pendingConfirm}
+        action={pendingConfirm}
+        isBusy={Boolean(busy)}
         onClose={() => setPendingConfirm(null)}
       />
     </div>

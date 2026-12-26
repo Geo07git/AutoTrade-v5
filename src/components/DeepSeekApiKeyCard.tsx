@@ -244,7 +244,8 @@ export const DeepSeekApiKeyCard: React.FC<DeepSeekApiKeyCardProps> = ({
         </span>
       </p>
       <ConfirmActionModal
-        pending={pendingConfirm}
+        action={pendingConfirm}
+        isBusy={Boolean(busy)}
         onClose={() => setPendingConfirm(null)}
       />
     </div>
