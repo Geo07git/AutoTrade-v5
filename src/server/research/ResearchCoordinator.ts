@@ -22,6 +22,12 @@ import {
   ComparisonResult,
 } from './GridBacktestEngine';
 import { GridSpacingType, NeutralGridBotConfig } from '../../shared/types';
+import {
+  scanXPerp1hOpportunities as runXPerp1hOpportunityScan,
+  XPerp1hResearchScanReport,
+  XPERP_1H_DEFAULT_MARGIN_USDT,
+  XPERP_1H_REF_LEVERAGE,
+} from './XPerp1hGridResearch';
 
 export interface GridOptimalRecommendation {
   symbol: string;
@@ -78,11 +84,70 @@ export class ResearchCoordinator {
   private researchEngine: HistoricalGridResearch;
   private activeJobs: Map<string, JobProgress> = new Map();
   private cachedResults: Map<string, FullResearchOutput> = new Map();
+  private cached1hScans: Map<string, { ts: number; report: XPerp1hResearchScanReport }> = new Map();
+  private inFlight1hScans: Map<string, Promise<XPerp1hResearchScanReport>> = new Map();
 
   constructor(adapter: OKXAdapter) {
     this.adapter = adapter;
     this.dataStore = new HistoricalDataStore(adapter);
     this.researchEngine = new HistoricalGridResearch(this.dataStore);
+  }
+
+  /**
+   * Strictly read-only 60-minute (1h) opportunity scanner for OKX `_UM_XPERP` instruments.
+   * Uses a short 45-second cache unless forceRefresh=true and deduplicates concurrent identical requests.
+   */
+  public async scanXPerp1hOpportunities(options?: {
+    maxSymbols?: number;
+    referenceMarginUSDT?: number;
+    referenceLeverage?: number;
+    pinSymbols?: string[];
+    forceRefresh?: boolean;
+  }): Promise<XPerp1hResearchScanReport> {
+    const maxSymbols = Math.max(5, Math.min(60, Math.round(Number(options?.maxSymbols) || 28)));
+    const referenceMarginUSDT = Math.max(
+      10,
+      Math.min(10_000, Number(options?.referenceMarginUSDT) || XPERP_1H_DEFAULT_MARGIN_USDT)
+    );
+    const referenceLeverage = Math.max(
+      1,
+      Math.min(25, Math.round(Number(options?.referenceLeverage) || XPERP_1H_REF_LEVERAGE))
+    );
+    const pinSymbols = (options?.pinSymbols || [])
+      .map((s) => s.trim().toUpperCase())
+      .filter(Boolean)
+      .sort();
+
+    const cacheKey = `${maxSymbols}_${referenceMarginUSDT}_${referenceLeverage}_${pinSymbols.join(',')}`;
+
+    if (!options?.forceRefresh) {
+      const cached = this.cached1hScans.get(cacheKey);
+      if (cached && Date.now() - cached.ts < 45_000) {
+        return cached.report;
+      }
+    }
+
+    const inFlight = this.inFlight1hScans.get(cacheKey);
+    if (inFlight) {
+      return inFlight;
+    }
+
+    const promise = runXPerp1hOpportunityScan(this.adapter, {
+      maxSymbols,
+      referenceMarginUSDT,
+      referenceLeverage,
+      pinSymbols,
+    })
+      .then((report) => {
+        this.cached1hScans.set(cacheKey, { ts: Date.now(), report });
+        return report;
+      })
+      .finally(() => {
+        this.inFlight1hScans.delete(cacheKey);
+      });
+
+    this.inFlight1hScans.set(cacheKey, promise);
+    return promise;
   }
 
   public getJobStatus(symbol: string, days: number = 90, bar: string = '5m'): JobProgress | null {

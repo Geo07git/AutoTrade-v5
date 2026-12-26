@@ -2882,6 +2882,139 @@ export class OKXAdapter implements IExecutionAdapter {
   }
 
   /**
+   * Read-only candidate pool of live crypto `_UM_XPERP` instruments for the 60-minute (1h)
+   * Grid Opportunity scanner. Does NOT use 5h/24h/72h/90d price change in any ordering or score;
+   * pre-orders only by instantaneous live L1 spread & live contract metadata, plus any pinned symbols.
+   */
+  public async getTradableXPerp1hPool(options?: {
+    maxCandidates?: number;
+    pinSymbols?: string[];
+  }): Promise<{
+    universeCount: number;
+    candidates: Array<{
+      instId: string;
+      baseSymbol: string;
+      currentPrice: number;
+      bidPx: number | null;
+      askPx: number | null;
+      spreadPct: number | null;
+      lotFilter: InstrumentLotFilter;
+      state: string;
+    }>;
+  }> {
+    const maxCandidates = Math.max(5, Math.min(80, Number(options?.maxCandidates) || 32));
+    const pinnedSet = new Set(
+      (options?.pinSymbols || [])
+        .map((s) => this.normalizeSymbol(String(s || '').trim().toUpperCase()))
+        .filter(Boolean)
+    );
+
+    if (
+      this.instrumentFilters.size === 0 ||
+      this.instrumentCatalogMeta.size === 0 ||
+      Date.now() - this.lastBulkInstrumentsLoadTime > 30 * 60 * 1000
+    ) {
+      await this.loadAllInstrumentsBulk();
+    }
+
+    const tickerRows = await this.getCachedFuturesTickers();
+    if (!Array.isArray(tickerRows) || tickerRows.length === 0) {
+      return { universeCount: 0, candidates: [] };
+    }
+
+    let universeCount = 0;
+    const pool: Array<{
+      instId: string;
+      baseSymbol: string;
+      currentPrice: number;
+      bidPx: number | null;
+      askPx: number | null;
+      spreadPct: number | null;
+      lotFilter: InstrumentLotFilter;
+      state: string;
+      isPinned: boolean;
+      hasTickerVolume: boolean;
+    }> = [];
+
+    for (const row of tickerRows) {
+      const instId = String(row?.instId || '');
+      if (!instId || !instId.includes('_UM_XPERP')) continue;
+
+      const meta = this.instrumentCatalogMeta.get(instId);
+      if (meta && !isTradableXPerp({ state: meta.state, instId, instCategory: meta.instCategory })) {
+        continue;
+      }
+      universeCount += 1;
+
+      const baseSymbol = extractBaseSymbolFromXPerp(instId);
+      if (!baseSymbol) continue;
+
+      const last = parseFloat(row?.last || '0');
+      if (!Number.isFinite(last) || last <= 0) continue;
+
+      const bidPxRaw = parseFloat(row?.bidPx || '0');
+      const askPxRaw = parseFloat(row?.askPx || '0');
+      const bidPx = Number.isFinite(bidPxRaw) && bidPxRaw > 0 ? bidPxRaw : null;
+      const askPx = Number.isFinite(askPxRaw) && askPxRaw > 0 ? askPxRaw : null;
+      const spreadPct =
+        bidPx !== null && askPx !== null && askPx >= bidPx
+          ? parseFloat((((askPx - bidPx) / last) * 100).toFixed(4))
+          : null;
+
+      const vol24h = parseFloat(row?.vol24h || '0') || 0;
+      const volCcy24h = parseFloat(row?.volCcy24h || '0') || 0;
+      const isPinned = pinnedSet.has(instId) || pinnedSet.has(baseSymbol);
+      const hasTickerVolume = vol24h > 0 || volCcy24h > 0;
+      if (!isPinned && !hasTickerVolume) continue;
+      if (!isPinned && spreadPct !== null && spreadPct > 3.0) continue;
+
+      const filter =
+        this.instrumentFilters.get(instId) || {
+          symbol: instId,
+          minOrderQty: 1,
+          maxOrderQty: 100000,
+          qtyStep: 1,
+          minNotionalValue: 5,
+          tickSize: 0.0001,
+          ctVal: 1,
+          ctMult: 1,
+          ctValCcy: meta?.settleCcy || 'USDT',
+          ctType: 'linear',
+          instType: 'FUTURES',
+        };
+
+      pool.push({
+        instId,
+        baseSymbol,
+        currentPrice: last,
+        bidPx,
+        askPx,
+        spreadPct,
+        lotFilter: filter,
+        state: meta?.state ?? 'live',
+        isPinned,
+        hasTickerVolume,
+      });
+    }
+
+    // Order strictly by pinned status and live L1 bid/ask tightness (zero 24h return bias)
+    pool.sort((a, b) => {
+      if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
+      const spA = a.spreadPct ?? 99;
+      const spB = b.spreadPct ?? 99;
+      if (Math.abs(spA - spB) > 1e-6) return spA - spB;
+      return a.instId.localeCompare(b.instId);
+    });
+
+    return {
+      universeCount,
+      candidates: pool
+        .slice(0, maxCandidates)
+        .map(({ isPinned: _p, hasTickerVolume: _v, ...rest }) => rest),
+    };
+  }
+
+  /**
    * Caches and returns instrument lot size & tick size filters
    */
   public async getInstrumentFilter(symbol: string): Promise<InstrumentLotFilter> {

@@ -44,6 +44,8 @@ import {
   FileText,
   BarChart2,
   BrainCircuit,
+  Bell,
+  BellOff,
 } from 'lucide-react';
 import { RepoUpdateBadge } from './RepoUpdateBadge';
 import { formatPrice, formatTimeLocal, formatDateTimeLocal } from '../shared/formatters';
@@ -108,6 +110,9 @@ interface BloombergTerminalProps {
     chatDelivered?: boolean;
     error?: string;
   }>;
+  onToggleTelegramNotifications?: (
+    enabled?: boolean
+  ) => Promise<{ success: boolean; enabled?: boolean; message?: string; error?: string }>;
   controlToken: string;
   onUpdateControlToken: (token: string) => void;
   errorMessage: string | null;
@@ -132,6 +137,7 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
   onTestOKXConnection,
   onSaveTelegramConfig,
   onTestTelegramConnection,
+  onToggleTelegramNotifications,
   controlToken,
   onUpdateControlToken,
   errorMessage,
@@ -519,6 +525,47 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
   // Server Restart Confirmation Modal state
   const [showRestartConfirm, setShowRestartConfirm] = useState<boolean>(false);
   const [isRestartingServer, setIsRestartingServer] = useState<boolean>(false);
+  const [isTogglingTelegram, setIsTogglingTelegram] = useState<boolean>(false);
+
+  const telegramNotificationsEnabled = status?.telegramStatus?.notificationsEnabled !== false;
+  const telegramConfigured = Boolean(status?.telegramActive ?? status?.telegramStatus?.configured);
+
+  const handleToggleTelegramClick = async () => {
+    if (isTogglingTelegram) return;
+    setIsTogglingTelegram(true);
+    try {
+      const targetEnabled = !telegramNotificationsEnabled;
+      if (onToggleTelegramNotifications) {
+        await onToggleTelegramNotifications(targetEnabled);
+      } else {
+        const res = await fetch('/api/bot/telegram/toggle', {
+          method: 'POST',
+          headers: authHeaders(),
+          body: JSON.stringify({ enabled: targetEnabled }),
+        });
+        const data = await safeJson(res);
+        if (res.ok && data?.success) {
+          setLocalBanner({
+            type: 'success',
+            text: data.message || (data.enabled ? 'Telegram ON' : 'Telegram OFF'),
+          });
+          onRefresh();
+        } else {
+          setLocalBanner({
+            type: 'error',
+            text: data?.error || 'Eroare la comutarea mesajelor Telegram.',
+          });
+        }
+      }
+    } catch (err: any) {
+      setLocalBanner({
+        type: 'error',
+        text: err?.message || 'Eroare de rețea la comutarea Telegram.',
+      });
+    } finally {
+      setIsTogglingTelegram(false);
+    }
+  };
 
   // Bot Control Token Modal & settings state
   const [showTokenModal, setShowTokenModal] = useState<boolean>(false);
@@ -1632,6 +1679,35 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
               UPL: {unrealizedPnL >= 0 ? '+' : ''}${unrealizedPnL.toFixed(2)}
             </span>
           </div>
+
+          <button
+            type="button"
+            disabled={isTogglingTelegram}
+            onClick={handleToggleTelegramClick}
+            className={`px-2 sm:px-2.5 py-1.5 rounded font-bold text-[10px] sm:text-xs flex items-center justify-center space-x-1 cursor-pointer border transition-colors ${
+              telegramNotificationsEnabled
+                ? 'bg-emerald-950/70 border-emerald-500/60 text-emerald-300 hover:bg-emerald-900/70'
+                : 'bg-zinc-900 border-rose-500/50 text-rose-300 hover:bg-rose-950/50'
+            }`}
+            title={
+              telegramConfigured
+                ? telegramNotificationsEnabled
+                  ? 'Mesaje Telegram PORNITE (ON). Click pentru a le opri.'
+                  : 'Mesaje Telegram OPRITE (OFF). Click pentru a le porni.'
+                : telegramNotificationsEnabled
+                ? 'Mesaje Telegram: ON (bot neconfigurat în Tab 6). Click pentru OFF.'
+                : 'Mesaje Telegram: OFF. Click pentru ON.'
+            }
+          >
+            {telegramNotificationsEnabled ? (
+              <Bell className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+            ) : (
+              <BellOff className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+            )}
+            <span className="truncate font-mono">
+              {isTogglingTelegram ? 'TG...' : telegramNotificationsEnabled ? 'TG: ON' : 'TG: OFF'}
+            </span>
+          </button>
 
           <button
             type="button"
@@ -3950,9 +4026,30 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
               </div>
 
               <div className="bg-zinc-950 border border-amber-500/40 rounded p-4 space-y-2.5">
-                <h3 className="font-bold text-sm text-amber-400 border-b border-amber-500/30 pb-2">
-                  NOTIFICĂRI TELEGRAM &amp; CONTROL TOKEN
-                </h3>
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/30 pb-2">
+                  <h3 className="font-bold text-sm text-amber-400">
+                    NOTIFICĂRI TELEGRAM &amp; CONTROL TOKEN
+                  </h3>
+                  <button
+                    type="button"
+                    disabled={isTogglingTelegram}
+                    onClick={handleToggleTelegramClick}
+                    className={`px-2.5 py-1 rounded text-xs font-bold flex items-center gap-1.5 cursor-pointer border transition-colors ${
+                      telegramNotificationsEnabled
+                        ? 'bg-emerald-950/80 border-emerald-500/60 text-emerald-300 hover:bg-emerald-900/80'
+                        : 'bg-zinc-900 border-rose-500/60 text-rose-300 hover:bg-rose-950/60'
+                    }`}
+                  >
+                    {telegramNotificationsEnabled ? (
+                      <Bell className="w-3.5 h-3.5 text-emerald-400" />
+                    ) : (
+                      <BellOff className="w-3.5 h-3.5 text-rose-400" />
+                    )}
+                    <span>
+                      {telegramNotificationsEnabled ? 'MESAJE TELEGRAM: ON' : 'MESAJE TELEGRAM: OFF'}
+                    </span>
+                  </button>
+                </div>
                 <div className="grid grid-cols-2 gap-2 text-xs">
                   <div>
                     <label className="text-zinc-400 block mb-1">Telegram Bot Token</label>

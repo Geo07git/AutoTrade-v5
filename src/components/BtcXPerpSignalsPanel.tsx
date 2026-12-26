@@ -42,6 +42,7 @@ import {
   ArrowUpRight,
   Award,
   Bell,
+  BellOff,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -7673,18 +7674,88 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
       {subTab === 'SETTINGS' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
           <section className="lg:col-span-7 bg-zinc-950 border border-zinc-800 rounded p-4 space-y-3">
-            <div className="flex items-center justify-between border-b border-zinc-800 pb-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 pb-2">
               <h3 className="font-bold text-sm text-white flex items-center gap-2">
                 <Bell className="w-4 h-4 text-amber-400" />
                 <span>Preferințe Notificări Telegram ({selectedShortLabel})</span>
               </h3>
-              <span
-                className={`text-[11px] font-bold ${
-                  status?.telegramConfigured ? 'text-emerald-400' : 'text-amber-300'
-                }`}
-              >
-                {status?.telegramConfigured ? 'Conectat' : 'Neconfigurat (Tab 5)'}
-              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={isSavingConfig}
+                  onClick={async () => {
+                    const nextEnabled = !(status?.telegramNotificationsEnabled ?? true);
+                    setIsSavingConfig(true);
+                    try {
+                      const res = await fetch('/api/bot/telegram/toggle', {
+                        method: 'POST',
+                        headers: {
+                          'Content-Type': 'application/json',
+                          'x-bot-token': controlToken,
+                        },
+                        body: JSON.stringify({ enabled: nextEnabled }),
+                      });
+                      const data = await res.json();
+                      if (res.ok && data?.success) {
+                        setStatusByAsset((prev) => {
+                          const updated: Partial<Record<XPerpAssetKey, BtcSignalsFullStatus>> = { ...prev };
+                          (Object.keys(updated) as XPerpAssetKey[]).forEach((k) => {
+                            if (updated[k]) {
+                              updated[k] = {
+                                ...updated[k]!,
+                                telegramNotificationsEnabled: Boolean(data.enabled),
+                              };
+                            }
+                          });
+                          return updated;
+                        });
+                        onNotify({
+                          type: 'success',
+                          text:
+                            data.message ||
+                            (data.enabled
+                              ? 'Mesajele Telegram au fost PORNITE (ON).'
+                              : 'Mesajele Telegram au fost OPRITE (OFF).'),
+                        });
+                        onRefreshParent?.();
+                      } else {
+                        onNotify({
+                          type: 'error',
+                          text: data?.error || 'Eroare la comutarea mesajelor Telegram.',
+                        });
+                      }
+                    } catch (err: any) {
+                      onNotify({
+                        type: 'error',
+                        text: err?.message || 'Eroare de rețea la comutarea mesajelor Telegram.',
+                      });
+                    } finally {
+                      setIsSavingConfig(false);
+                    }
+                  }}
+                  className={`px-2.5 py-1 rounded text-[11px] font-bold flex items-center gap-1.5 cursor-pointer border transition-colors ${
+                    status?.telegramNotificationsEnabled !== false
+                      ? 'bg-emerald-950/80 border-emerald-500/60 text-emerald-300 hover:bg-emerald-900/80'
+                      : 'bg-zinc-900 border-rose-500/60 text-rose-300 hover:bg-rose-950/60'
+                  }`}
+                >
+                  {status?.telegramNotificationsEnabled !== false ? (
+                    <Bell className="w-3.5 h-3.5 text-emerald-400" />
+                  ) : (
+                    <BellOff className="w-3.5 h-3.5 text-rose-400" />
+                  )}
+                  <span>
+                    {status?.telegramNotificationsEnabled !== false ? 'Mesaje TG: ON' : 'Mesaje TG: OFF'}
+                  </span>
+                </button>
+                <span
+                  className={`text-[11px] font-bold ${
+                    status?.telegramConfigured ? 'text-emerald-400' : 'text-amber-300'
+                  }`}
+                >
+                  {status?.telegramConfigured ? 'Conectat' : 'Neconfigurat (Tab 5)'}
+                </span>
+              </div>
             </div>
 
             <div className="space-y-2 text-xs">

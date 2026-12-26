@@ -346,6 +346,34 @@ export default function App() {
     }
   };
 
+  const handleToggleTelegramNotifications = async (enabled?: boolean) => {
+    try {
+      const res = await fetch('/api/bot/telegram/toggle', {
+        method: 'POST',
+        headers: getAuthHeaders(),
+        body: JSON.stringify(typeof enabled === 'boolean' ? { enabled } : {}),
+      });
+      const data = await safeJson(res);
+      if (!res.ok || !data.success) {
+        const errMsg = data?.error || 'Eroare la comutarea notificărilor Telegram';
+        setErrorMessage(errMsg);
+        return { success: false, error: errMsg };
+      }
+      setSuccessMessage(
+        data.message ||
+          (data.enabled
+            ? 'Notificările Telegram au fost PORNITE (ON).'
+            : 'Notificările Telegram au fost OPRITE (OFF).')
+      );
+      await fetchStatus();
+      return { success: true, enabled: Boolean(data.enabled), message: data.message };
+    } catch (err: any) {
+      const errMsg = err?.message || 'Eroare de rețea la comutarea notificărilor Telegram';
+      setErrorMessage(errMsg);
+      return { success: false, error: errMsg };
+    }
+  };
+
   const resetPaperAccount = async () => {
     setErrorMessage(null);
     setSuccessMessage(null);
@@ -549,6 +577,7 @@ export default function App() {
       onUpdateLeverage={handleUpdateLeverage}
       onSaveTelegramConfig={handleSaveTelegramConfig}
       onTestTelegramConnection={handleTestTelegramConnection}
+      onToggleTelegramNotifications={handleToggleTelegramNotifications}
       controlToken={controlToken}
       onUpdateControlToken={handleUpdateControlToken}
       errorMessage={errorMessage}

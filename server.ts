@@ -1034,6 +1034,50 @@ async function startServer() {
     }
   });
 
+  app.get('/api/research/xperp-1h', requireControlAuth, async (req, res) => {
+    try {
+      const rawMaxSymbols = Number(req.query.maxSymbols);
+      const rawMargin = Number(req.query.marginUSDT);
+      const rawLeverage = Number(req.query.leverage);
+      const pinRaw = typeof req.query.pinSymbol === 'string' ? req.query.pinSymbol : '';
+      const force = req.query.force === '1' || req.query.force === 'true';
+
+      const maxSymbols = Number.isFinite(rawMaxSymbols)
+        ? Math.max(5, Math.min(60, Math.round(rawMaxSymbols)))
+        : 28;
+      const referenceMarginUSDT = Number.isFinite(rawMargin)
+        ? Math.max(10, Math.min(10_000, rawMargin))
+        : 50;
+      const referenceLeverage = Number.isFinite(rawLeverage)
+        ? Math.max(1, Math.min(25, Math.round(rawLeverage)))
+        : 10;
+      const pinSymbols = pinRaw
+        .split(',')
+        .map((s) => s.trim().toUpperCase())
+        .filter(Boolean)
+        .slice(0, 10);
+
+      const coordinator = tradeBot.getResearchCoordinator();
+      const report = await coordinator.scanXPerp1hOpportunities({
+        maxSymbols,
+        referenceMarginUSDT,
+        referenceLeverage,
+        pinSymbols,
+        forceRefresh: force,
+      });
+
+      res.json({
+        success: true,
+        ...report,
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err.message || 'Eroare la scanarea oportunităților 1H _UM_XPERP',
+      });
+    }
+  });
+
   // CSV Export endpoint for .data/ persistent stores (grid_arbitrages, orders, grid_bots, grid_levels, audit)
   app.get('/api/bot/export/:dataset', (req, res) => {
     try {
