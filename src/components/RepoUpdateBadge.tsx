@@ -338,6 +338,7 @@ export const RepoUpdateBadge: React.FC<RepoUpdateBadgeProps> = ({
   };
 
   const requestSyncConfirm = () => {
+    console.log('RepoUpdateBadge sync requested, status:', status);
     if (!status || syncingRef.current) return;
     if (status.blockedReason) {
       notify('error', status.blockedReason);
