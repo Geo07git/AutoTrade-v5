@@ -344,34 +344,12 @@ export const RepoUpdateBadge: React.FC<RepoUpdateBadgeProps> = ({
       return;
     }
     const staleOnly = Boolean(status.stale) && status.behind === 0;
-    const commitDetails = (status.incomingCommits || [])
-      .slice(0, 5)
-      .map((c) => `${c.sha} ${c.subject}`);
+    const msg = staleOnly
+      ? 'Repornești serverul pentru a încărca codul nou?'
+      : `Aduci ${status.behind} commit(uri) de pe origin/${status.branch || 'main'}?\n\nSe va executa git pull --ff-only, npm run lint și repornirea automată a serverului.`;
 
-    setPendingConfirm({
-      title: staleOnly
-        ? 'Repornești serverul pentru a încărca codul nou?'
-        : `Aduci ${status.behind} commit(uri) de pe origin/${status.branch || 'main'}?`,
-      subtitle: staleOnly
-        ? `Proces: ${status.runningSha || '?'} -> Disc: ${status.headSha}`
-        : `${status.headSha} -> ${status.remoteSha}`,
-      description: staleOnly
-        ? 'Se va rula npm run lint pe arborele curent, apoi serverul va face backup .data/, shutdown curat și repornire.'
-        : status.restartRequired
-        ? 'Se va executa git pull --ff-only, npm run lint și repornirea automată a serverului (cu backup .data/). Dacă lint-ul pică, serverul vechi rămâne activ.'
-        : 'Se va executa git pull --ff-only + npm run lint (fără restart de server).',
-      details:
-        commitDetails.length > 0
-          ? [...commitDetails, `Log: ${syncLogPath}`]
-          : [`Log: ${syncLogPath}`],
-      confirmLabel: staleOnly
-        ? 'Rulează lint & Repornește'
-        : status.restartRequired
-        ? 'Pull & Repornește'
-        : 'Execută Pull',
-      tone: status.restartRequired ? 'danger' : 'warning',
-      onConfirm: executeSync,
-    });
+    if (!window.confirm(msg)) return;
+    void executeSync();
   };
 
   const isActionable = variant === 'update' || variant === 'stale' || variant === 'blocked';
