@@ -37,6 +37,7 @@ import {
   XPerpPortfolioRiskSnapshot,
   XPerpTrailingTpState,
   UpDownScannerReport,
+  Kline,
 } from '../../shared/types';
 import type {
   UnifiedNativeCloseGuard,
@@ -4489,6 +4490,40 @@ export class TradeBot {
     return {
       ...res,
       status: monitor.getFullStatus(),
+    };
+  }
+
+  public async getLiveChartCandles(
+    rawInstId: string,
+    bar: '1m' | '3m' | '5m' | '15m' | '1H' = '1m',
+    limit: number = 90
+  ): Promise<{
+    instId: string;
+    resolvedInstId: string;
+    bar: string;
+    candles: Kline[];
+    tickerPrice: number | null;
+    fetchedAt: number;
+  }> {
+    const cleanInstId = String(rawInstId || '').trim().toUpperCase();
+    const safeLimit = Math.max(20, Math.min(200, Math.round(Number(limit) || 90)));
+    const resolvedInstId = await this.okxAdapter
+      .resolveLiveInstrumentId(cleanInstId)
+      .catch(() => cleanInstId);
+    const targetId = resolvedInstId || cleanInstId;
+
+    const [candles, tickerPrice] = await Promise.all([
+      this.okxAdapter.getKlines(targetId, bar, safeLimit, AbortSignal.timeout(6500)).catch(() => []),
+      this.okxAdapter.getTickerPrice(targetId).catch(() => null),
+    ]);
+
+    return {
+      instId: cleanInstId,
+      resolvedInstId: targetId,
+      bar,
+      candles: Array.isArray(candles) ? candles : [],
+      tickerPrice: typeof tickerPrice === 'number' && Number.isFinite(tickerPrice) && tickerPrice > 0 ? tickerPrice : null,
+      fetchedAt: Date.now(),
     };
   }
 }

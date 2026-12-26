@@ -1736,6 +1736,38 @@ async function startServer() {
     });
   });
 
+  // Live OKX candles (default 1m) for interactive foreground chart in Supraveghere Boți Activi OKX
+  const liveChartCandlesCache = new Map<string, { at: number; payload: any }>();
+  app.get('/api/bot/okx/candles', async (req, res) => {
+    try {
+      const rawInstId = String(req.query.instId || '').trim().toUpperCase();
+      if (!rawInstId || !/^[A-Z0-9_-]{3,64}$/.test(rawInstId)) {
+        return res.status(400).json({ success: false, error: 'instId invalid sau lipsă.' });
+      }
+      const rawBar = String(req.query.bar || '1m').trim();
+      const allowedBars = new Set(['1m', '3m', '5m', '15m', '1H']);
+      const bar = (allowedBars.has(rawBar) ? rawBar : '1m') as '1m' | '3m' | '5m' | '15m' | '1H';
+      const limit = Math.max(20, Math.min(200, Math.round(Number(req.query.limit) || 90)));
+
+      const cacheKey = `${rawInstId}|${bar}|${limit}`;
+      const cached = liveChartCandlesCache.get(cacheKey);
+      if (cached && Date.now() - cached.at < 1200) {
+        return res.json(cached.payload);
+      }
+
+      const data = await tradeBot.getLiveChartCandles(rawInstId, bar, limit);
+      const payload = { success: true, ...data };
+      if (liveChartCandlesCache.size > 100) liveChartCandlesCache.clear();
+      liveChartCandlesCache.set(cacheKey, { at: Date.now(), payload });
+      res.json(payload);
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Eroare la citirea lumânărilor OKX.',
+      });
+    }
+  });
+
   // Force manual reconciliation
   app.post('/api/bot/reconcile', requireControlAuth, async (req, res) => {
     await tradeBot.connectAndRecover();

@@ -11,6 +11,7 @@ import {
   Activity,
   AlertTriangle,
   ArrowLeftRight,
+  BarChart2,
   ChevronDown,
   ChevronRight,
   Clock,
@@ -18,6 +19,7 @@ import {
   RefreshCw,
   ShieldCheck,
 } from 'lucide-react';
+import { LiveCandleChartPanel, LiveChartTarget } from './LiveCandleChartPanel';
 import {
   computeAdaptiveGridDecimals,
   computeAdaptivePriceDecimals,
@@ -121,6 +123,7 @@ export const XPerpActiveBotsSupervisionPanel: React.FC<XPerpActiveBotsSupervisio
     targetDirection: 'long' | 'short';
   } | null>(null);
   const [reversingAlgoId, setReversingAlgoId] = useState<string | null>(null);
+  const [chartTarget, setChartTarget] = useState<LiveChartTarget | null>(null);
 
   const status = statusByAsset[selectedAsset] || null;
   const effectiveSelectedSum =
@@ -583,6 +586,51 @@ export const XPerpActiveBotsSupervisionPanel: React.FC<XPerpActiveBotsSupervisio
       ? unifiedActiveBots
       : unifiedActiveBots.filter((b) => b.asset === selectedAsset);
 
+  const activeChartBot =
+    chartTarget?.algoId
+      ? unifiedActiveBots.find((b) => b.algoId === chartTarget.algoId) || null
+      : chartTarget
+      ? unifiedActiveBots.find((b) => b.instId === chartTarget.instId) || null
+      : null;
+
+  const toggleChartForTarget = (next: LiveChartTarget) => {
+    setChartTarget((prev) => {
+      if (
+        prev &&
+        prev.instId === next.instId &&
+        (prev.algoId || '') === (next.algoId || '')
+      ) {
+        return null;
+      }
+      return next;
+    });
+  };
+
+  const handleHeaderToggleChart = () => {
+    if (chartTarget) {
+      setChartTarget(null);
+      return;
+    }
+    const primaryBot = visibleActiveBots[0] || unifiedActiveBots[0];
+    if (primaryBot) {
+      setChartTarget({
+        instId: primaryBot.instId,
+        asset: primaryBot.asset,
+        label: primaryBot.displayInstrument || displayInstrument,
+        algoId: primaryBot.algoId,
+      });
+      return;
+    }
+    const fallbackInst = status?.instId || displayInstrument;
+    if (fallbackInst) {
+      setChartTarget({
+        instId: fallbackInst,
+        asset: selectedAsset,
+        label: displayInstrument,
+      });
+    }
+  };
+
   return (
     <section className="bg-zinc-950 border border-zinc-800 rounded p-4 space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 pb-2.5">
@@ -672,6 +720,24 @@ export const XPerpActiveBotsSupervisionPanel: React.FC<XPerpActiveBotsSupervisio
 
           <button
             type="button"
+            onClick={handleHeaderToggleChart}
+            className={`px-2.5 py-1 rounded border text-[11px] font-bold cursor-pointer whitespace-nowrap inline-flex items-center gap-1 ${
+              chartTarget
+                ? 'bg-cyan-500 hover:bg-cyan-400 border-cyan-400 text-black'
+                : 'bg-black hover:bg-zinc-900 border-cyan-500/40 text-cyan-300'
+            }`}
+            title={
+              chartTarget
+                ? 'Ascunde graficul live 1m OKX'
+                : 'Afișează în prim-plan graficul live 1m (candle) OKX'
+            }
+          >
+            <BarChart2 className="w-3.5 h-3.5" />
+            <span>{chartTarget ? 'Unview Chart' : 'View Chart'}</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => setShowPinBotForm((prev) => !prev)}
             className="px-2.5 py-1 rounded bg-black hover:bg-zinc-900 border border-zinc-700 text-zinc-300 text-[11px] font-semibold cursor-pointer whitespace-nowrap inline-flex items-center gap-1"
           >
@@ -682,6 +748,14 @@ export const XPerpActiveBotsSupervisionPanel: React.FC<XPerpActiveBotsSupervisio
           </button>
         </div>
       </div>
+
+      {chartTarget && (
+        <LiveCandleChartPanel
+          target={chartTarget}
+          bot={activeChartBot}
+          onClose={() => setChartTarget(null)}
+        />
+      )}
 
       {showPinBotForm && (
         <div className="bg-black/60 border border-zinc-800 rounded p-2.5 flex flex-wrap items-center justify-between gap-2">
@@ -855,448 +929,470 @@ export const XPerpActiveBotsSupervisionPanel: React.FC<XPerpActiveBotsSupervisio
             : `Niciun bot activ detectat momentan pe ${displayInstrument}.`}
         </div>
       ) : (
-        <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse text-xs tabular-nums">
-            <thead>
-              <tr className="border-b border-zinc-800 text-zinc-400 text-[11px]">
-                <th className="py-2 px-2">Bot / Monedă</th>
-                <th className="py-2 px-2 text-right">Preț / Liq</th>
-                <th className="py-2 px-2">Interval &amp; Poziție</th>
-                <th className="py-2 px-2 text-right">Grile / Lev</th>
-                <th className="py-2 px-2 text-right">Marjă</th>
-                <th className="py-2 px-2 text-right">TP / SL</th>
-                <th className="py-2 px-2 text-right">PnL Total / Grid / Unpaired</th>
-                <th className="py-2 px-2">Progres</th>
-                <th className="py-2 px-2">Trailing TP (TB5)</th>
-                <th className="py-2 px-2 text-right">Detalii</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-zinc-900">
-              {visibleActiveBots.map((bot) => {
-                const botPriceDecimals = computeAdaptivePriceDecimals(bot.currentPx, bot.asset);
-                const botBoundDecimals = computeAdaptiveGridDecimals(bot.minPx || bot.currentPx, bot.asset);
-                const botShortLabel =
-                  bot.asset === 'TOP_MOVER'
-                    ? extractBaseSymbolFromXPerp(bot.instId) || topMoverBaseLabel
-                    : bot.asset;
-                const isFocusedAsset = bot.asset === selectedAsset;
-                const rowKey = `${bot.asset}-${bot.algoId}`;
-                const isDetailOpen = Boolean(expandedBotDetails[rowKey]);
-                return (
-                  <React.Fragment key={rowKey}>
-                    <tr className={`hover:bg-zinc-900/50 ${isFocusedAsset ? 'bg-amber-500/5' : ''}`}>
-                      <td className="py-2.5 px-2 align-top whitespace-nowrap">
-                        <div className="flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => handleSelectAsset(bot.asset)}
-                            className={`px-1.5 py-0.5 rounded text-[10px] font-black cursor-pointer border ${
-                              isFocusedAsset
-                                ? 'bg-amber-400 text-black border-amber-300'
-                                : 'bg-zinc-900 text-cyan-300 border-zinc-700 hover:border-amber-400'
-                            }`}
-                            title={`Selectează ${botShortLabel}`}
-                          >
-                            {botShortLabel}
-                          </button>
-                          <span className={`font-black uppercase ${directionTextClass(bot.direction)}`}>
-                            {bot.direction}
-                          </span>
-                          <span className="text-[10px] text-emerald-300 font-semibold">· {bot.state}</span>
-                        </div>
-                        <div className="font-mono text-[10px] text-zinc-500 mt-0.5">#{bot.algoId}</div>
-                      </td>
+        <div className="border border-zinc-800 rounded bg-black/40 divide-y divide-zinc-800/90">
+          {visibleActiveBots.map((bot) => {
+            const botPriceDecimals = computeAdaptivePriceDecimals(bot.currentPx, bot.asset);
+            const botBoundDecimals = computeAdaptiveGridDecimals(bot.minPx || bot.currentPx, bot.asset);
+            const botShortLabel =
+              bot.asset === 'TOP_MOVER'
+                ? extractBaseSymbolFromXPerp(bot.instId) || topMoverBaseLabel
+                : bot.asset;
+            const isFocusedAsset = bot.asset === selectedAsset;
+            const rowKey = `${bot.asset}-${bot.algoId}`;
+            const isDetailOpen = Boolean(expandedBotDetails[rowKey]);
+            const isBotChartOpen =
+              Boolean(chartTarget) &&
+              chartTarget?.instId === bot.instId &&
+              (chartTarget?.algoId || '') === bot.algoId;
 
-                      <td className="py-2.5 px-2 text-right align-top font-mono whitespace-nowrap">
-                        <div className="font-bold text-white">
-                          {bot.currentPx > 0 ? formatUsd(bot.currentPx, botPriceDecimals) : '—'}
-                        </div>
-                        {bot.liqPx ? (
-                          <div className="text-[10px] text-amber-300">
-                            Liq: {formatUsd(bot.liqPx, botPriceDecimals)}
-                            {bot.withdrawAdvisory?.liqDistancePct != null
-                              ? ` (${bot.withdrawAdvisory.liqDistancePct}%)`
-                              : ''}
-                          </div>
-                        ) : null}
-                      </td>
+            const t = bot.trailingTp;
+            const isTrailingEnabled = Boolean(t?.enabled);
+            const isSavingThisTrailing = savingTrailingAlgoId === bot.algoId;
+            const trailingDraft = trailingDrafts[bot.algoId];
+            const tpInputVal =
+              trailingDraft?.initialTpPct ?? String(t?.initialTpPct ?? bot.tpMarginPct ?? 5);
+            const pullbackInputVal = trailingDraft?.pullbackPp ?? String(t?.pullbackPp ?? 1);
+            const trailingStatusColor =
+              t?.status === 'ARMED'
+                ? 'text-emerald-300'
+                : t?.status === 'WAITING'
+                ? 'text-cyan-300'
+                : t?.status === 'CLOSING'
+                ? 'text-amber-300'
+                : t?.status === 'ERROR'
+                ? 'text-rose-300'
+                : 'text-zinc-400';
+            const trailingStatusLabel =
+              !isTrailingEnabled || !t || t.status === 'INACTIVE'
+                ? 'Inactiv'
+                : t.status === 'ARMED'
+                ? 'Armat'
+                : t.status === 'WAITING'
+                ? `Așteaptă +${t.initialTpPct}%`
+                : t.status === 'CLOSING'
+                ? 'Se închide...'
+                : t.status === 'CLOSED'
+                ? 'Închis'
+                : 'Eroare';
 
-                      <td className="py-2.5 px-2 align-top min-w-[160px]">
-                        <div className="font-mono text-zinc-200 whitespace-nowrap">
-                          {formatUsd(bot.minPx, botBoundDecimals)} – {formatUsd(bot.maxPx, botBoundDecimals)}
-                        </div>
-                        <div className="w-full h-1.5 bg-zinc-900 rounded overflow-hidden mt-1">
-                          <div className="h-full bg-cyan-400" style={{ width: `${bot.bandPositionPct ?? 0}%` }} />
-                        </div>
-                        <div className="text-[10px] text-zinc-500 mt-0.5 flex items-center justify-between gap-2">
-                          <span>{bot.bandPositionPct !== null ? `${bot.bandPositionPct}%` : '—'}</span>
-                          {(bot.rangeShiftCount ?? 0) > 0 && (
-                            <span
-                              className={
-                                bot.isCounterTrendShift ? 'text-rose-300 font-bold' : 'text-cyan-300 font-semibold'
-                              }
-                            >
-                              {bot.isCounterTrendShift ? '⚠ Contra-trend' : '↻ Mutat'} ×{bot.rangeShiftCount}
-                            </span>
-                          )}
-                        </div>
-                      </td>
+            return (
+              <div
+                key={rowKey}
+                className={`px-3 py-2 space-y-1.5 transition-colors hover:bg-zinc-900/40 ${
+                  isFocusedAsset ? 'bg-amber-500/[0.04]' : ''
+                }`}
+              >
+                {/* RÂND 1: Identitate Bot · Preț / Liq · Interval & Poziție · Grile/Lev/Marjă/TP-SL · View Chart / Detalii */}
+                <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 text-xs tabular-nums">
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 min-w-0">
+                    {/* Bot / Monedă */}
+                    <div className="flex items-center gap-1.5 whitespace-nowrap">
+                      <button
+                        type="button"
+                        onClick={() => handleSelectAsset(bot.asset)}
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-black cursor-pointer border ${
+                          isFocusedAsset
+                            ? 'bg-amber-400 text-black border-amber-300'
+                            : 'bg-zinc-900 text-cyan-300 border-zinc-700 hover:border-amber-400'
+                        }`}
+                        title={`Selectează ${botShortLabel}`}
+                      >
+                        {botShortLabel}
+                      </button>
+                      <span className={`font-black uppercase ${directionTextClass(bot.direction)}`}>
+                        {bot.direction}
+                      </span>
+                      <span className="text-[10px] text-emerald-300 font-semibold">· {bot.state}</span>
+                      <span className="font-mono text-[10px] text-zinc-500">#{bot.algoId}</span>
+                    </div>
 
-                      <td className="py-2.5 px-2 text-right align-top font-mono text-zinc-200 whitespace-nowrap">
-                        <div>{bot.gridNum}g · {bot.lever}x</div>
+                    {/* Preț / Liq */}
+                    <div className="flex items-center gap-1.5 font-mono whitespace-nowrap">
+                      <span className="font-bold text-white">
+                        {bot.currentPx > 0 ? formatUsd(bot.currentPx, botPriceDecimals) : '—'}
+                      </span>
+                      {bot.liqPx ? (
+                        <span className="text-[10px] text-amber-300">
+                          Liq: {formatUsd(bot.liqPx, botPriceDecimals)}
+                          {bot.withdrawAdvisory?.liqDistancePct != null
+                            ? ` (${bot.withdrawAdvisory.liqDistancePct}%)`
+                            : ''}
+                        </span>
+                      ) : null}
+                    </div>
+
+                    {/* Interval & Poziție */}
+                    <div className="flex items-center gap-2 font-mono whitespace-nowrap">
+                      <span className="text-zinc-200">
+                        {formatUsd(bot.minPx, botBoundDecimals)} – {formatUsd(bot.maxPx, botBoundDecimals)}
+                      </span>
+                      <div className="w-16 h-1.5 bg-zinc-900 rounded overflow-hidden shrink-0">
+                        <div className="h-full bg-cyan-400" style={{ width: `${bot.bandPositionPct ?? 0}%` }} />
+                      </div>
+                      <span className="text-[10px] text-zinc-400">
+                        {bot.bandPositionPct !== null ? `${bot.bandPositionPct}%` : '—'}
+                      </span>
+                      {(bot.rangeShiftCount ?? 0) > 0 && (
+                        <span
+                          className={`text-[10px] ${
+                            bot.isCounterTrendShift ? 'text-rose-300 font-bold' : 'text-cyan-300 font-semibold'
+                          }`}
+                        >
+                          {bot.isCounterTrendShift ? '⚠ Contra-trend' : '↻ Mutat'} ×{bot.rangeShiftCount}
+                        </span>
+                      )}
+                    </div>
+
+                    {/* Grile / Lev · Marjă · TP / SL */}
+                    <div className="flex items-center gap-3 font-mono whitespace-nowrap text-[11px]">
+                      <span className="text-zinc-200">
+                        {bot.gridNum}g · {bot.lever}x
                         {bot.actualLever !== undefined && bot.actualLever > bot.lever * 1.25 && (
-                          <div className="text-[10px] text-amber-300 font-bold">
-                            Ef: {bot.actualLever.toFixed(2)}x
-                          </div>
+                          <span className="text-[10px] text-amber-300 font-bold ml-1">
+                            (Ef: {bot.actualLever.toFixed(2)}x)
+                          </span>
                         )}
-                      </td>
-
-                      <td className="py-2.5 px-2 text-right align-top font-mono whitespace-nowrap">
-                        <div className="font-bold text-amber-300">
-                          {bot.investedMarginUSD.toFixed(2)} {bot.investmentCcy || 'USDC'}
-                        </div>
-                      </td>
-
-                      <td className="py-2.5 px-2 text-right align-top font-mono text-[11px] whitespace-nowrap">
-                        <div className="text-emerald-400">
+                      </span>
+                      <span className="font-bold text-amber-300">
+                        {bot.investedMarginUSD.toFixed(2)} {bot.investmentCcy || 'USDC'}
+                      </span>
+                      <span>
+                        <span className="text-emerald-400">
                           TP {bot.tpMarginPct !== undefined ? `${bot.tpMarginPct}%` : '—'}
-                        </div>
-                        <div className="text-rose-400">
+                        </span>
+                        <span className="text-zinc-600 mx-1">/</span>
+                        <span className="text-rose-400">
                           SL {bot.slMarginPct !== undefined ? `${bot.slMarginPct}%` : '—'}
-                        </div>
-                      </td>
+                        </span>
+                      </span>
+                    </div>
+                  </div>
 
-                      <td className="py-2.5 px-2 text-right align-top font-mono whitespace-nowrap">
-                        <div className={`font-black ${bot.totalPnlUSD >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                          {bot.totalPnlUSD >= 0 ? '+' : ''}
-                          {bot.totalPnlUSD.toFixed(4)} ({bot.totalPnlPct >= 0 ? '+' : ''}
-                          {bot.totalPnlPct.toFixed(2)}%)
-                        </div>
-                        <div className="text-[12px] font-bold text-[#040404] bg-[#f5f50d] underline">
-                          G:{bot.gridProfitUSD >= 0 ? '+' : ''}
-                          {bot.gridProfitUSD.toFixed(4)} · U:{bot.floatProfitUSD >= 0 ? '+' : ''}
-                          {bot.floatProfitUSD.toFixed(4)} · {bot.arbitrageNum}arb
-                        </div>
-                        {(bot.unitEconomics?.isStagnant || bot.withdrawAdvisory?.status === 'RECOMMENDED') && (
-                          <div className="text-[10px] font-bold">
-                            {bot.unitEconomics?.isStagnant && (
-                              <span className="text-amber-300 mr-2">
-                                Stagnant {bot.unitEconomics.stagnantMinutes}m
-                              </span>
-                            )}
-                            {bot.withdrawAdvisory?.status === 'RECOMMENDED' && (
-                              <span className="text-emerald-300">
-                                Retragere OK (~${bot.withdrawAdvisory.estimatedSafeUSD.toFixed(2)})
-                              </span>
-                            )}
-                          </div>
-                        )}
-                        {bot.inventoryAdvisory && (
-                          <div className="mt-1 flex justify-end">
-                            <span
-                              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-bold ${inventoryActionBadgeClass(
-                                bot.inventoryAdvisory.action
-                              )}`}
-                              title={bot.inventoryAdvisory.reason}
-                            >
-                              <span>IPI {bot.inventoryAdvisory.ipi.toFixed(0)}</span>
-                              <span>·</span>
-                              <span>{shortInventoryActionLabel(bot.inventoryAdvisory.action)}</span>
-                              {bot.inventoryAdvisory.dominantRiskDriver !== 'NONE' && (
-                                <span className="opacity-80">({bot.inventoryAdvisory.dominantRiskDriver})</span>
-                              )}
-                            </span>
-                          </div>
-                        )}
-                        {bot.capitalEfficiency && (
-                          <div className="mt-1 flex justify-end">
-                            <span
-                              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-bold ${cemBadgeClass(
-                                bot.capitalEfficiency.recommendation
-                              )}`}
-                              title={`${
-                                bot.capitalEfficiency.transitionLabel
-                                  ? `[${bot.capitalEfficiency.transitionLabel}] `
-                                  : ''
-                              }${
-                                bot.capitalEfficiency.rawRecommendation &&
-                                bot.capitalEfficiency.rawRecommendation !== bot.capitalEfficiency.recommendation
-                                  ? `Brut: ${bot.capitalEfficiency.rawRecommendation} · Stabilizată: ${bot.capitalEfficiency.recommendation}. `
-                                  : ''
-                              }${bot.capitalEfficiency.reason} (${bot.capitalEfficiency.readOnlyNotice})`}
-                            >
-                              <span>CEM {bot.capitalEfficiency.recommendation}</span>
-                              <span>·</span>
-                              <span>
-                                {bot.capitalEfficiency.efficiencyScore !== null
-                                  ? `${bot.capitalEfficiency.efficiencyScore}/100`
-                                  : 'N/A'}
-                              </span>
-                              {bot.capitalEfficiency.transitionStatus === 'PENDING' &&
-                                bot.capitalEfficiency.pendingTransitionTarget && (
-                                  <span className="text-[9px] text-amber-200/90 font-semibold">
-                                    · {bot.capitalEfficiency.pendingTransitionTarget === 'REVIEW' ? 'REV' : 'CONT'}{' '}
-                                    {bot.capitalEfficiency.pendingTransitionCount ?? 1}/
-                                    {bot.capitalEfficiency.requiredTransitionConfirmations ?? 2}
-                                  </span>
-                                )}
-                              {bot.capitalEfficiency.peerCount >= 2 && bot.capitalEfficiency.peerRank !== null && (
-                                <span className="opacity-80">
-                                  #{bot.capitalEfficiency.peerRank}/{bot.capitalEfficiency.peerCount}
-                                </span>
-                              )}
-                            </span>
-                          </div>
-                        )}
-                        {bot.monitoringTelemetry && (
-                          <div className="mt-1 flex flex-wrap items-center justify-end gap-1">
-                            <span
-                              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-bold ${integrityBadgeClass(
-                                bot.monitoringTelemetry.overallIntegrityStatus
-                              )}`}
-                              title={`Integritate telemetrie: ${bot.monitoringTelemetry.overallIntegrityStatus} · Vechime: ${formatDurationShort(
-                                bot.monitoringTelemetry.observationAgeMs
-                              )}`}
-                            >
-                              <span>{bot.monitoringTelemetry.overallIntegrityStatus}</span>
-                            </span>
-                            <span
-                              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-bold ${recoveryTrendBadgeClass(
-                                bot.monitoringTelemetry.economicRecovery.recoveryTrend
-                              )}`}
-                              title={bot.monitoringTelemetry.economicRecovery.recoveryTrendReason}
-                            >
-                              <span
-                                className={
-                                  bot.monitoringTelemetry.economicRecovery.recoveryRatioState === 'AVAILABLE' &&
-                                  bot.monitoringTelemetry.economicRecovery.recoveryRatioPct !== null &&
-                                  bot.monitoringTelemetry.economicRecovery.recoveryRatioPct < 0
-                                    ? 'text-rose-300'
-                                    : undefined
-                                }
-                              >
-                                Rec:{' '}
-                                {bot.monitoringTelemetry.economicRecovery.recoveryRatioState === 'AVAILABLE' &&
-                                bot.monitoringTelemetry.economicRecovery.recoveryRatioPct !== null
-                                  ? `${bot.monitoringTelemetry.economicRecovery.recoveryRatioPct.toFixed(1)}%`
-                                  : bot.monitoringTelemetry.economicRecovery.recoveryRatioState ===
-                                    'NO_UNPAIRED_LOSS'
-                                  ? 'No Loss'
-                                  : 'N/A'}
-                              </span>
-                              <span>·</span>
-                              <span>{bot.monitoringTelemetry.economicRecovery.recoveryTrend}</span>
-                            </span>
-                          </div>
-                        )}
-                      </td>
+                  {/* Acțiuni Rând 1 */}
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        toggleChartForTarget({
+                          instId: bot.instId,
+                          asset: bot.asset,
+                          label: bot.displayInstrument || botShortLabel,
+                          algoId: bot.algoId,
+                        })
+                      }
+                      className={`px-2 py-1 rounded border text-[11px] font-bold cursor-pointer inline-flex items-center gap-1 whitespace-nowrap ${
+                        isBotChartOpen
+                          ? 'bg-cyan-500 hover:bg-cyan-400 border-cyan-400 text-black'
+                          : 'bg-black hover:bg-zinc-900 border-cyan-500/40 text-cyan-300'
+                      }`}
+                      title="Deschide / închide graficul live 1m (OKX) pentru acest bot"
+                    >
+                      <BarChart2 className="w-3 h-3" />
+                      <span>{isBotChartOpen ? 'Unview Chart' : 'View Chart'}</span>
+                    </button>
 
-                      <td className="py-2.5 px-2 align-top min-w-[110px]">
-                        <div className="text-[10px] flex justify-between text-emerald-400">
-                          <span>TP</span>
-                          <span>{bot.tpProgressPct ?? 0}%</span>
-                        </div>
-                        <div className="w-full h-1.5 bg-zinc-900 rounded overflow-hidden mb-1">
-                          <div
-                            className="h-full bg-emerald-500"
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setExpandedBotDetails((prev) => ({ ...prev, [rowKey]: !prev[rowKey] }))
+                      }
+                      className="px-2 py-1 rounded bg-black hover:bg-zinc-900 border border-zinc-800 text-zinc-300 text-[11px] cursor-pointer inline-flex items-center gap-1 whitespace-nowrap"
+                    >
+                      {isDetailOpen ? (
+                        <ChevronDown className="w-3 h-3" />
+                      ) : (
+                        <ChevronRight className="w-3 h-3" />
+                      )}
+                      <span>Detalii</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* RÂND 2: PnL Total / Grid / Unpaired · Progres TP/SL · IPI / CEM / Integritate / Rec pe o singură linie */}
+                <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 pt-1 border-t border-zinc-900/90 text-[11px] font-mono tabular-nums">
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                    <span className={`font-black whitespace-nowrap ${bot.totalPnlUSD >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                      PnL: {bot.totalPnlUSD >= 0 ? '+' : ''}
+                      {bot.totalPnlUSD.toFixed(4)} ({bot.totalPnlPct >= 0 ? '+' : ''}
+                      {bot.totalPnlPct.toFixed(2)}%)
+                    </span>
+
+                    <span className="px-1.5 py-0.5 rounded bg-amber-300/15 border border-amber-400/35 text-amber-200 font-bold whitespace-nowrap">
+                      G:{bot.gridProfitUSD >= 0 ? '+' : ''}
+                      {bot.gridProfitUSD.toFixed(4)} · U:{bot.floatProfitUSD >= 0 ? '+' : ''}
+                      {bot.floatProfitUSD.toFixed(4)} · {bot.arbitrageNum}arb
+                    </span>
+
+                    {/* Progres compact TP / SL */}
+                    <div className="inline-flex items-center gap-2 text-[10px] whitespace-nowrap">
+                      <span className="inline-flex items-center gap-1 text-emerald-400">
+                        <span>TP {bot.tpProgressPct ?? 0}%</span>
+                        <span className="w-12 h-1.5 bg-zinc-900 rounded overflow-hidden inline-block">
+                          <span
+                            className="block h-full bg-emerald-500"
                             style={{ width: `${Math.max(0, Math.min(100, bot.tpProgressPct || 0))}%` }}
                           />
-                        </div>
-                        <div className="text-[10px] flex justify-between text-rose-400">
-                          <span>SL</span>
-                          <span>{bot.slProgressPct !== null ? `${bot.slProgressPct}%` : '—'}</span>
-                        </div>
-                        <div className="w-full h-1.5 bg-zinc-900 rounded overflow-hidden">
-                          <div
-                            className="h-full bg-rose-500"
+                        </span>
+                      </span>
+                      <span className="inline-flex items-center gap-1 text-rose-400">
+                        <span>SL {bot.slProgressPct !== null ? `${bot.slProgressPct}%` : '—'}</span>
+                        <span className="w-12 h-1.5 bg-zinc-900 rounded overflow-hidden inline-block">
+                          <span
+                            className="block h-full bg-rose-500"
                             style={{ width: `${Math.max(0, Math.min(100, bot.slProgressPct || 0))}%` }}
                           />
-                        </div>
-                      </td>
+                        </span>
+                      </span>
+                    </div>
+                  </div>
 
-                      <td className="py-2.5 px-2 align-top min-w-[215px]">
-                        {(() => {
-                          const t = bot.trailingTp;
-                          const isEnabled = Boolean(t?.enabled);
-                          const isSavingThis = savingTrailingAlgoId === bot.algoId;
-                          const draft = trailingDrafts[bot.algoId];
-                          const tpInputVal =
-                            draft?.initialTpPct ?? String(t?.initialTpPct ?? bot.tpMarginPct ?? 5);
-                          const pullbackInputVal = draft?.pullbackPp ?? String(t?.pullbackPp ?? 1);
-                          const statusColor =
-                            t?.status === 'ARMED'
-                              ? 'text-emerald-300'
-                              : t?.status === 'WAITING'
-                              ? 'text-cyan-300'
-                              : t?.status === 'CLOSING'
-                              ? 'text-amber-300'
-                              : t?.status === 'ERROR'
-                              ? 'text-rose-300'
-                              : 'text-zinc-400';
-                          const statusLabel =
-                            !isEnabled || !t || t.status === 'INACTIVE'
-                              ? 'Inactiv'
-                              : t.status === 'ARMED'
-                              ? 'Armat'
-                              : t.status === 'WAITING'
-                              ? `Așteaptă +${t.initialTpPct}%`
-                              : t.status === 'CLOSING'
-                              ? 'Se închide...'
-                              : t.status === 'CLOSED'
-                              ? 'Închis'
-                              : 'Eroare';
-                          return (
-                            <div className="space-y-1 text-[10px]">
-                              <div className="flex items-center justify-between gap-1.5">
-                                <span className={`font-bold ${statusColor}`}>{statusLabel}</span>
-                                <button
-                                  type="button"
-                                  disabled={isSavingThis || bot.state !== 'running'}
-                                  onClick={() => void handleConfigureTrailingTp(bot, !isEnabled)}
-                                  className={`px-2 py-0.5 rounded font-bold cursor-pointer disabled:opacity-40 whitespace-nowrap ${
-                                    isEnabled
-                                      ? 'bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border border-zinc-600'
-                                      : 'bg-emerald-500 hover:bg-emerald-400 text-black'
-                                  }`}
-                                >
-                                  {isSavingThis ? '...' : isEnabled ? 'Dezactivează' : 'Activează'}
-                                </button>
-                              </div>
+                  {/* Diagnostic badges inline (fără înfășurare verticală) */}
+                  <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                    {bot.unitEconomics?.isStagnant && (
+                      <span className="text-amber-300 font-bold whitespace-nowrap">
+                        Stagnant {bot.unitEconomics.stagnantMinutes}m
+                      </span>
+                    )}
+                    {bot.withdrawAdvisory?.status === 'RECOMMENDED' && (
+                      <span className="text-emerald-300 font-bold whitespace-nowrap">
+                        Retragere OK (~${bot.withdrawAdvisory.estimatedSafeUSD.toFixed(2)})
+                      </span>
+                    )}
 
-                              <div className="flex items-center gap-1 font-mono">
-                                <label className="flex items-center gap-1 bg-black border border-zinc-800 rounded px-1.5 py-0.5">
-                                  <span className="text-zinc-500">TP%</span>
-                                  <input
-                                    type="number"
-                                    step="0.5"
-                                    min={0.5}
-                                    max={100}
-                                    value={tpInputVal}
-                                    onChange={(e) =>
-                                      setTrailingDrafts((prev) => ({
-                                        ...prev,
-                                        [bot.algoId]: {
-                                          initialTpPct: e.target.value,
-                                          pullbackPp: pullbackInputVal,
-                                        },
-                                      }))
-                                    }
-                                    className="w-9 bg-transparent text-white text-right focus:outline-none"
-                                  />
-                                </label>
-                                <label className="flex items-center gap-1 bg-black border border-zinc-800 rounded px-1.5 py-0.5">
-                                  <span className="text-zinc-500">-pp</span>
-                                  <input
-                                    type="number"
-                                    step="0.1"
-                                    min={0.1}
-                                    max={50}
-                                    value={pullbackInputVal}
-                                    onChange={(e) =>
-                                      setTrailingDrafts((prev) => ({
-                                        ...prev,
-                                        [bot.algoId]: {
-                                          initialTpPct: tpInputVal,
-                                          pullbackPp: e.target.value,
-                                        },
-                                      }))
-                                    }
-                                    className="w-9 bg-transparent text-white text-right focus:outline-none"
-                                  />
-                                </label>
-                                {isEnabled && (
-                                  <button
-                                    type="button"
-                                    disabled={isSavingThis}
-                                    onClick={() => void handleConfigureTrailingTp(bot, true)}
-                                    className="px-1.5 py-0.5 rounded bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 text-cyan-300 font-bold cursor-pointer"
-                                    title="Salvează TP inițial și retragerea"
-                                  >
-                                    OK
-                                  </button>
-                                )}
-                              </div>
+                    {bot.inventoryAdvisory && (
+                      <span
+                        className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border font-bold whitespace-nowrap ${inventoryActionBadgeClass(
+                          bot.inventoryAdvisory.action
+                        )}`}
+                        title={bot.inventoryAdvisory.reason}
+                      >
+                        <span>IPI {bot.inventoryAdvisory.ipi.toFixed(0)}</span>
+                        <span>·</span>
+                        <span>{shortInventoryActionLabel(bot.inventoryAdvisory.action)}</span>
+                        {bot.inventoryAdvisory.dominantRiskDriver !== 'NONE' && (
+                          <span className="opacity-80">({bot.inventoryAdvisory.dominantRiskDriver})</span>
+                        )}
+                      </span>
+                    )}
 
-                              {isEnabled && t && (
-                                <div className="font-mono text-[10px] text-zinc-400">
-                                  Peak:{' '}
-                                  <strong className="text-emerald-300">
-                                    {t.peakPnlPct !== null ? `+${t.peakPnlPct.toFixed(2)}%` : '—'}
-                                  </strong>{' '}
-                                  · Prag:{' '}
-                                  <strong className="text-amber-300">
-                                    {t.floorPnlPct !== null
-                                      ? `${t.floorPnlPct >= 0 ? '+' : ''}${t.floorPnlPct.toFixed(2)}%`
-                                      : '—'}
-                                  </strong>
-                                  {bot.unitEconomics?.directionalFade?.profitFadeFromPeakPp !== null &&
-                                    bot.unitEconomics?.directionalFade?.profitFadeFromPeakPp !== undefined && (
-                                      <>
-                                        {' '}
-                                        · Fade:{' '}
-                                        <strong className="text-cyan-300">
-                                          -{bot.unitEconomics.directionalFade.profitFadeFromPeakPp.toFixed(2)}pp
-                                        </strong>
-                                      </>
-                                    )}
-                                  {t.lastError && (
-                                    <div className={t.reserveTpAmendFailed ? 'text-amber-300/90' : 'text-rose-300'}>
-                                      {t.reserveTpAmendFailed ? 'ℹ ' : '⚠ '}
-                                      {t.lastError}
-                                    </div>
-                                  )}
-                                </div>
-                              )}
-                            </div>
-                          );
-                        })()}
-                      </td>
+                    {bot.capitalEfficiency && (
+                      <span
+                        className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border font-bold whitespace-nowrap ${cemBadgeClass(
+                          bot.capitalEfficiency.recommendation
+                        )}`}
+                        title={`${
+                          bot.capitalEfficiency.transitionLabel
+                            ? `[${bot.capitalEfficiency.transitionLabel}] `
+                            : ''
+                        }${
+                          bot.capitalEfficiency.rawRecommendation &&
+                          bot.capitalEfficiency.rawRecommendation !== bot.capitalEfficiency.recommendation
+                            ? `Brut: ${bot.capitalEfficiency.rawRecommendation} · Stabilizată: ${bot.capitalEfficiency.recommendation}. `
+                            : ''
+                        }${bot.capitalEfficiency.reason} (${bot.capitalEfficiency.readOnlyNotice})`}
+                      >
+                        <span>CEM {bot.capitalEfficiency.recommendation}</span>
+                        <span>·</span>
+                        <span>
+                          {bot.capitalEfficiency.efficiencyScore !== null
+                            ? `${bot.capitalEfficiency.efficiencyScore}/100`
+                            : 'N/A'}
+                        </span>
+                        {bot.capitalEfficiency.transitionStatus === 'PENDING' &&
+                          bot.capitalEfficiency.pendingTransitionTarget && (
+                            <span className="text-[9px] text-amber-200/90 font-semibold">
+                              · {bot.capitalEfficiency.pendingTransitionTarget === 'REVIEW' ? 'REV' : 'CONT'}{' '}
+                              {bot.capitalEfficiency.pendingTransitionCount ?? 1}/
+                              {bot.capitalEfficiency.requiredTransitionConfirmations ?? 2}
+                            </span>
+                          )}
+                        {bot.capitalEfficiency.peerCount >= 2 && bot.capitalEfficiency.peerRank !== null && (
+                          <span className="opacity-80">
+                            #{bot.capitalEfficiency.peerRank}/{bot.capitalEfficiency.peerCount}
+                          </span>
+                        )}
+                      </span>
+                    )}
 
-                      <td className="py-2.5 px-2 text-right align-top whitespace-nowrap">
+                    {bot.monitoringTelemetry && (
+                      <>
+                        <span
+                          className={`inline-flex items-center px-1.5 py-0.5 rounded border font-bold whitespace-nowrap ${integrityBadgeClass(
+                            bot.monitoringTelemetry.overallIntegrityStatus
+                          )}`}
+                          title={`Integritate telemetrie: ${bot.monitoringTelemetry.overallIntegrityStatus} · Vechime: ${formatDurationShort(
+                            bot.monitoringTelemetry.observationAgeMs
+                          )}`}
+                        >
+                          {bot.monitoringTelemetry.overallIntegrityStatus}
+                        </span>
+                        <span
+                          className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border font-bold whitespace-nowrap ${recoveryTrendBadgeClass(
+                            bot.monitoringTelemetry.economicRecovery.recoveryTrend
+                          )}`}
+                          title={bot.monitoringTelemetry.economicRecovery.recoveryTrendReason}
+                        >
+                          <span
+                            className={
+                              bot.monitoringTelemetry.economicRecovery.recoveryRatioState === 'AVAILABLE' &&
+                              bot.monitoringTelemetry.economicRecovery.recoveryRatioPct !== null &&
+                              bot.monitoringTelemetry.economicRecovery.recoveryRatioPct < 0
+                                ? 'text-rose-300'
+                                : undefined
+                            }
+                          >
+                            Rec:{' '}
+                            {bot.monitoringTelemetry.economicRecovery.recoveryRatioState === 'AVAILABLE' &&
+                            bot.monitoringTelemetry.economicRecovery.recoveryRatioPct !== null
+                              ? `${bot.monitoringTelemetry.economicRecovery.recoveryRatioPct.toFixed(1)}%`
+                              : bot.monitoringTelemetry.economicRecovery.recoveryRatioState ===
+                                'NO_UNPAIRED_LOSS'
+                              ? 'No Loss'
+                              : 'N/A'}
+                          </span>
+                          <span>·</span>
+                          <span>{bot.monitoringTelemetry.economicRecovery.recoveryTrend}</span>
+                        </span>
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                {/* RÂND 3: Trailing TP (TB5) pe o singură linie orizontală */}
+                <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 pt-1 border-t border-zinc-900/90 text-[10px] tabular-nums">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-zinc-400 font-semibold whitespace-nowrap">Trailing TP (TB5):</span>
+                    <span className={`font-bold whitespace-nowrap ${trailingStatusColor}`}>
+                      {trailingStatusLabel}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={isSavingThisTrailing || bot.state !== 'running'}
+                      onClick={() => void handleConfigureTrailingTp(bot, !isTrailingEnabled)}
+                      className={`px-2 py-0.5 rounded font-bold cursor-pointer disabled:opacity-40 whitespace-nowrap ${
+                        isTrailingEnabled
+                          ? 'bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border border-zinc-600'
+                          : 'bg-emerald-500 hover:bg-emerald-400 text-black'
+                      }`}
+                    >
+                      {isSavingThisTrailing ? '...' : isTrailingEnabled ? 'Dezactivează' : 'Activează'}
+                    </button>
+
+                    <div className="flex items-center gap-1 font-mono">
+                      <label className="flex items-center gap-1 bg-black border border-zinc-800 rounded px-1.5 py-0.5">
+                        <span className="text-zinc-500">TP%</span>
+                        <input
+                          type="number"
+                          step="0.5"
+                          min={0.5}
+                          max={100}
+                          value={tpInputVal}
+                          onChange={(e) =>
+                            setTrailingDrafts((prev) => ({
+                              ...prev,
+                              [bot.algoId]: {
+                                initialTpPct: e.target.value,
+                                pullbackPp: pullbackInputVal,
+                              },
+                            }))
+                          }
+                          className="w-9 bg-transparent text-white text-right focus:outline-none"
+                        />
+                      </label>
+                      <label className="flex items-center gap-1 bg-black border border-zinc-800 rounded px-1.5 py-0.5">
+                        <span className="text-zinc-500">-pp</span>
+                        <input
+                          type="number"
+                          step="0.1"
+                          min={0.1}
+                          max={50}
+                          value={pullbackInputVal}
+                          onChange={(e) =>
+                            setTrailingDrafts((prev) => ({
+                              ...prev,
+                              [bot.algoId]: {
+                                initialTpPct: tpInputVal,
+                                pullbackPp: e.target.value,
+                              },
+                            }))
+                          }
+                          className="w-9 bg-transparent text-white text-right focus:outline-none"
+                        />
+                      </label>
+                      {isTrailingEnabled && (
                         <button
                           type="button"
-                          onClick={() =>
-                            setExpandedBotDetails((prev) => ({ ...prev, [rowKey]: !prev[rowKey] }))
-                          }
-                          className="px-2 py-1 rounded bg-black hover:bg-zinc-900 border border-zinc-800 text-zinc-300 text-[11px] cursor-pointer inline-flex items-center gap-1"
+                          disabled={isSavingThisTrailing}
+                          onClick={() => void handleConfigureTrailingTp(bot, true)}
+                          className="px-1.5 py-0.5 rounded bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 text-cyan-300 font-bold cursor-pointer"
+                          title="Salvează TP inițial și retragerea"
                         >
-                          {isDetailOpen ? (
-                            <ChevronDown className="w-3 h-3" />
-                          ) : (
-                            <ChevronRight className="w-3 h-3" />
-                          )}
-                          <span>Detalii</span>
+                          OK
                         </button>
-                      </td>
-                    </tr>
+                      )}
+                    </div>
+                  </div>
 
-                    {isDetailOpen && (() => {
-                      const mt = bot.monitoringTelemetry;
-                      const er = mt?.economicRecovery;
-                      const gp = mt?.gridProductivity;
-                      const slc = mt?.slClarification;
-                      const recRecon = mt?.iaAsgCemReconciliation;
-                      const isIntegrityOpen = Boolean(expandedIntegrityDetails[rowKey]);
-                      const isPerfOpen = Boolean(expandedPerfDetails[rowKey]);
-                      const isRiskOpen = Boolean(expandedRiskDetails[rowKey]);
-                      const isHistoryOpen = Boolean(expandedHistoryDetails[rowKey]);
+                  {isTrailingEnabled && t && (
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-zinc-400">
+                      <span>
+                        Peak:{' '}
+                        <strong className="text-emerald-300">
+                          {t.peakPnlPct !== null ? `+${t.peakPnlPct.toFixed(2)}%` : '—'}
+                        </strong>{' '}
+                        · Prag:{' '}
+                        <strong className="text-amber-300">
+                          {t.floorPnlPct !== null
+                            ? `${t.floorPnlPct >= 0 ? '+' : ''}${t.floorPnlPct.toFixed(2)}%`
+                            : '—'}
+                        </strong>
+                        {bot.unitEconomics?.directionalFade?.profitFadeFromPeakPp !== null &&
+                          bot.unitEconomics?.directionalFade?.profitFadeFromPeakPp !== undefined && (
+                            <>
+                              {' '}
+                              · Fade:{' '}
+                              <strong className="text-cyan-300">
+                                -{bot.unitEconomics.directionalFade.profitFadeFromPeakPp.toFixed(2)}pp
+                              </strong>
+                            </>
+                          )}
+                      </span>
+                      {t.lastError && (
+                        <span className={t.reserveTpAmendFailed ? 'text-amber-300/90' : 'text-rose-300'}>
+                          {t.reserveTpAmendFailed ? 'ℹ ' : '⚠ '}
+                          {t.lastError}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
 
-                      const integrityRows = mt
-                        ? [
-                            { key: 'gridExecutions', label: 'Grid executions', entry: mt.dataIntegrity.gridExecutions },
-                            { key: 'gridProfit', label: 'Grid Profit', entry: mt.dataIntegrity.gridProfit },
-                            { key: 'unpairedPnl', label: 'Unpaired PnL', entry: mt.dataIntegrity.unpairedPnl },
-                            { key: 'arbPerHour', label: 'Arb / h', entry: mt.dataIntegrity.arbPerHour },
-                            { key: 'gridProductivity', label: 'Productivitate grilă', entry: mt.dataIntegrity.gridProductivity },
-                            { key: 'cem', label: 'Capital Efficiency Monitor', entry: mt.dataIntegrity.cem },
-                            { key: 'cemHistory', label: 'Istoric evaluări CEM', entry: mt.dataIntegrity.cemHistory },
-                          ]
-                        : [];
+                {isDetailOpen && (() => {
+                  const mt = bot.monitoringTelemetry;
+                  const er = mt?.economicRecovery;
+                  const gp = mt?.gridProductivity;
+                  const slc = mt?.slClarification;
+                  const recRecon = mt?.iaAsgCemReconciliation;
+                  const isIntegrityOpen = Boolean(expandedIntegrityDetails[rowKey]);
+                  const isPerfOpen = Boolean(expandedPerfDetails[rowKey]);
+                  const isRiskOpen = Boolean(expandedRiskDetails[rowKey]);
+                  const isHistoryOpen = Boolean(expandedHistoryDetails[rowKey]);
 
-                      return (
-                        <tr className="bg-black/60">
-                          <td colSpan={10} className="px-3 py-3 text-[11px] font-mono text-zinc-300 space-y-3 tabular-nums">
-                            {/* SECTION A. BOT STATUS */}
+                  const integrityRows = mt
+                    ? [
+                        { key: 'gridExecutions', label: 'Grid executions', entry: mt.dataIntegrity.gridExecutions },
+                        { key: 'gridProfit', label: 'Grid Profit', entry: mt.dataIntegrity.gridProfit },
+                        { key: 'unpairedPnl', label: 'Unpaired PnL', entry: mt.dataIntegrity.unpairedPnl },
+                        { key: 'arbPerHour', label: 'Arb / h', entry: mt.dataIntegrity.arbPerHour },
+                        { key: 'gridProductivity', label: 'Productivitate grilă', entry: mt.dataIntegrity.gridProductivity },
+                        { key: 'cem', label: 'Capital Efficiency Monitor', entry: mt.dataIntegrity.cem },
+                        { key: 'cemHistory', label: 'Istoric evaluări CEM', entry: mt.dataIntegrity.cemHistory },
+                      ]
+                    : [];
+
+                  return (
+                    <div className="mt-2 pt-3 border-t border-zinc-800 bg-black/50 rounded px-3 py-3 text-[11px] font-mono text-zinc-300 space-y-3 tabular-nums">
+                      {/* SECTION A. BOT STATUS */}
                             <div className="border border-zinc-800 rounded bg-zinc-950/60 p-2.5 space-y-2">
                               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/80 pb-1.5">
                                 <div className="flex flex-wrap items-center gap-2">
@@ -3176,15 +3272,12 @@ export const XPerpActiveBotsSupervisionPanel: React.FC<XPerpActiveBotsSupervisio
                                 </div>
                               );
                             })()}
-                          </td>
-                        </tr>
-                      );
-                    })()}
-                  </React.Fragment>
-                );
-              })}
-            </tbody>
-          </table>
+                    </div>
+                  );
+                })()}
+              </div>
+            );
+          })}
         </div>
       )}
     </section>
