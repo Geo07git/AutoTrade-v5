@@ -34,6 +34,7 @@ export const LiveCandleChartPanel: React.FC<LiveCandleChartPanelProps> = ({
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [includeLiqInScale, setIncludeLiqInScale] = useState<boolean>(false);
+  const [includeGridScale, setIncludeGridScale] = useState<boolean>(false);
   const [isFocusModal, setIsFocusModal] = useState<boolean>(false);
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
   const [hoverPos, setHoverPos] = useState<{ x: number; y: number } | null>(null);
@@ -183,9 +184,11 @@ export const LiveCandleChartPanel: React.FC<LiveCandleChartPanelProps> = ({
     }
 
     if (bot) {
-      if (bot.minPx > 0 && bot.minPx < minVal) minVal = bot.minPx;
-      if (bot.maxPx > 0 && bot.maxPx > maxVal) maxVal = bot.maxPx;
-      if (bot.exactPosAvgPx && bot.exactPosAvgPx > 0) {
+      if (includeGridScale) {
+        if (bot.minPx > 0 && bot.minPx < minVal) minVal = bot.minPx;
+        if (bot.maxPx > 0 && bot.maxPx > maxVal) maxVal = bot.maxPx;
+      }
+      if (bot.exactPosAvgPx && bot.exactPosAvgPx > 0 && includeGridScale) {
         minVal = Math.min(minVal, bot.exactPosAvgPx);
         maxVal = Math.max(maxVal, bot.exactPosAvgPx);
       }
@@ -202,8 +205,9 @@ export const LiveCandleChartPanel: React.FC<LiveCandleChartPanelProps> = ({
     }
 
     const span = maxVal - minVal;
-    const yMin = minVal - span * 0.08;
-    const yMax = maxVal + span * 0.08;
+    // 2.5% padding for clean candle amplitude matching OKX native charts
+    const yMin = minVal - span * 0.025;
+    const yMax = maxVal + span * 0.025;
 
     return {
       padLeft,
@@ -218,7 +222,7 @@ export const LiveCandleChartPanel: React.FC<LiveCandleChartPanelProps> = ({
       yMax,
       maxVol: maxVol > 0 ? maxVol : 1,
     };
-  }, [effectiveCandles, bot, includeLiqInScale, canvasSize]);
+  }, [effectiveCandles, bot, includeLiqInScale, includeGridScale, canvasSize]);
 
   // Draw live OKX candlesticks + bot grid overlays on HiDPI canvas
   useEffect(() => {
@@ -553,6 +557,21 @@ export const LiveCandleChartPanel: React.FC<LiveCandleChartPanelProps> = ({
               title="Include prețul de lichidare în scala verticală"
             >
               Liq Scale
+            </button>
+          ) : null}
+
+          {bot?.minPx && bot?.maxPx ? (
+            <button
+              type="button"
+              onClick={() => setIncludeGridScale((p) => !p)}
+              className={`px-2 py-1 rounded border text-[10px] font-mono font-bold cursor-pointer whitespace-nowrap ${
+                includeGridScale
+                  ? 'bg-cyan-500/20 border-cyan-500/50 text-cyan-200'
+                  : 'bg-zinc-900 border-zinc-700 text-zinc-400 hover:text-white'
+              }`}
+              title="Include întregul interval al gridului în scala verticală"
+            >
+              Grid Scale
             </button>
           ) : null}
 
