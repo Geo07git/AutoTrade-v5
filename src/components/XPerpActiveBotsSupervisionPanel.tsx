@@ -1,0 +1,3192 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  BtcSignalsFullStatus,
+  BtcSignalsStatusSummary,
+  XPerpActiveBotEntry,
+  XPerpAssetKey,
+  XPerpAutoManagementConfig,
+  XPerpManualStopEvaluation,
+} from '../shared/types';
+import {
+  Activity,
+  AlertTriangle,
+  ArrowLeftRight,
+  ChevronDown,
+  ChevronRight,
+  Clock,
+  Copy,
+  RefreshCw,
+  ShieldCheck,
+} from 'lucide-react';
+import {
+  computeAdaptiveGridDecimals,
+  computeAdaptivePriceDecimals,
+  computeAdaptiveStepDecimals,
+  extractBaseSymbolFromXPerp,
+} from '../shared/xPerpFormat';
+import { computeInventoryRisk } from '../server/engine/grid/gridRiskGeometry';
+import {
+  cemBadgeClass,
+  cemGridTrendLabel,
+  cemUnpairedTrendLabel,
+  confidenceBadgeClass,
+  directionTextClass,
+  displayInstrumentFor,
+  formatCemCountdown,
+  formatDurationShort,
+  formatPlainNumber,
+  formatRoTime,
+  formatUsd,
+  integrityBadgeClass,
+  inventoryActionBadgeClass,
+  recoveryTrendBadgeClass,
+  shortAssetLabelFor,
+  shortInventoryActionLabel,
+} from './xPerpUiHelpers';
+
+export interface XPerpActiveBotsSupervisionPanelProps {
+  controlToken: string;
+  selectedAsset: XPerpAssetKey;
+  onSelectAsset: (asset: XPerpAssetKey) => void;
+  onNotify: (banner: { type: 'success' | 'error' | 'info'; text: string }) => void;
+  onRefreshParent?: () => void;
+  onOpenSettings?: () => void;
+  refreshSignal?: number;
+  onMutated?: () => void;
+  btcSummary?: BtcSignalsStatusSummary | null;
+  ethSummary?: BtcSignalsStatusSummary | null;
+  zecSummary?: BtcSignalsStatusSummary | null;
+  topMoverSummary?: BtcSignalsStatusSummary | null;
+}
+
+export const XPerpActiveBotsSupervisionPanel: React.FC<XPerpActiveBotsSupervisionPanelProps> = ({
+  controlToken,
+  selectedAsset,
+  onSelectAsset,
+  onNotify,
+  onRefreshParent,
+  onOpenSettings,
+  refreshSignal = 0,
+  onMutated,
+  btcSummary,
+  ethSummary,
+  zecSummary,
+  topMoverSummary,
+}) => {
+  const [statusByAsset, setStatusByAsset] = useState<Partial<Record<XPerpAssetKey, BtcSignalsFullStatus>>>({});
+  const [summaries, setSummaries] = useState<Partial<Record<XPerpAssetKey, BtcSignalsStatusSummary>>>({});
+  const [allActiveBots, setAllActiveBots] = useState<XPerpActiveBotEntry[]>([]);
+  const [executionMode, setExecutionMode] = useState<'PAPER' | 'LIVE'>('PAPER');
+
+  const [botsFilter, setBotsFilter] = useState<'ALL' | 'SELECTED'>('ALL');
+  const [showPinBotForm, setShowPinBotForm] = useState<boolean>(false);
+  const [manualAlgoIdInput, setManualAlgoIdInput] = useState<string>('');
+  const [isSyncingBots, setIsSyncingBots] = useState<boolean>(false);
+  const [isSavingConfig, setIsSavingConfig] = useState<boolean>(false);
+
+  const [expandedBotDetails, setExpandedBotDetails] = useState<Record<string, boolean>>({});
+  const [expandedIntegrityDetails, setExpandedIntegrityDetails] = useState<Record<string, boolean>>({});
+  const [expandedPerfDetails, setExpandedPerfDetails] = useState<Record<string, boolean>>({});
+  const [expandedRiskDetails, setExpandedRiskDetails] = useState<Record<string, boolean>>({});
+  const [expandedHistoryDetails, setExpandedHistoryDetails] = useState<Record<string, boolean>>({});
+
+  const [trailingDrafts, setTrailingDrafts] = useState<
+    Record<string, { initialTpPct: string; pullbackPp: string }>
+  >({});
+  const [savingTrailingAlgoId, setSavingTrailingAlgoId] = useState<string | null>(null);
+  const [savingProfitLockAlgoId, setSavingProfitLockAlgoId] = useState<string | null>(null);
+  const [botControlDrafts, setBotControlDrafts] = useState<
+    Record<
+      string,
+      {
+        tpPct: string;
+        slPct: string;
+        slMode?: 'risk' | 'manual';
+        maxLossPct?: string;
+        addMarginUsd: string;
+      }
+    >
+  >({});
+  const [savingBotControlAlgoId, setSavingBotControlAlgoId] = useState<string | null>(null);
+  const [stopPreviewState, setStopPreviewState] = useState<{
+    algoId: string;
+    loading: boolean;
+    notApplicable?: boolean;
+    evaluation: XPerpManualStopEvaluation | null;
+    error: string | null;
+    forceConfirmChecked: boolean;
+  } | null>(null);
+  const [confirmReverseBot, setConfirmReverseBot] = useState<{
+    algoId: string;
+    targetDirection: 'long' | 'short';
+  } | null>(null);
+  const [reversingAlgoId, setReversingAlgoId] = useState<string | null>(null);
+
+  const status = statusByAsset[selectedAsset] || null;
+  const effectiveSelectedSum =
+    summaries[selectedAsset] ||
+    (selectedAsset === 'BTC'
+      ? btcSummary
+      : selectedAsset === 'ETH'
+      ? ethSummary
+      : selectedAsset === 'ZEC'
+      ? zecSummary
+      : topMoverSummary) ||
+    null;
+  const displayInstrument = displayInstrumentFor(selectedAsset, effectiveSelectedSum, status);
+  const topMoverBaseLabel =
+    summaries.TOP_MOVER?.baseSymbol ||
+    topMoverSummary?.baseSymbol ||
+    (statusByAsset.TOP_MOVER?.baseSymbol ?? 'TOP 24H');
+  const selectedShortLabel = shortAssetLabelFor(selectedAsset, effectiveSelectedSum, status);
+
+  const applyServerOverview = useCallback((data: any) => {
+    if (data?.summaries) {
+      setSummaries((prev) => ({ ...prev, ...data.summaries }));
+    }
+    if (Array.isArray(data?.allActiveBots)) {
+      setAllActiveBots(data.allActiveBots);
+    }
+    if (data?.executionMode === 'LIVE' || data?.executionMode === 'PAPER') {
+      setExecutionMode(data.executionMode);
+    }
+  }, []);
+
+  const fetchStatus = useCallback(
+    async (syncBots = false, targetAsset: XPerpAssetKey = selectedAsset) => {
+      if (syncBots) setIsSyncingBots(true);
+      try {
+        const params = new URLSearchParams({ asset: targetAsset });
+        if (syncBots) params.set('sync', '1');
+        const res = await fetch(`/api/bot/btc-signals/status?${params.toString()}`);
+        const data = await res.json();
+        if (data?.success && data.status) {
+          const resolvedAsset: XPerpAssetKey =
+            data.asset === 'TOP_MOVER'
+              ? 'TOP_MOVER'
+              : data.asset === 'ZEC'
+              ? 'ZEC'
+              : data.asset === 'ETH'
+              ? 'ETH'
+              : targetAsset;
+          setStatusByAsset((prev) => ({ ...prev, [resolvedAsset]: data.status }));
+        }
+        applyServerOverview(data);
+      } catch {
+        // keep previous state silently on background poll
+      } finally {
+        setIsSyncingBots(false);
+      }
+    },
+    [selectedAsset, applyServerOverview]
+  );
+
+  useEffect(() => {
+    void fetchStatus(true, selectedAsset);
+    const interval = setInterval(() => {
+      void fetchStatus(false, selectedAsset);
+    }, 10_000);
+    return () => clearInterval(interval);
+  }, [fetchStatus, selectedAsset]);
+
+  useEffect(() => {
+    if (refreshSignal > 0) {
+      void fetchStatus(false, selectedAsset);
+    }
+  }, [refreshSignal, fetchStatus, selectedAsset]);
+
+  const handleSelectAsset = (asset: XPerpAssetKey) => {
+    if (asset === selectedAsset) return;
+    setManualAlgoIdInput('');
+    onSelectAsset(asset);
+  };
+
+  const handleUpdateAutoManagementOrTracked = async (patch: {
+    trackedAlgoIds?: string[];
+    autoManagement?: Partial<XPerpAutoManagementConfig>;
+  }) => {
+    const targetAsset = selectedAsset;
+    setIsSavingConfig(true);
+    try {
+      const res = await fetch('/api/bot/btc-signals/config', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-bot-token': controlToken,
+        },
+        body: JSON.stringify({ ...patch, asset: targetAsset }),
+      });
+      const data = await res.json();
+      applyServerOverview(data);
+      if (data?.success && data.status) {
+        const savedAuto = data.config?.autoManagement || data.status?.config?.autoManagement;
+        setStatusByAsset((prev) => {
+          const next: Partial<Record<XPerpAssetKey, BtcSignalsFullStatus>> = {
+            ...prev,
+            [targetAsset]: data.status,
+          };
+          if (patch.autoManagement && savedAuto) {
+            (['BTC', 'ETH', 'ZEC', 'TOP_MOVER'] as XPerpAssetKey[]).forEach((k) => {
+              if (k !== targetAsset && next[k]) {
+                next[k] = {
+                  ...next[k]!,
+                  config: {
+                    ...next[k]!.config,
+                    autoManagement: savedAuto,
+                  },
+                };
+              }
+            });
+          }
+          return next;
+        });
+        onNotify({
+          type: 'success',
+          text: `Preferințele ${targetAsset} / Automatizare au fost salvate.`,
+        });
+        onMutated?.();
+        onRefreshParent?.();
+      } else {
+        onNotify({ type: 'error', text: data?.error || 'Eroare la salvarea configurației.' });
+      }
+    } catch (err: any) {
+      onNotify({ type: 'error', text: err?.message || 'Eroare de rețea la salvare.' });
+    } finally {
+      setIsSavingConfig(false);
+    }
+  };
+
+  const handleTrackManualAlgoId = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = manualAlgoIdInput.trim();
+    if (!/^\d{4,32}$/.test(clean)) {
+      onNotify({ type: 'error', text: 'Introdu un Bot ID numeric valid din OKX (ex: 4137268713223610368).' });
+      return;
+    }
+    const existing = status?.config?.trackedAlgoIds || [];
+    const nextIds = existing.includes(clean) ? existing : [...existing, clean].slice(-10);
+    await handleUpdateAutoManagementOrTracked({ trackedAlgoIds: nextIds });
+    setManualAlgoIdInput('');
+    await fetchStatus(true, selectedAsset);
+  };
+
+  const handleRemoveTrackedAlgoId = async (algoId: string) => {
+    const existing = status?.config?.trackedAlgoIds || [];
+    await handleUpdateAutoManagementOrTracked({ trackedAlgoIds: existing.filter((id) => id !== algoId) });
+    await fetchStatus(true, selectedAsset);
+  };
+
+  const handleOpenStopPreview = async (bot: XPerpActiveBotEntry) => {
+    setStopPreviewState({
+      algoId: bot.algoId,
+      loading: true,
+      evaluation: null,
+      error: null,
+      forceConfirmChecked: false,
+    });
+    try {
+      const res = await fetch('/api/bot/btc-signals/stop-preview', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-bot-token': controlToken,
+        },
+        body: JSON.stringify({
+          asset: bot.asset,
+          algoId: bot.algoId,
+          stopType: '1',
+        }),
+      });
+      const data = await res.json();
+      if (data?.success && data?.notApplicable) {
+        setStopPreviewState({
+          algoId: bot.algoId,
+          loading: false,
+          notApplicable: true,
+          evaluation: null,
+          error: null,
+          forceConfirmChecked: false,
+        });
+      } else if (data?.success && data?.evaluation) {
+        setStopPreviewState({
+          algoId: bot.algoId,
+          loading: false,
+          evaluation: data.evaluation,
+          error: null,
+          forceConfirmChecked: false,
+        });
+      } else {
+        setStopPreviewState({
+          algoId: bot.algoId,
+          loading: false,
+          evaluation: null,
+          error: data?.error || 'Nu s-a putut obține evaluarea pre-STOP.',
+          forceConfirmChecked: false,
+        });
+      }
+    } catch (err: any) {
+      setStopPreviewState({
+        algoId: bot.algoId,
+        loading: false,
+        evaluation: null,
+        error: err?.message || 'Eroare de rețea la evaluarea pre-STOP.',
+        forceConfirmChecked: false,
+      });
+    }
+  };
+
+  const handleControlActiveBot = async (
+    bot: XPerpActiveBotEntry,
+    action: 'amend_tp_sl' | 'add_margin' | 'stop',
+    options?: { forceStop?: boolean }
+  ) => {
+    const draft = botControlDrafts[bot.algoId];
+    const tpMarginPct = draft?.tpPct !== undefined ? Number(draft.tpPct) : bot.tpMarginPct;
+    const slMode: 'risk' | 'manual' = draft?.slMode ?? 'risk';
+    const maxLossMarginPct = Number(
+      draft?.maxLossPct ?? String(bot.configuredMaxLossMarginPct ?? 5)
+    );
+    const slMarginPct = draft?.slPct !== undefined ? Number(draft.slPct) : bot.slMarginPct;
+    const addMarginUSD = draft?.addMarginUsd !== undefined ? Number(draft.addMarginUsd) : 5;
+
+    if (action === 'amend_tp_sl' && slMode === 'risk') {
+      if (!Number.isFinite(maxLossMarginPct) || maxLossMarginPct < 0.5 || maxLossMarginPct > 100) {
+        onNotify({
+          type: 'error',
+          text: 'Pierderea maximă trebuie să fie între 0.5% și 100% din marjă.',
+        });
+        return;
+      }
+    }
+
+    setSavingBotControlAlgoId(bot.algoId);
+    try {
+      const res = await fetch('/api/bot/btc-signals/bot-control', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-bot-token': controlToken,
+        },
+        body: JSON.stringify({
+          asset: bot.asset,
+          algoId: bot.algoId,
+          action,
+          tpMarginPct: action === 'amend_tp_sl' ? tpMarginPct : undefined,
+          slMarginPct: action === 'amend_tp_sl' && slMode === 'manual' ? slMarginPct : undefined,
+          slFromRisk:
+            action === 'amend_tp_sl' && slMode === 'risk'
+              ? { maxLossMarginPct }
+              : undefined,
+          addMarginUSD: action === 'add_margin' ? addMarginUSD : undefined,
+          stopType: '1',
+          forceStop: action === 'stop' ? options?.forceStop === true : undefined,
+        }),
+      });
+      const data = await res.json();
+      applyServerOverview(data);
+      if (data?.status) {
+        setStatusByAsset((prev) => ({ ...prev, [bot.asset]: data.status }));
+      }
+      if (data?.success) {
+        setStopPreviewState(null);
+        onNotify({ type: 'success', text: data.message || `Acțiune executată pe #${bot.algoId}.` });
+        onMutated?.();
+        onRefreshParent?.();
+      } else {
+        if (action === 'stop' && data?.stopEvaluation) {
+          setStopPreviewState({
+            algoId: bot.algoId,
+            loading: false,
+            evaluation: data.stopEvaluation,
+            error: null,
+            forceConfirmChecked: false,
+          });
+        }
+        onNotify({ type: 'error', text: data?.error || 'Operațiunea a fost respinsă de OKX.' });
+      }
+    } catch (err: any) {
+      onNotify({ type: 'error', text: err?.message || 'Eroare de rețea la controlul botului.' });
+    } finally {
+      setSavingBotControlAlgoId(null);
+    }
+  };
+
+  const handleReverseActiveBot = async (
+    bot: XPerpActiveBotEntry,
+    targetDirection: 'long' | 'short'
+  ) => {
+    setReversingAlgoId(bot.algoId);
+    try {
+      const res = await fetch('/api/bot/btc-signals/reverse-bot', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-bot-token': controlToken,
+        },
+        body: JSON.stringify({
+          asset: bot.asset,
+          algoId: bot.algoId,
+          targetDirection,
+          confirmLive: true,
+        }),
+      });
+      const data = await res.json();
+      applyServerOverview(data);
+      if (data?.status) {
+        setStatusByAsset((prev) => ({ ...prev, [bot.asset]: data.status }));
+      }
+      setConfirmReverseBot(null);
+      if (data?.success && data?.bot) {
+        onNotify({
+          type: 'success',
+          text: `Bot #${bot.algoId} inversat în ${targetDirection.toUpperCase()} (#${data.bot.algoId}) cu limite noi asimetrice.`,
+        });
+        onMutated?.();
+        onRefreshParent?.();
+      } else {
+        onNotify({
+          type: 'error',
+          text: data?.error || 'Inversarea botului LIVE a eșuat.',
+        });
+      }
+    } catch (err: any) {
+      onNotify({ type: 'error', text: err?.message || 'Eroare de rețea la inversarea botului.' });
+    } finally {
+      setReversingAlgoId(null);
+    }
+  };
+
+  const handleConfigureTrailingTp = async (
+    bot: XPerpActiveBotEntry,
+    enabled: boolean,
+    overrideInitialTp?: number,
+    overridePullback?: number
+  ) => {
+    const draft = trailingDrafts[bot.algoId];
+    const defaultTp = bot.trailingTp?.initialTpPct ?? bot.tpMarginPct ?? 5;
+    const defaultPullback = bot.trailingTp?.pullbackPp ?? 1;
+    const initialTpPct =
+      overrideInitialTp ?? (draft?.initialTpPct !== undefined ? Number(draft.initialTpPct) : defaultTp);
+    const pullbackPp =
+      overridePullback ?? (draft?.pullbackPp !== undefined ? Number(draft.pullbackPp) : defaultPullback);
+
+    setSavingTrailingAlgoId(bot.algoId);
+    try {
+      const res = await fetch('/api/bot/btc-signals/trailing-tp', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-bot-token': controlToken,
+        },
+        body: JSON.stringify({
+          asset: bot.asset,
+          algoId: bot.algoId,
+          enabled,
+          initialTpPct,
+          pullbackPp,
+        }),
+      });
+      const data = await res.json();
+      applyServerOverview(data);
+      if (data?.status) {
+        setStatusByAsset((prev) => ({ ...prev, [bot.asset]: data.status }));
+      }
+      if (data?.success) {
+        const tpState = data.trailingTp;
+        if (!enabled) {
+          onNotify({ type: 'info', text: `Trailing TP dezactivat pentru ${bot.asset} #${bot.algoId}.` });
+        } else if (tpState?.reserveTpAmendFailed) {
+          onNotify({
+            type: 'info',
+            text: `Trailing TP activat pe #${bot.algoId}, dar OKX a păstrat TP inițial (${tpState.lastError || 'amend refuzat'}).`,
+          });
+        } else {
+          onNotify({
+            type: 'success',
+            text: `Trailing TP activat pentru ${bot.asset} #${bot.algoId}: start +${tpState?.initialTpPct}% · retragere ${tpState?.pullbackPp} pp · rezervă OKX +${tpState?.reserveTpPct}%.`,
+          });
+        }
+        onMutated?.();
+      } else {
+        onNotify({
+          type: 'error',
+          text: data?.error || 'Eroare la configurarea Trailing TP.',
+        });
+      }
+    } catch (err: any) {
+      onNotify({
+        type: 'error',
+        text: err?.message || 'Eroare de rețea la configurarea Trailing TP.',
+      });
+    } finally {
+      setSavingTrailingAlgoId(null);
+    }
+  };
+
+  const handleConfigureProfitLock = async (
+    bot: XPerpActiveBotEntry,
+    enabled: boolean
+  ) => {
+    setSavingProfitLockAlgoId(bot.algoId);
+    try {
+      const res = await fetch('/api/bot/btc-signals/profit-lock', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-bot-token': controlToken,
+        },
+        body: JSON.stringify({
+          asset: bot.asset,
+          algoId: bot.algoId,
+          enabled,
+        }),
+      });
+      const data = await res.json();
+      applyServerOverview(data);
+      if (data?.status) {
+        setStatusByAsset((prev) => ({ ...prev, [bot.asset]: data.status }));
+      }
+      if (data?.success) {
+        onNotify({
+          type: enabled ? 'success' : 'info',
+          text: `Profit-Lock ${enabled ? 'activat' : 'dezactivat'} pentru ${bot.asset} #${bot.algoId}.`,
+        });
+        onMutated?.();
+      } else {
+        onNotify({
+          type: 'error',
+          text: data?.error || 'Eroare la configurarea Profit-Lock.',
+        });
+      }
+    } catch (err: any) {
+      onNotify({
+        type: 'error',
+        text: err?.message || 'Eroare de rețea la configurarea Profit-Lock.',
+      });
+    } finally {
+      setSavingProfitLockAlgoId(null);
+    }
+  };
+
+  const cfg = status?.config;
+  const activeBots = status?.activeBots || [];
+  const unifiedActiveBots: XPerpActiveBotEntry[] =
+    allActiveBots.length > 0
+      ? allActiveBots
+      : activeBots.map((b) => ({
+          ...b,
+          asset: selectedAsset,
+          displayInstrument: displayInstrumentFor(selectedAsset, effectiveSelectedSum, status),
+        }));
+  const visibleActiveBots =
+    botsFilter === 'ALL'
+      ? unifiedActiveBots
+      : unifiedActiveBots.filter((b) => b.asset === selectedAsset);
+
+  return (
+    <section className="bg-zinc-950 border border-zinc-800 rounded p-4 space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 pb-2.5">
+        <div className="flex flex-wrap items-center gap-3">
+          <h3 className="font-bold text-sm text-white flex items-center gap-2">
+            <Activity className="w-4 h-4 text-cyan-400" />
+            <span>
+              {botsFilter === 'ALL'
+                ? `Supraveghere Boți Activi OKX (BTC / ETH / ZEC / ${topMoverBaseLabel})`
+                : `Boți Activi OKX ${displayInstrument}`}
+            </span>
+          </h3>
+          <span className="text-xs font-mono text-zinc-400 tabular-nums">
+            {unifiedActiveBots.length} {unifiedActiveBots.length === 1 ? 'bot activ' : 'boți activi'}
+            {unifiedActiveBots.length > 0 && (
+              <>
+                {' · '}BTC:{unifiedActiveBots.filter((b) => b.asset === 'BTC').length} · ETH:
+                {unifiedActiveBots.filter((b) => b.asset === 'ETH').length} · ZEC:
+                {unifiedActiveBots.filter((b) => b.asset === 'ZEC').length} · {topMoverBaseLabel}:
+                {unifiedActiveBots.filter((b) => b.asset === 'TOP_MOVER').length}
+              </>
+            )}
+          </span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex bg-black border border-zinc-800 rounded p-0.5 text-[11px]">
+            <button
+              type="button"
+              onClick={() => setBotsFilter('ALL')}
+              className={`px-2.5 py-1 rounded font-bold cursor-pointer whitespace-nowrap ${
+                botsFilter === 'ALL' ? 'bg-cyan-500 text-black' : 'text-zinc-300 hover:text-white'
+              }`}
+            >
+              Toți ({unifiedActiveBots.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setBotsFilter('SELECTED')}
+              className={`px-2.5 py-1 rounded font-bold cursor-pointer whitespace-nowrap ${
+                botsFilter === 'SELECTED' ? 'bg-amber-400 text-black' : 'text-zinc-300 hover:text-white'
+              }`}
+            >
+              Doar {selectedShortLabel} ({activeBots.length})
+            </button>
+          </div>
+
+          <div className="inline-flex items-center gap-1.5">
+            <button
+              type="button"
+              disabled={isSavingConfig}
+              onClick={() =>
+                void handleUpdateAutoManagementOrTracked({
+                  autoManagement: { autoBreakEvenLock: !Boolean(cfg?.autoManagement?.autoBreakEvenLock) },
+                })
+              }
+              title="Activează sau dezactivează global protecția Auto Break-Even (BE)"
+              className={`px-2.5 py-1 rounded border text-[11px] font-bold cursor-pointer whitespace-nowrap disabled:opacity-40 ${
+                cfg?.autoManagement?.autoBreakEvenLock
+                  ? 'bg-cyan-500/15 hover:bg-cyan-500/25 border-cyan-500/40 text-cyan-300'
+                  : 'bg-black hover:bg-zinc-900 border-zinc-700 text-zinc-400'
+              }`}
+            >
+              BE Global: {cfg?.autoManagement?.autoBreakEvenLock ? 'ON' : 'OFF'}
+            </button>
+
+            <button
+              type="button"
+              disabled={isSavingConfig}
+              onClick={() =>
+                void handleUpdateAutoManagementOrTracked({
+                  autoManagement: {
+                    enableProgressiveProfitLock: cfg?.autoManagement?.enableProgressiveProfitLock === false,
+                  },
+                })
+              }
+              title="Activează sau dezactivează urcarea progresivă a pragului (Profit-Lock). Când e OFF, rămâne doar pragul fix de Break-Even (BE)."
+              className={`px-2.5 py-1 rounded border text-[11px] font-bold cursor-pointer whitespace-nowrap disabled:opacity-40 ${
+                cfg?.autoManagement?.enableProgressiveProfitLock !== false
+                  ? 'bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-500/40 text-emerald-300'
+                  : 'bg-black hover:bg-zinc-900 border-zinc-700 text-zinc-400'
+              }`}
+            >
+              Profit-Lock Progresiv: {cfg?.autoManagement?.enableProgressiveProfitLock !== false ? 'ON' : 'OFF'}
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setShowPinBotForm((prev) => !prev)}
+            className="px-2.5 py-1 rounded bg-black hover:bg-zinc-900 border border-zinc-700 text-zinc-300 text-[11px] font-semibold cursor-pointer whitespace-nowrap inline-flex items-center gap-1"
+          >
+            {showPinBotForm ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
+            <span>
+              Pin Bot ID{(cfg?.trackedAlgoIds?.length || 0) > 0 ? ` (${cfg?.trackedAlgoIds?.length})` : ''}
+            </span>
+          </button>
+        </div>
+      </div>
+
+      {showPinBotForm && (
+        <div className="bg-black/60 border border-zinc-800 rounded p-2.5 flex flex-wrap items-center justify-between gap-2">
+          <form onSubmit={(e) => void handleTrackManualAlgoId(e)} className="flex items-center gap-1.5">
+            <input
+              type="text"
+              value={manualAlgoIdInput}
+              onChange={(e) => setManualAlgoIdInput(e.target.value)}
+              placeholder={`Pin Bot ID ${selectedShortLabel} (read-only)`}
+              aria-label={`Pin Bot ID OKX ${selectedShortLabel} read-only`}
+              className="bg-black border border-zinc-700 rounded px-2.5 py-1 text-[11px] font-mono text-white w-48 focus:outline-none focus:border-cyan-400"
+            />
+            <button
+              type="submit"
+              disabled={isSavingConfig || isSyncingBots}
+              className="px-2.5 py-1 rounded bg-zinc-900 hover:bg-zinc-800 border border-cyan-500/40 text-cyan-300 text-[11px] font-bold cursor-pointer whitespace-nowrap"
+            >
+              + Urmărește ID
+            </button>
+          </form>
+
+          {(cfg?.trackedAlgoIds?.length || 0) > 0 && (
+            <div className="flex flex-wrap items-center gap-2 text-[11px] text-zinc-400">
+              <span>Fixate ({selectedShortLabel}):</span>
+              {(cfg?.trackedAlgoIds || []).map((tid) => (
+                <span
+                  key={tid}
+                  className="inline-flex items-center gap-1.5 bg-zinc-950 border border-zinc-700 rounded px-2 py-0.5 font-mono text-zinc-200"
+                >
+                  <span>#{tid}</span>
+                  <button
+                    type="button"
+                    onClick={() => void handleRemoveTrackedAlgoId(tid)}
+                    className="text-zinc-400 hover:text-rose-400 font-bold cursor-pointer"
+                    title="Elimină din urmărirea manuală"
+                  >
+                    ×
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Cooldown activ după oprire la contra-semnal */}
+      {(() => {
+        const nowTs = Date.now();
+        const activeCooldownEntries: Array<[string, number]> = Object.entries(
+          status?.cooldownUntilByInstId || {}
+        )
+          .map(([instId, rawUntil]): [string, number] => [instId, Number(rawUntil)])
+          .filter(([, until]) => Number.isFinite(until) && until > nowTs);
+        if (activeCooldownEntries.length === 0) return null;
+        return (
+          <div className="bg-amber-950/35 border border-amber-500/40 rounded px-3 py-2 text-[11px] text-amber-200 flex flex-wrap items-center gap-2">
+            <Clock className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+            <span className="font-bold">Cooldown activ după oprire la contra-semnal:</span>
+            {activeCooldownEntries.map(([instId, until]) => {
+              const remMin = Math.max(1, Math.ceil((until - nowTs) / 60000));
+              return (
+                <span
+                  key={instId}
+                  className="font-mono bg-black/50 border border-amber-500/30 rounded px-1.5 py-0.5"
+                >
+                  {instId}: încă {remMin} min (până la {formatRoTime(until)})
+                </span>
+              );
+            })}
+          </div>
+        );
+      })()}
+
+      {/* Alerte critice de limită / ieșire din bandă */}
+      {visibleActiveBots.some((b) => b.limitStatus && b.limitStatus !== 'INSIDE') && (
+        <div className="space-y-2">
+          {visibleActiveBots
+            .filter((b) => b.limitStatus && b.limitStatus !== 'INSIDE')
+            .map((b) => {
+              const isBreach = b.limitStatus === 'OUT_LOW' || b.limitStatus === 'OUT_HIGH';
+              const sr = b.suggestedNewRange;
+              const botShortAsset =
+                b.asset === 'TOP_MOVER' ? extractBaseSymbolFromXPerp(b.instId) || 'TOP 24H' : b.asset;
+              const botBoundDecimals = computeAdaptiveGridDecimals(b.minPx || b.currentPx, b.asset);
+              const botStepDecimals = computeAdaptiveStepDecimals(
+                sr?.gridStepUSD || (b.currentPx > 0 ? b.currentPx * 0.01 : 0),
+                b.asset
+              );
+              return (
+                <div
+                  key={`limit-advisory-${b.asset}-${b.algoId}`}
+                  className={`rounded border p-3 text-xs space-y-2 ${
+                    isBreach
+                      ? 'bg-rose-950/40 border-rose-500/50 text-rose-100'
+                      : 'bg-amber-950/40 border-amber-500/50 text-amber-100'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="flex items-start gap-2">
+                      <AlertTriangle
+                        className={`w-4 h-4 shrink-0 mt-0.5 ${
+                          isBreach ? 'text-rose-400' : 'text-amber-400'
+                        }`}
+                      />
+                      <div className="space-y-0.5">
+                        <div className="font-bold">
+                          [{botShortAsset}] {isBreach
+                            ? `Bot #${b.algoId} (${b.direction.toUpperCase()}) a ajuns la limită / în afara benzii`
+                            : `Bot #${b.algoId} (${b.direction.toUpperCase()}) se apropie de limită`}
+                        </div>
+                        {b.limitMessage && <p className="text-[11px] opacity-90">{b.limitMessage}</p>}
+                      </div>
+                    </div>
+
+                    {sr && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const text = [
+                            `Instrument: ${b.displayInstrument} (${b.instId})`,
+                            `Bot existent: #${b.algoId} (${b.direction.toUpperCase()})`,
+                            `Recomandare schimbare limite (Manual în OKX):`,
+                            `Direcție analizată: ${sr.direction}`,
+                            `Preț minim nou: ${formatPlainNumber(sr.minPx, botBoundDecimals)}`,
+                            `Preț maxim nou: ${formatPlainNumber(sr.maxPx, botBoundDecimals)}`,
+                            `Număr grile: ${sr.gridNum || b.gridNum || 10} (pas ${formatPlainNumber(sr.gridStepUSD, botStepDecimals)})`,
+                            `Take Profit: 5% din invested margin`,
+                            `Stop Loss: 2.5% din invested margin`,
+                          ].join('\n');
+                          try {
+                            navigator.clipboard.writeText(text);
+                            onNotify({
+                              type: 'info',
+                              text: `Limitele noi sugerate pentru ${b.asset} #${b.algoId} au fost copiate în clipboard.`,
+                            });
+                          } catch {}
+                        }}
+                        className="px-2.5 py-1 rounded bg-amber-400 hover:bg-amber-300 text-black font-bold text-[11px] flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        <Copy className="w-3 h-3" />
+                        <span>Copiază limite noi</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {sr && (
+                    <div className="bg-black/60 border border-zinc-800 rounded px-2.5 py-1.5 font-mono text-[11px] flex flex-wrap items-center gap-x-4 gap-y-1">
+                      <span>
+                        Limite noi OKX:{' '}
+                        <strong className="text-emerald-300">{formatPlainNumber(sr.minPx, botBoundDecimals)}</strong> –{' '}
+                        <strong className="text-rose-300">{formatPlainNumber(sr.maxPx, botBoundDecimals)}</strong>
+                      </span>
+                      <span className="text-zinc-300">
+                        {sr.gridNum || b.gridNum || 10} grile · Pas {formatPlainNumber(sr.gridStepUSD, botStepDecimals)}
+                      </span>
+                      <span className={directionTextClass(sr.direction)}>
+                        Direcție: <strong>{sr.direction}</strong>
+                      </span>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+        </div>
+      )}
+
+      {visibleActiveBots.length === 0 ? (
+        <div className="bg-black/50 border border-zinc-800 rounded p-4 text-center text-xs text-zinc-400">
+          {botsFilter === 'ALL'
+            ? 'Niciun bot activ detectat momentan pe BTC, ETH, ZEC sau TOP 24H.'
+            : `Niciun bot activ detectat momentan pe ${displayInstrument}.`}
+        </div>
+      ) : (
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse text-xs tabular-nums">
+            <thead>
+              <tr className="border-b border-zinc-800 text-zinc-400 text-[11px]">
+                <th className="py-2 px-2">Bot / Monedă</th>
+                <th className="py-2 px-2 text-right">Preț / Liq</th>
+                <th className="py-2 px-2">Interval &amp; Poziție</th>
+                <th className="py-2 px-2 text-right">Grile / Lev</th>
+                <th className="py-2 px-2 text-right">Marjă</th>
+                <th className="py-2 px-2 text-right">TP / SL</th>
+                <th className="py-2 px-2 text-right">PnL Total / Grid / Unpaired</th>
+                <th className="py-2 px-2">Progres</th>
+                <th className="py-2 px-2">Trailing TP (TB5)</th>
+                <th className="py-2 px-2 text-right">Detalii</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-zinc-900">
+              {visibleActiveBots.map((bot) => {
+                const botPriceDecimals = computeAdaptivePriceDecimals(bot.currentPx, bot.asset);
+                const botBoundDecimals = computeAdaptiveGridDecimals(bot.minPx || bot.currentPx, bot.asset);
+                const botShortLabel =
+                  bot.asset === 'TOP_MOVER'
+                    ? extractBaseSymbolFromXPerp(bot.instId) || topMoverBaseLabel
+                    : bot.asset;
+                const isFocusedAsset = bot.asset === selectedAsset;
+                const rowKey = `${bot.asset}-${bot.algoId}`;
+                const isDetailOpen = Boolean(expandedBotDetails[rowKey]);
+                return (
+                  <React.Fragment key={rowKey}>
+                    <tr className={`hover:bg-zinc-900/50 ${isFocusedAsset ? 'bg-amber-500/5' : ''}`}>
+                      <td className="py-2.5 px-2 align-top whitespace-nowrap">
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => handleSelectAsset(bot.asset)}
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-black cursor-pointer border ${
+                              isFocusedAsset
+                                ? 'bg-amber-400 text-black border-amber-300'
+                                : 'bg-zinc-900 text-cyan-300 border-zinc-700 hover:border-amber-400'
+                            }`}
+                            title={`Selectează ${botShortLabel}`}
+                          >
+                            {botShortLabel}
+                          </button>
+                          <span className={`font-black uppercase ${directionTextClass(bot.direction)}`}>
+                            {bot.direction}
+                          </span>
+                          <span className="text-[10px] text-emerald-300 font-semibold">· {bot.state}</span>
+                        </div>
+                        <div className="font-mono text-[10px] text-zinc-500 mt-0.5">#{bot.algoId}</div>
+                      </td>
+
+                      <td className="py-2.5 px-2 text-right align-top font-mono whitespace-nowrap">
+                        <div className="font-bold text-white">
+                          {bot.currentPx > 0 ? formatUsd(bot.currentPx, botPriceDecimals) : '—'}
+                        </div>
+                        {bot.liqPx ? (
+                          <div className="text-[10px] text-amber-300">
+                            Liq: {formatUsd(bot.liqPx, botPriceDecimals)}
+                            {bot.withdrawAdvisory?.liqDistancePct != null
+                              ? ` (${bot.withdrawAdvisory.liqDistancePct}%)`
+                              : ''}
+                          </div>
+                        ) : null}
+                      </td>
+
+                      <td className="py-2.5 px-2 align-top min-w-[160px]">
+                        <div className="font-mono text-zinc-200 whitespace-nowrap">
+                          {formatUsd(bot.minPx, botBoundDecimals)} – {formatUsd(bot.maxPx, botBoundDecimals)}
+                        </div>
+                        <div className="w-full h-1.5 bg-zinc-900 rounded overflow-hidden mt-1">
+                          <div className="h-full bg-cyan-400" style={{ width: `${bot.bandPositionPct ?? 0}%` }} />
+                        </div>
+                        <div className="text-[10px] text-zinc-500 mt-0.5 flex items-center justify-between gap-2">
+                          <span>{bot.bandPositionPct !== null ? `${bot.bandPositionPct}%` : '—'}</span>
+                          {(bot.rangeShiftCount ?? 0) > 0 && (
+                            <span
+                              className={
+                                bot.isCounterTrendShift ? 'text-rose-300 font-bold' : 'text-cyan-300 font-semibold'
+                              }
+                            >
+                              {bot.isCounterTrendShift ? '⚠ Contra-trend' : '↻ Mutat'} ×{bot.rangeShiftCount}
+                            </span>
+                          )}
+                        </div>
+                      </td>
+
+                      <td className="py-2.5 px-2 text-right align-top font-mono text-zinc-200 whitespace-nowrap">
+                        <div>{bot.gridNum}g · {bot.lever}x</div>
+                        {bot.actualLever !== undefined && bot.actualLever > bot.lever * 1.25 && (
+                          <div className="text-[10px] text-amber-300 font-bold">
+                            Ef: {bot.actualLever.toFixed(2)}x
+                          </div>
+                        )}
+                      </td>
+
+                      <td className="py-2.5 px-2 text-right align-top font-mono whitespace-nowrap">
+                        <div className="font-bold text-amber-300">
+                          {bot.investedMarginUSD.toFixed(2)} {bot.investmentCcy || 'USDC'}
+                        </div>
+                      </td>
+
+                      <td className="py-2.5 px-2 text-right align-top font-mono text-[11px] whitespace-nowrap">
+                        <div className="text-emerald-400">
+                          TP {bot.tpMarginPct !== undefined ? `${bot.tpMarginPct}%` : '—'}
+                        </div>
+                        <div className="text-rose-400">
+                          SL {bot.slMarginPct !== undefined ? `${bot.slMarginPct}%` : '—'}
+                        </div>
+                      </td>
+
+                      <td className="py-2.5 px-2 text-right align-top font-mono whitespace-nowrap">
+                        <div className={`font-black ${bot.totalPnlUSD >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                          {bot.totalPnlUSD >= 0 ? '+' : ''}
+                          {bot.totalPnlUSD.toFixed(4)} ({bot.totalPnlPct >= 0 ? '+' : ''}
+                          {bot.totalPnlPct.toFixed(2)}%)
+                        </div>
+                        <div className="text-[12px] font-bold text-[#040404] bg-[#f5f50d] underline">
+                          G:{bot.gridProfitUSD >= 0 ? '+' : ''}
+                          {bot.gridProfitUSD.toFixed(4)} · U:{bot.floatProfitUSD >= 0 ? '+' : ''}
+                          {bot.floatProfitUSD.toFixed(4)} · {bot.arbitrageNum}arb
+                        </div>
+                        {(bot.unitEconomics?.isStagnant || bot.withdrawAdvisory?.status === 'RECOMMENDED') && (
+                          <div className="text-[10px] font-bold">
+                            {bot.unitEconomics?.isStagnant && (
+                              <span className="text-amber-300 mr-2">
+                                Stagnant {bot.unitEconomics.stagnantMinutes}m
+                              </span>
+                            )}
+                            {bot.withdrawAdvisory?.status === 'RECOMMENDED' && (
+                              <span className="text-emerald-300">
+                                Retragere OK (~${bot.withdrawAdvisory.estimatedSafeUSD.toFixed(2)})
+                              </span>
+                            )}
+                          </div>
+                        )}
+                        {bot.inventoryAdvisory && (
+                          <div className="mt-1 flex justify-end">
+                            <span
+                              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-bold ${inventoryActionBadgeClass(
+                                bot.inventoryAdvisory.action
+                              )}`}
+                              title={bot.inventoryAdvisory.reason}
+                            >
+                              <span>IPI {bot.inventoryAdvisory.ipi.toFixed(0)}</span>
+                              <span>·</span>
+                              <span>{shortInventoryActionLabel(bot.inventoryAdvisory.action)}</span>
+                              {bot.inventoryAdvisory.dominantRiskDriver !== 'NONE' && (
+                                <span className="opacity-80">({bot.inventoryAdvisory.dominantRiskDriver})</span>
+                              )}
+                            </span>
+                          </div>
+                        )}
+                        {bot.capitalEfficiency && (
+                          <div className="mt-1 flex justify-end">
+                            <span
+                              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-bold ${cemBadgeClass(
+                                bot.capitalEfficiency.recommendation
+                              )}`}
+                              title={`${
+                                bot.capitalEfficiency.transitionLabel
+                                  ? `[${bot.capitalEfficiency.transitionLabel}] `
+                                  : ''
+                              }${
+                                bot.capitalEfficiency.rawRecommendation &&
+                                bot.capitalEfficiency.rawRecommendation !== bot.capitalEfficiency.recommendation
+                                  ? `Brut: ${bot.capitalEfficiency.rawRecommendation} · Stabilizată: ${bot.capitalEfficiency.recommendation}. `
+                                  : ''
+                              }${bot.capitalEfficiency.reason} (${bot.capitalEfficiency.readOnlyNotice})`}
+                            >
+                              <span>CEM {bot.capitalEfficiency.recommendation}</span>
+                              <span>·</span>
+                              <span>
+                                {bot.capitalEfficiency.efficiencyScore !== null
+                                  ? `${bot.capitalEfficiency.efficiencyScore}/100`
+                                  : 'N/A'}
+                              </span>
+                              {bot.capitalEfficiency.transitionStatus === 'PENDING' &&
+                                bot.capitalEfficiency.pendingTransitionTarget && (
+                                  <span className="text-[9px] text-amber-200/90 font-semibold">
+                                    · {bot.capitalEfficiency.pendingTransitionTarget === 'REVIEW' ? 'REV' : 'CONT'}{' '}
+                                    {bot.capitalEfficiency.pendingTransitionCount ?? 1}/
+                                    {bot.capitalEfficiency.requiredTransitionConfirmations ?? 2}
+                                  </span>
+                                )}
+                              {bot.capitalEfficiency.peerCount >= 2 && bot.capitalEfficiency.peerRank !== null && (
+                                <span className="opacity-80">
+                                  #{bot.capitalEfficiency.peerRank}/{bot.capitalEfficiency.peerCount}
+                                </span>
+                              )}
+                            </span>
+                          </div>
+                        )}
+                        {bot.monitoringTelemetry && (
+                          <div className="mt-1 flex flex-wrap items-center justify-end gap-1">
+                            <span
+                              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-bold ${integrityBadgeClass(
+                                bot.monitoringTelemetry.overallIntegrityStatus
+                              )}`}
+                              title={`Integritate telemetrie: ${bot.monitoringTelemetry.overallIntegrityStatus} · Vechime: ${formatDurationShort(
+                                bot.monitoringTelemetry.observationAgeMs
+                              )}`}
+                            >
+                              <span>{bot.monitoringTelemetry.overallIntegrityStatus}</span>
+                            </span>
+                            <span
+                              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-bold ${recoveryTrendBadgeClass(
+                                bot.monitoringTelemetry.economicRecovery.recoveryTrend
+                              )}`}
+                              title={bot.monitoringTelemetry.economicRecovery.recoveryTrendReason}
+                            >
+                              <span
+                                className={
+                                  bot.monitoringTelemetry.economicRecovery.recoveryRatioState === 'AVAILABLE' &&
+                                  bot.monitoringTelemetry.economicRecovery.recoveryRatioPct !== null &&
+                                  bot.monitoringTelemetry.economicRecovery.recoveryRatioPct < 0
+                                    ? 'text-rose-300'
+                                    : undefined
+                                }
+                              >
+                                Rec:{' '}
+                                {bot.monitoringTelemetry.economicRecovery.recoveryRatioState === 'AVAILABLE' &&
+                                bot.monitoringTelemetry.economicRecovery.recoveryRatioPct !== null
+                                  ? `${bot.monitoringTelemetry.economicRecovery.recoveryRatioPct.toFixed(1)}%`
+                                  : bot.monitoringTelemetry.economicRecovery.recoveryRatioState ===
+                                    'NO_UNPAIRED_LOSS'
+                                  ? 'No Loss'
+                                  : 'N/A'}
+                              </span>
+                              <span>·</span>
+                              <span>{bot.monitoringTelemetry.economicRecovery.recoveryTrend}</span>
+                            </span>
+                          </div>
+                        )}
+                      </td>
+
+                      <td className="py-2.5 px-2 align-top min-w-[110px]">
+                        <div className="text-[10px] flex justify-between text-emerald-400">
+                          <span>TP</span>
+                          <span>{bot.tpProgressPct ?? 0}%</span>
+                        </div>
+                        <div className="w-full h-1.5 bg-zinc-900 rounded overflow-hidden mb-1">
+                          <div
+                            className="h-full bg-emerald-500"
+                            style={{ width: `${Math.max(0, Math.min(100, bot.tpProgressPct || 0))}%` }}
+                          />
+                        </div>
+                        <div className="text-[10px] flex justify-between text-rose-400">
+                          <span>SL</span>
+                          <span>{bot.slProgressPct !== null ? `${bot.slProgressPct}%` : '—'}</span>
+                        </div>
+                        <div className="w-full h-1.5 bg-zinc-900 rounded overflow-hidden">
+                          <div
+                            className="h-full bg-rose-500"
+                            style={{ width: `${Math.max(0, Math.min(100, bot.slProgressPct || 0))}%` }}
+                          />
+                        </div>
+                      </td>
+
+                      <td className="py-2.5 px-2 align-top min-w-[215px]">
+                        {(() => {
+                          const t = bot.trailingTp;
+                          const isEnabled = Boolean(t?.enabled);
+                          const isSavingThis = savingTrailingAlgoId === bot.algoId;
+                          const draft = trailingDrafts[bot.algoId];
+                          const tpInputVal =
+                            draft?.initialTpPct ?? String(t?.initialTpPct ?? bot.tpMarginPct ?? 5);
+                          const pullbackInputVal = draft?.pullbackPp ?? String(t?.pullbackPp ?? 1);
+                          const statusColor =
+                            t?.status === 'ARMED'
+                              ? 'text-emerald-300'
+                              : t?.status === 'WAITING'
+                              ? 'text-cyan-300'
+                              : t?.status === 'CLOSING'
+                              ? 'text-amber-300'
+                              : t?.status === 'ERROR'
+                              ? 'text-rose-300'
+                              : 'text-zinc-400';
+                          const statusLabel =
+                            !isEnabled || !t || t.status === 'INACTIVE'
+                              ? 'Inactiv'
+                              : t.status === 'ARMED'
+                              ? 'Armat'
+                              : t.status === 'WAITING'
+                              ? `Așteaptă +${t.initialTpPct}%`
+                              : t.status === 'CLOSING'
+                              ? 'Se închide...'
+                              : t.status === 'CLOSED'
+                              ? 'Închis'
+                              : 'Eroare';
+                          return (
+                            <div className="space-y-1 text-[10px]">
+                              <div className="flex items-center justify-between gap-1.5">
+                                <span className={`font-bold ${statusColor}`}>{statusLabel}</span>
+                                <button
+                                  type="button"
+                                  disabled={isSavingThis || bot.state !== 'running'}
+                                  onClick={() => void handleConfigureTrailingTp(bot, !isEnabled)}
+                                  className={`px-2 py-0.5 rounded font-bold cursor-pointer disabled:opacity-40 whitespace-nowrap ${
+                                    isEnabled
+                                      ? 'bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border border-zinc-600'
+                                      : 'bg-emerald-500 hover:bg-emerald-400 text-black'
+                                  }`}
+                                >
+                                  {isSavingThis ? '...' : isEnabled ? 'Dezactivează' : 'Activează'}
+                                </button>
+                              </div>
+
+                              <div className="flex items-center gap-1 font-mono">
+                                <label className="flex items-center gap-1 bg-black border border-zinc-800 rounded px-1.5 py-0.5">
+                                  <span className="text-zinc-500">TP%</span>
+                                  <input
+                                    type="number"
+                                    step="0.5"
+                                    min={0.5}
+                                    max={100}
+                                    value={tpInputVal}
+                                    onChange={(e) =>
+                                      setTrailingDrafts((prev) => ({
+                                        ...prev,
+                                        [bot.algoId]: {
+                                          initialTpPct: e.target.value,
+                                          pullbackPp: pullbackInputVal,
+                                        },
+                                      }))
+                                    }
+                                    className="w-9 bg-transparent text-white text-right focus:outline-none"
+                                  />
+                                </label>
+                                <label className="flex items-center gap-1 bg-black border border-zinc-800 rounded px-1.5 py-0.5">
+                                  <span className="text-zinc-500">-pp</span>
+                                  <input
+                                    type="number"
+                                    step="0.1"
+                                    min={0.1}
+                                    max={50}
+                                    value={pullbackInputVal}
+                                    onChange={(e) =>
+                                      setTrailingDrafts((prev) => ({
+                                        ...prev,
+                                        [bot.algoId]: {
+                                          initialTpPct: tpInputVal,
+                                          pullbackPp: e.target.value,
+                                        },
+                                      }))
+                                    }
+                                    className="w-9 bg-transparent text-white text-right focus:outline-none"
+                                  />
+                                </label>
+                                {isEnabled && (
+                                  <button
+                                    type="button"
+                                    disabled={isSavingThis}
+                                    onClick={() => void handleConfigureTrailingTp(bot, true)}
+                                    className="px-1.5 py-0.5 rounded bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 text-cyan-300 font-bold cursor-pointer"
+                                    title="Salvează TP inițial și retragerea"
+                                  >
+                                    OK
+                                  </button>
+                                )}
+                              </div>
+
+                              {isEnabled && t && (
+                                <div className="font-mono text-[10px] text-zinc-400">
+                                  Peak:{' '}
+                                  <strong className="text-emerald-300">
+                                    {t.peakPnlPct !== null ? `+${t.peakPnlPct.toFixed(2)}%` : '—'}
+                                  </strong>{' '}
+                                  · Prag:{' '}
+                                  <strong className="text-amber-300">
+                                    {t.floorPnlPct !== null
+                                      ? `${t.floorPnlPct >= 0 ? '+' : ''}${t.floorPnlPct.toFixed(2)}%`
+                                      : '—'}
+                                  </strong>
+                                  {bot.unitEconomics?.directionalFade?.profitFadeFromPeakPp !== null &&
+                                    bot.unitEconomics?.directionalFade?.profitFadeFromPeakPp !== undefined && (
+                                      <>
+                                        {' '}
+                                        · Fade:{' '}
+                                        <strong className="text-cyan-300">
+                                          -{bot.unitEconomics.directionalFade.profitFadeFromPeakPp.toFixed(2)}pp
+                                        </strong>
+                                      </>
+                                    )}
+                                  {t.lastError && (
+                                    <div className={t.reserveTpAmendFailed ? 'text-amber-300/90' : 'text-rose-300'}>
+                                      {t.reserveTpAmendFailed ? 'ℹ ' : '⚠ '}
+                                      {t.lastError}
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })()}
+                      </td>
+
+                      <td className="py-2.5 px-2 text-right align-top whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedBotDetails((prev) => ({ ...prev, [rowKey]: !prev[rowKey] }))
+                          }
+                          className="px-2 py-1 rounded bg-black hover:bg-zinc-900 border border-zinc-800 text-zinc-300 text-[11px] cursor-pointer inline-flex items-center gap-1"
+                        >
+                          {isDetailOpen ? (
+                            <ChevronDown className="w-3 h-3" />
+                          ) : (
+                            <ChevronRight className="w-3 h-3" />
+                          )}
+                          <span>Detalii</span>
+                        </button>
+                      </td>
+                    </tr>
+
+                    {isDetailOpen && (() => {
+                      const mt = bot.monitoringTelemetry;
+                      const er = mt?.economicRecovery;
+                      const gp = mt?.gridProductivity;
+                      const slc = mt?.slClarification;
+                      const recRecon = mt?.iaAsgCemReconciliation;
+                      const isIntegrityOpen = Boolean(expandedIntegrityDetails[rowKey]);
+                      const isPerfOpen = Boolean(expandedPerfDetails[rowKey]);
+                      const isRiskOpen = Boolean(expandedRiskDetails[rowKey]);
+                      const isHistoryOpen = Boolean(expandedHistoryDetails[rowKey]);
+
+                      const integrityRows = mt
+                        ? [
+                            { key: 'gridExecutions', label: 'Grid executions', entry: mt.dataIntegrity.gridExecutions },
+                            { key: 'gridProfit', label: 'Grid Profit', entry: mt.dataIntegrity.gridProfit },
+                            { key: 'unpairedPnl', label: 'Unpaired PnL', entry: mt.dataIntegrity.unpairedPnl },
+                            { key: 'arbPerHour', label: 'Arb / h', entry: mt.dataIntegrity.arbPerHour },
+                            { key: 'gridProductivity', label: 'Productivitate grilă', entry: mt.dataIntegrity.gridProductivity },
+                            { key: 'cem', label: 'Capital Efficiency Monitor', entry: mt.dataIntegrity.cem },
+                            { key: 'cemHistory', label: 'Istoric evaluări CEM', entry: mt.dataIntegrity.cemHistory },
+                          ]
+                        : [];
+
+                      return (
+                        <tr className="bg-black/60">
+                          <td colSpan={10} className="px-3 py-3 text-[11px] font-mono text-zinc-300 space-y-3 tabular-nums">
+                            {/* SECTION A. BOT STATUS */}
+                            <div className="border border-zinc-800 rounded bg-zinc-950/60 p-2.5 space-y-2">
+                              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/80 pb-1.5">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="text-[10px] font-black uppercase tracking-wider text-cyan-300">
+                                    A. Bot Status
+                                  </span>
+                                  {mt && (
+                                    <span
+                                      className={`px-1.5 py-0.5 rounded border text-[10px] font-bold ${integrityBadgeClass(
+                                        mt.overallIntegrityStatus
+                                      )}`}
+                                    >
+                                      Telemetrie: {mt.overallIntegrityStatus}
+                                    </span>
+                                  )}
+                                  {mt && (
+                                    <span className="text-[10px] text-zinc-400">
+                                      Vechime obs.:{' '}
+                                      <strong className="text-zinc-200">
+                                        {formatDurationShort(mt.observationAgeMs)}
+                                      </strong>{' '}
+                                      · Fereastră măsurare:{' '}
+                                      <strong className="text-zinc-200">
+                                        {formatDurationShort(mt.measurementWindowMs)}
+                                      </strong>
+                                    </span>
+                                  )}
+                                </div>
+                                {mt && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setExpandedIntegrityDetails((prev) => ({
+                                        ...prev,
+                                        [rowKey]: !prev[rowKey],
+                                      }))
+                                    }
+                                    className="px-2 py-0.5 rounded bg-black hover:bg-zinc-900 border border-zinc-800 text-zinc-300 text-[10px] font-semibold cursor-pointer inline-flex items-center gap-1 whitespace-nowrap"
+                                  >
+                                    {isIntegrityOpen ? (
+                                      <ChevronDown className="w-3 h-3" />
+                                    ) : (
+                                      <ChevronRight className="w-3 h-3" />
+                                    )}
+                                    <span>Matrice Integritate Date ({integrityRows.length})</span>
+                                  </button>
+                                )}
+                              </div>
+
+                              {/* Status metadata & Exact OKX Position */}
+                              <div className="flex flex-wrap gap-x-5 gap-y-1.5 text-[11px]">
+                                <span>
+                                  Contract: <strong className="text-white">{bot.instId}</strong> · Creat:{' '}
+                                  {formatRoTime(bot.cTime)}
+                                </span>
+                                {typeof bot.actualLever === 'number' && Number.isFinite(bot.actualLever) && (
+                                  <span>
+                                    Levier efectiv: <strong>{bot.actualLever.toFixed(2)}x</strong>
+                                  </span>
+                                )}
+                                {(bot.availEqUSD !== undefined || bot.ordFrozenUSD !== undefined) && (
+                                  <span>
+                                    Avail: ${(bot.availEqUSD ?? 0).toFixed(2)} · Frozen: $
+                                    {(bot.ordFrozenUSD ?? 0).toFixed(2)}
+                                  </span>
+                                )}
+                                {typeof bot.okxReportedProfitUSD === 'number' && Number.isFinite(bot.okxReportedProfitUSD) && (
+                                  <span>OKX Profit: ${bot.okxReportedProfitUSD.toFixed(4)}</span>
+                                )}
+                                {bot.exactPosContracts !== undefined && (
+                                  <span className="text-cyan-200">
+                                    OKX Poziție exactă: <strong>{bot.exactPosContracts} ctr</strong>
+                                    {bot.exactPosAvgPx
+                                      ? ` @ ${formatUsd(
+                                          bot.exactPosAvgPx,
+                                          computeAdaptivePriceDecimals(bot.exactPosAvgPx, bot.asset)
+                                        )}`
+                                      : ''}
+                                    {typeof bot.exactNotionalUSD === 'number' && Number.isFinite(bot.exactNotionalUSD) ? ` ($${bot.exactNotionalUSD.toFixed(2)})` : ''}
+                                    {bot.liveGridOrderCount !== undefined
+                                      ? ` · Ordine live/fill: ${bot.liveGridOrderCount}/${bot.filledGridOrderCount ?? 0}`
+                                      : ''}
+                                  </span>
+                                )}
+                                {bot.withdrawAdvisory && (
+                                  <span className="text-zinc-400">
+                                    Retragere profit: {bot.withdrawAdvisory.reason}
+                                  </span>
+                                )}
+                              </div>
+
+                              {/* Verdict strip: IA-ASG + CEM + Read-Only Informative Reconciliation */}
+                              <div className="flex flex-wrap items-center gap-2 text-[10px]">
+                                {bot.inventoryAdvisory && (
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded border font-bold ${inventoryActionBadgeClass(
+                                      bot.inventoryAdvisory.action
+                                    )}`}
+                                  >
+                                    IA-ASG (Read-Only): {bot.inventoryAdvisory.action} · IPI{' '}
+                                    {bot.inventoryAdvisory.ipi}/100 · Inv. {bot.inventoryAdvisory.inferredInventorySide}
+                                    {bot.inventoryAdvisory.inventorySaturationPct !== null &&
+                                    bot.inventoryAdvisory.estimatedNotionalUSD !== null
+                                      ? ` (${bot.inventoryAdvisory.inventorySaturationPct}% · ~$${bot.inventoryAdvisory.estimatedNotionalUSD.toFixed(0)})`
+                                      : ' (DATA_UNAVAILABLE)'}
+                                  </span>
+                                )}
+                                {bot.capitalEfficiency && (
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded border font-black ${cemBadgeClass(
+                                      bot.capitalEfficiency.recommendation
+                                    )}`}
+                                  >
+                                    CEM (Read-Only): {bot.capitalEfficiency.recommendation} · Scor{' '}
+                                    {bot.capitalEfficiency.efficiencyScore !== null
+                                      ? `${bot.capitalEfficiency.efficiencyScore}/100`
+                                      : 'DATA_UNAVAILABLE'}
+                                    {bot.capitalEfficiency.rawRecommendation &&
+                                      bot.capitalEfficiency.rawRecommendation !==
+                                        bot.capitalEfficiency.recommendation &&
+                                      ` (brut: ${bot.capitalEfficiency.rawRecommendation})`}
+                                  </span>
+                                )}
+                                {recRecon && (
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded border font-bold ${
+                                      recRecon.alignmentStatus === 'ALIGNED_HEALTHY'
+                                        ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-200'
+                                        : recRecon.alignmentStatus === 'ALIGNED_EXIT_RISK'
+                                        ? 'bg-rose-500/20 border-rose-500/50 text-rose-200'
+                                        : recRecon.alignmentStatus === 'DIVERGENT_CONDITIONAL_HOLD'
+                                        ? 'bg-amber-500/15 border-amber-500/40 text-amber-200'
+                                        : 'bg-zinc-900 border-zinc-700 text-zinc-400'
+                                    }`}
+                                    title={recRecon.explanation}
+                                  >
+                                    Reconciliere Informativă (Read-Only): {recRecon.summaryBadge}
+                                  </span>
+                                )}
+                              </div>
+
+                              {recRecon && recRecon.alignmentStatus === 'DIVERGENT_CONDITIONAL_HOLD' && (
+                                <div className="text-[10px] text-amber-200/90 bg-amber-950/20 border border-amber-800/40 rounded px-2 py-1">
+                                  {recRecon.explanation}
+                                </div>
+                              )}
+
+                              {/* Collapsible: Data Integrity 7-Metric Matrix */}
+                              {isIntegrityOpen && mt && (
+                                <div className="overflow-x-auto border border-zinc-800 rounded bg-black/70">
+                                  <table className="w-full text-left text-[10px] tabular-nums">
+                                    <thead className="bg-zinc-900/80 text-zinc-400">
+                                      <tr>
+                                        <th className="py-1 px-2">Indicator</th>
+                                        <th className="py-1 px-2">Stare</th>
+                                        <th className="py-1 px-2 text-right">Valoare Live</th>
+                                        <th className="py-1 px-2 text-right">Ultima Valoare Validă</th>
+                                        <th className="py-1 px-2 text-right">Vechime</th>
+                                        <th className="py-1 px-2 text-right">Fereastră</th>
+                                        <th className="py-1 px-2">Observație</th>
+                                      </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-zinc-900">
+                                      {integrityRows.map(({ key, label, entry }) => (
+                                        <tr key={key} className="hover:bg-zinc-900/40">
+                                          <td className="py-1 px-2 font-semibold text-zinc-200 whitespace-nowrap">
+                                            {label}
+                                          </td>
+                                          <td className="py-1 px-2 whitespace-nowrap">
+                                            <span
+                                              className={`px-1.5 py-0.5 rounded border text-[9px] font-bold ${integrityBadgeClass(
+                                                entry.status
+                                              )}`}
+                                            >
+                                              {entry.status}
+                                            </span>
+                                          </td>
+                                          <td className="py-1 px-2 text-right text-white">
+                                            {entry.value !== null ? entry.value.toFixed(2) : '—'}
+                                          </td>
+                                          <td className="py-1 px-2 text-right text-zinc-400">
+                                            {entry.lastValidValue !== null ? (
+                                              <>
+                                                {entry.lastValidValue.toFixed(2)}
+                                                {entry.isUsingHistoricalValue ? ' (istoric)' : ''}
+                                              </>
+                                            ) : (
+                                              '—'
+                                            )}
+                                          </td>
+                                          <td className="py-1 px-2 text-right text-zinc-400 whitespace-nowrap">
+                                            {formatDurationShort(entry.ageMs)}
+                                          </td>
+                                          <td className="py-1 px-2 text-right text-zinc-400 whitespace-nowrap">
+                                            {formatDurationShort(entry.measurementWindowMs)}
+                                          </td>
+                                          <td className="py-1 px-2 text-zinc-400">{entry.reason || '—'}</td>
+                                        </tr>
+                                      ))}
+                                    </tbody>
+                                  </table>
+                                </div>
+                              )}
+
+                              {/* Auto-Protecție TB5 (BE / Profit-Lock / SL Adaptiv) */}
+                              {bot.autoProtection && (() => {
+                                const autoCfg = statusByAsset[bot.asset]?.config?.autoManagement ?? cfg?.autoManagement;
+                                const globalBeEnabled = Boolean(autoCfg?.autoBreakEvenLock);
+                                const plOverride = bot.autoProtection.profitLockOverride;
+                                const beEnabled =
+                                  plOverride === 'ENABLED'
+                                    ? true
+                                    : plOverride === 'DISABLED'
+                                    ? false
+                                    : globalBeEnabled;
+                                const slEnabled = Boolean(autoCfg?.autoTightenSlOnRisk);
+                                const beActivatePct = autoCfg?.breakEvenActivatePct ?? 3.0;
+                                const beFloorPct = bot.autoProtection.breakEvenFloorPct ?? autoCfg?.breakEvenFloorPct ?? 1.0;
+                                const progressiveLockOn = autoCfg?.enableProgressiveProfitLock !== false;
+                                const beMinPb = autoCfg?.profitLockMinPullbackPp ?? 1.5;
+                                const slTargetPct = autoCfg?.adaptiveTightSlPct ?? 1.5;
+                                const anyProtectionActive =
+                                  beEnabled ||
+                                  slEnabled ||
+                                  Boolean(autoCfg?.autoExitOnCriticalIpi) ||
+                                  Boolean(autoCfg?.autoAddMarginOnLiqRisk);
+                                return (
+                                  <div className="pt-2 border-t border-zinc-800/80 flex flex-wrap items-center gap-x-4 gap-y-1 text-[10px]">
+                                    <span className={anyProtectionActive ? 'text-emerald-300 font-bold' : 'text-zinc-400 font-bold'}>
+                                      Auto-Protecție TB5:
+                                    </span>
+                                    <span className="inline-flex items-center gap-1.5">
+                                      <span>
+                                        Break-Even (BE):{' '}
+                                        <strong
+                                          className={
+                                            bot.autoProtection.acceleratedLockActive && bot.autoProtection.breakEvenArmed
+                                              ? 'text-amber-300'
+                                              : bot.autoProtection.breakEvenArmed
+                                              ? 'text-emerald-300'
+                                              : beEnabled
+                                              ? 'text-cyan-300'
+                                              : 'text-zinc-500'
+                                          }
+                                        >
+                                          {bot.autoProtection.breakEvenArmed
+                                            ? progressiveLockOn &&
+                                              bot.autoProtection.breakEvenPeakPct &&
+                                              beFloorPct > (autoCfg?.breakEvenFloorPct ?? 1.0) + 0.01
+                                              ? `Profit-Lock${bot.autoProtection.acceleratedLockActive ? ' ⚡ACCEL 50%' : ''} (Peak +${bot.autoProtection.breakEvenPeakPct.toFixed(2)}% → prag +${beFloorPct.toFixed(2)}%)`
+                                              : `Armat${progressiveLockOn ? '' : ' BE fix'} (prag +${beFloorPct.toFixed(2)}%)`
+                                            : beEnabled
+                                            ? `Activ ≥ +${beActivatePct.toFixed(1)}% (BE +${(autoCfg?.breakEvenFloorPct ?? 1.0).toFixed(1)}%${progressiveLockOn ? ` · Lock ≥${beMinPb.toFixed(1)}pp` : ' fix'})`
+                                            : plOverride === 'DISABLED'
+                                            ? 'Oprit pe acest bot'
+                                            : 'Dezactivat'}
+                                        </strong>
+                                      </span>
+                                      {bot.state === 'running' && (
+                                        <button
+                                          type="button"
+                                          disabled={savingProfitLockAlgoId === bot.algoId}
+                                          onClick={() => void handleConfigureProfitLock(bot, !beEnabled)}
+                                          className={`px-1.5 py-0.5 rounded border font-bold cursor-pointer disabled:opacity-40 whitespace-nowrap ${
+                                            beEnabled
+                                              ? 'bg-zinc-900 hover:bg-zinc-800 border-amber-500/40 text-amber-300'
+                                              : 'bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-500/40 text-emerald-300'
+                                          }`}
+                                          title={
+                                            beEnabled
+                                              ? 'Dezactivează Break-Even / Profit-Lock doar pentru acest bot'
+                                              : 'Activează Break-Even / Profit-Lock pentru acest bot'
+                                          }
+                                        >
+                                          {savingProfitLockAlgoId === bot.algoId
+                                            ? '...'
+                                            : beEnabled
+                                            ? 'Dezactivează BE/Lock'
+                                            : 'Activează BE/Lock'}
+                                        </button>
+                                      )}
+                                    </span>
+                                    <span>
+                                      SL Adaptiv:{' '}
+                                      <strong
+                                        className={
+                                          bot.autoProtection.adaptiveSlTightened
+                                            ? 'text-amber-300'
+                                            : slEnabled
+                                            ? 'text-cyan-300'
+                                            : 'text-zinc-500'
+                                        }
+                                      >
+                                        {bot.autoProtection.adaptiveSlTightened
+                                          ? `Strâns la -${bot.autoProtection.adaptiveSlRatioPct}%`
+                                          : slEnabled
+                                          ? `Activ · Normal (-${slTargetPct}% la IPI)`
+                                          : 'Dezactivat (Setări)'}
+                                      </strong>
+                                    </span>
+                                    {bot.autoProtection.totalAddedMarginUSD > 0 && (
+                                      <span className="text-cyan-300">
+                                        Marjă suplimentată: +${bot.autoProtection.totalAddedMarginUSD.toFixed(2)}
+                                      </span>
+                                    )}
+                                    {bot.executionToleranceWait?.status === 'WAITING' && (
+                                      <span className="text-amber-300">
+                                        · ⏳ Toleranță execuție ({bot.executionToleranceWait.closeSource}): inițial{' '}
+                                        {bot.executionToleranceWait.initialEstimatedPnlPct >= 0 ? '+' : ''}
+                                        {bot.executionToleranceWait.initialEstimatedPnlPct.toFixed(2)}% → min{' '}
+                                        {bot.executionToleranceWait.minimumAcceptedPnlPct >= 0 ? '+' : ''}
+                                        {bot.executionToleranceWait.minimumAcceptedPnlPct.toFixed(2)}%
+                                        {typeof bot.executionToleranceWait.lastReevaluatedPnlPct === 'number'
+                                          ? ` (reevaluat ${
+                                              bot.executionToleranceWait.lastReevaluatedPnlPct >= 0 ? '+' : ''
+                                            }${bot.executionToleranceWait.lastReevaluatedPnlPct.toFixed(2)}%)`
+                                          : ''}
+                                      </span>
+                                    )}
+                                    {bot.autoProtection.lastAutoAction && (
+                                      <span className="text-zinc-300">· {bot.autoProtection.lastAutoAction}</span>
+                                    )}
+                                    {bot.autoProtection.lastError && (
+                                      <span className="text-rose-400">· Eroare: {bot.autoProtection.lastError}</span>
+                                    )}
+                                    {!anyProtectionActive && onOpenSettings && (
+                                      <button
+                                        type="button"
+                                        onClick={onOpenSettings}
+                                        className="px-1.5 py-0.5 rounded bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-300 font-bold cursor-pointer whitespace-nowrap"
+                                      >
+                                        Activează în Setări →
+                                      </button>
+                                    )}
+                                  </div>
+                                );
+                              })()}
+
+                              {/* Control Direct OKX */}
+                              {bot.state === 'running' && (() => {
+                                const cDraft = botControlDrafts[bot.algoId];
+                                const tpVal = cDraft?.tpPct ?? String(bot.tpMarginPct ?? 5);
+                                const slVal = cDraft?.slPct ?? String(bot.slMarginPct ?? 2.5);
+                                const slMode: 'risk' | 'manual' = cDraft?.slMode ?? 'risk';
+                                const maxLossVal =
+                                  cDraft?.maxLossPct ?? String(bot.configuredMaxLossMarginPct ?? 5);
+                                const addMgnVal = cDraft?.addMarginUsd ?? '5';
+                                const isBusyCtrl = savingBotControlAlgoId === bot.algoId;
+
+                                const parsedMaxLoss = Number(maxLossVal);
+                                const hasValidMaxLoss =
+                                  Number.isFinite(parsedMaxLoss) &&
+                                  parsedMaxLoss >= 0.5 &&
+                                  parsedMaxLoss <= 100;
+                                const hasOpenPosNoAvg =
+                                  ((bot.exactPosContracts !== undefined &&
+                                    Math.abs(bot.exactPosContracts) > 0) ||
+                                    (bot.exactNotionalUSD !== undefined &&
+                                      bot.exactNotionalUSD > 0)) &&
+                                  !(bot.exactPosAvgPx && bot.exactPosAvgPx > 0);
+                                const liveRiskPreview =
+                                  slMode === 'risk' &&
+                                  hasValidMaxLoss &&
+                                  !hasOpenPosNoAvg &&
+                                  !bot.riskGeometryUnavailableReason &&
+                                  bot.currentPx > 0 &&
+                                  bot.minPx > 0 &&
+                                  bot.maxPx > bot.minPx &&
+                                  bot.investedMarginUSD > 0
+                                    ? computeInventoryRisk({
+                                        direction: bot.direction,
+                                        currentPx: bot.currentPx,
+                                        minPx: bot.minPx,
+                                        maxPx: bot.maxPx,
+                                        gridNum: bot.gridNum,
+                                        runType: bot.runType || '1',
+                                        marginUSD: bot.investedMarginUSD,
+                                        lever: bot.lever,
+                                        existingInventoryUSD: bot.exactNotionalUSD ?? 0,
+                                        existingAvgPx: bot.exactPosAvgPx ?? 0,
+                                        gridProfitUSD: bot.gridProfitUSD,
+                                        feesUSD: bot.feeUSD ?? 0,
+                                        fundingFeeUSD: bot.fundingFeeUSD ?? 0,
+                                        maxLossMarginPct: parsedMaxLoss,
+                                      })
+                                    : null;
+
+                                const previewSlDecimals =
+                                  liveRiskPreview?.ok && liveRiskPreview.slPxFromRisk > 0
+                                    ? computeAdaptivePriceDecimals(
+                                        liveRiskPreview.slPxFromRisk,
+                                        bot.asset
+                                      )
+                                    : botPriceDecimals;
+                                const draftPatchBase = {
+                                  tpPct: tpVal,
+                                  slPct: slVal,
+                                  slMode,
+                                  maxLossPct: maxLossVal,
+                                  addMarginUsd: addMgnVal,
+                                };
+
+                                return (
+                                  <div className="pt-2 border-t border-zinc-800/80 space-y-1.5 text-[10px]">
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      <span className="text-amber-300 font-bold">Control Direct OKX:</span>
+                                      <label className="flex items-center gap-1 bg-black border border-zinc-800 rounded px-1.5 py-0.5">
+                                        <span className="text-zinc-500">TP%</span>
+                                        <input
+                                          type="number"
+                                          step="0.5"
+                                          min={0.5}
+                                          max={200}
+                                          value={tpVal}
+                                          onChange={(e) =>
+                                            setBotControlDrafts((prev) => ({
+                                              ...prev,
+                                              [bot.algoId]: {
+                                                ...draftPatchBase,
+                                                tpPct: e.target.value,
+                                              },
+                                            }))
+                                          }
+                                          className="w-10 bg-transparent text-white text-right focus:outline-none"
+                                        />
+                                      </label>
+
+                                      <div className="inline-flex rounded border border-zinc-700 overflow-hidden">
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setBotControlDrafts((prev) => ({
+                                              ...prev,
+                                              [bot.algoId]: {
+                                                ...draftPatchBase,
+                                                slMode: 'risk',
+                                              },
+                                            }))
+                                          }
+                                          className={`px-1.5 py-0.5 font-bold cursor-pointer whitespace-nowrap ${
+                                            slMode === 'risk'
+                                              ? 'bg-cyan-500/25 text-cyan-200'
+                                              : 'bg-black text-zinc-400 hover:text-zinc-200'
+                                          }`}
+                                        >
+                                          SL din risc
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setBotControlDrafts((prev) => ({
+                                              ...prev,
+                                              [bot.algoId]: {
+                                                ...draftPatchBase,
+                                                slMode: 'manual',
+                                              },
+                                            }))
+                                          }
+                                          className={`px-1.5 py-0.5 font-bold cursor-pointer border-l border-zinc-700 whitespace-nowrap ${
+                                            slMode === 'manual'
+                                              ? 'bg-amber-500/25 text-amber-200'
+                                              : 'bg-black text-zinc-400 hover:text-zinc-200'
+                                          }`}
+                                        >
+                                          Manual
+                                        </button>
+                                      </div>
+
+                                      {slMode === 'risk' ? (
+                                        <label className="flex items-center gap-1 bg-black border border-cyan-500/40 rounded px-1.5 py-0.5">
+                                          <span className="text-cyan-300">Pierdere maximă (% marjă)</span>
+                                          <input
+                                            type="number"
+                                            step="0.5"
+                                            min={0.5}
+                                            max={100}
+                                            value={maxLossVal}
+                                            onChange={(e) =>
+                                              setBotControlDrafts((prev) => ({
+                                                ...prev,
+                                                [bot.algoId]: {
+                                                  ...draftPatchBase,
+                                                  maxLossPct: e.target.value,
+                                                },
+                                              }))
+                                            }
+                                            className="w-11 bg-transparent text-white text-right font-bold focus:outline-none"
+                                          />
+                                        </label>
+                                      ) : (
+                                        <label className="flex items-center gap-1 bg-black border border-zinc-800 rounded px-1.5 py-0.5">
+                                          <span className="text-zinc-500">SL%</span>
+                                          <input
+                                            type="number"
+                                            step="0.5"
+                                            min={0.5}
+                                            max={50}
+                                            value={slVal}
+                                            onChange={(e) =>
+                                              setBotControlDrafts((prev) => ({
+                                                ...prev,
+                                                [bot.algoId]: {
+                                                  ...draftPatchBase,
+                                                  slPct: e.target.value,
+                                                },
+                                              }))
+                                            }
+                                            className="w-10 bg-transparent text-white text-right focus:outline-none"
+                                          />
+                                        </label>
+                                      )}
+
+                                      <button
+                                        type="button"
+                                        disabled={isBusyCtrl}
+                                        onClick={() => void handleControlActiveBot(bot, 'amend_tp_sl')}
+                                        className="px-2 py-0.5 rounded bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 text-cyan-200 font-bold cursor-pointer disabled:opacity-40 whitespace-nowrap"
+                                      >
+                                        Aplică TP/SL OKX
+                                      </button>
+
+                                      {slMode === 'risk' && (
+                                        <span className="font-mono text-zinc-300">
+                                          {hasOpenPosNoAvg || bot.riskGeometryUnavailableReason ? (
+                                            <span className="text-amber-300">date indisponibile</span>
+                                          ) : liveRiskPreview?.ok ? (
+                                            <>
+                                              → SL calc:{' '}
+                                              <strong className="text-cyan-200">
+                                                {liveRiskPreview.suggestedSlMarginPct.toFixed(2)}%
+                                              </strong>{' '}
+                                              ({formatUsd(liveRiskPreview.slPxFromRisk, previewSlDecimals)} · pierdere{' '}
+                                              <strong className="text-rose-300">
+                                                -${liveRiskPreview.lossAtSlUSD.toFixed(2)} USDC
+                                              </strong>
+                                              )
+                                              {liveRiskPreview.riskGeometryEstimated && (
+                                                <span className="text-amber-300 ml-1">(estimat)</span>
+                                              )}
+                                              {liveRiskPreview.slTooCloseToPrice && (
+                                                <span className="ml-1.5 px-1 py-0.5 rounded bg-rose-500/20 border border-rose-500/40 text-rose-300 font-bold">
+                                                  ⚠ &lt; 2 trepte de preț
+                                                </span>
+                                              )}
+                                              {liveRiskPreview.slBeforeBand && (
+                                                <span className="ml-1.5 px-1 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-amber-200 font-bold">
+                                                  ⚠ SL înainte de bandă ({liveRiskPreview.unusedLevelsAtSl} trepte nefolosite)
+                                                </span>
+                                              )}
+                                            </>
+                                          ) : (
+                                            <span className="text-rose-300">
+                                              {liveRiskPreview?.unavailableReason || 'date indisponibile'}
+                                            </span>
+                                          )}
+                                        </span>
+                                      )}
+
+                                      {bot.slNeedsUpdate && (
+                                        <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/50 text-amber-200 font-bold">
+                                          ⚠ SL de actualizat (sugerat {(bot.suggestedSlMarginPct ?? 0).toFixed(2)}%)
+                                        </span>
+                                      )}
+
+                                      <label className="flex items-center gap-1 bg-black border border-zinc-800 rounded px-1.5 py-0.5 ml-2">
+                                        <span className="text-zinc-500">+$ Marjă</span>
+                                        <input
+                                          type="number"
+                                          step="1"
+                                          min={1}
+                                          max={5000}
+                                          value={addMgnVal}
+                                          onChange={(e) =>
+                                            setBotControlDrafts((prev) => ({
+                                              ...prev,
+                                              [bot.algoId]: {
+                                                ...draftPatchBase,
+                                                addMarginUsd: e.target.value,
+                                              },
+                                            }))
+                                          }
+                                          className="w-10 bg-transparent text-white text-right focus:outline-none"
+                                        />
+                                      </label>
+                                      <button
+                                        type="button"
+                                        disabled={isBusyCtrl || reversingAlgoId === bot.algoId}
+                                        onClick={() => void handleControlActiveBot(bot, 'add_margin')}
+                                        className="px-2 py-0.5 rounded bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-200 font-bold cursor-pointer disabled:opacity-40 whitespace-nowrap"
+                                      >
+                                        Adaugă Marjă
+                                      </button>
+                                      {executionMode === 'LIVE' && (() => {
+                                        const isReversing = reversingAlgoId === bot.algoId;
+                                        const isNeutral = bot.direction === 'neutral';
+                                        const singleTarget: 'long' | 'short' =
+                                          bot.direction === 'long' ? 'short' : 'long';
+                                        if (confirmReverseBot?.algoId === bot.algoId) {
+                                          const tDir = confirmReverseBot.targetDirection;
+                                          return (
+                                            <span className="inline-flex items-center gap-1 ml-2">
+                                              <button
+                                                type="button"
+                                                disabled={isBusyCtrl || isReversing}
+                                                onClick={() => void handleReverseActiveBot(bot, tDir)}
+                                                className={`px-2 py-0.5 rounded font-bold cursor-pointer disabled:opacity-40 whitespace-nowrap ${
+                                                  tDir === 'long'
+                                                    ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                                                    : 'bg-rose-600 hover:bg-rose-500 text-white'
+                                                }`}
+                                              >
+                                                {isReversing
+                                                  ? 'Se inversează...'
+                                                  : `Confirmă închidere + ${tDir.toUpperCase()}`}
+                                              </button>
+                                              <button
+                                                type="button"
+                                                disabled={isReversing}
+                                                onClick={() => setConfirmReverseBot(null)}
+                                                className="px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-300 cursor-pointer whitespace-nowrap"
+                                              >
+                                                Anulează
+                                              </button>
+                                            </span>
+                                          );
+                                        }
+                                        if (isNeutral) {
+                                          return (
+                                            <span className="inline-flex items-center gap-1 ml-2">
+                                              <button
+                                                type="button"
+                                                disabled={isBusyCtrl || isReversing}
+                                                onClick={() =>
+                                                  setConfirmReverseBot({
+                                                    algoId: bot.algoId,
+                                                    targetDirection: 'long',
+                                                  })
+                                                }
+                                                title="Oprește Neutral Grid și deschide Long Grid AUTO-LIMIT cu limite noi asimetrice"
+                                                className="px-2 py-0.5 rounded bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-300 font-bold cursor-pointer inline-flex items-center gap-1 whitespace-nowrap"
+                                              >
+                                                <ArrowLeftRight className="w-3 h-3" />
+                                                <span>→ LONG</span>
+                                              </button>
+                                              <button
+                                                type="button"
+                                                disabled={isBusyCtrl || isReversing}
+                                                onClick={() =>
+                                                  setConfirmReverseBot({
+                                                    algoId: bot.algoId,
+                                                    targetDirection: 'short',
+                                                  })
+                                                }
+                                                title="Oprește Neutral Grid și deschide Short Grid AUTO-LIMIT cu limite noi asimetrice"
+                                                className="px-2 py-0.5 rounded bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 text-rose-300 font-bold cursor-pointer inline-flex items-center gap-1 whitespace-nowrap"
+                                              >
+                                                <ArrowLeftRight className="w-3 h-3" />
+                                                <span>→ SHORT</span>
+                                              </button>
+                                            </span>
+                                          );
+                                        }
+                                        return (
+                                          <button
+                                            type="button"
+                                            disabled={isBusyCtrl || isReversing}
+                                            onClick={() =>
+                                              setConfirmReverseBot({
+                                                algoId: bot.algoId,
+                                                targetDirection: singleTarget,
+                                              })
+                                            }
+                                            title={`Închide botul ${bot.direction.toUpperCase()} și deschide imediat ${singleTarget.toUpperCase()} Grid AUTO-LIMIT cu limite asimetrice recalculate`}
+                                            className="px-2 py-0.5 rounded bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 text-cyan-200 font-bold cursor-pointer ml-2 inline-flex items-center gap-1 whitespace-nowrap"
+                                          >
+                                            <ArrowLeftRight className="w-3 h-3" />
+                                            <span>Inversează → {singleTarget.toUpperCase()}</span>
+                                          </button>
+                                        );
+                                      })()}
+                                      {stopPreviewState?.algoId === bot.algoId ? (
+                                        <span className="inline-flex items-center gap-1 ml-2">
+                                          {stopPreviewState.notApplicable && (
+                                            <button
+                                              type="button"
+                                              disabled={isBusyCtrl}
+                                              onClick={() => void handleControlActiveBot(bot, 'stop')}
+                                              className="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white font-bold cursor-pointer whitespace-nowrap"
+                                            >
+                                              Confirmă Oprire
+                                            </button>
+                                          )}
+                                          <button
+                                            type="button"
+                                            onClick={() => setStopPreviewState(null)}
+                                            className="px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-300 cursor-pointer whitespace-nowrap"
+                                          >
+                                            Închide Evaluare
+                                          </button>
+                                        </span>
+                                      ) : (
+                                        <button
+                                          type="button"
+                                          disabled={isBusyCtrl}
+                                          onClick={() => void handleOpenStopPreview(bot)}
+                                          className="px-2 py-0.5 rounded bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 text-rose-300 font-bold cursor-pointer ml-2 whitespace-nowrap"
+                                        >
+                                          Oprește Bot
+                                        </button>
+                                      )}
+                                    </div>
+                                    {stopPreviewState?.algoId === bot.algoId && !stopPreviewState.notApplicable && (
+                                      <div className="mt-2 rounded border border-zinc-700 bg-zinc-950/95 p-3 text-[11px] space-y-2.5 tabular-nums">
+                                        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 pb-2">
+                                          <div className="flex items-center gap-2 font-bold text-zinc-100">
+                                            <ShieldCheck className="w-4 h-4 text-amber-400" />
+                                            <span>Evaluare Pre-STOP — Protecție Oprire Manuală (#{bot.algoId})</span>
+                                          </div>
+                                          <div className="flex items-center gap-2">
+                                            {stopPreviewState.evaluation && (
+                                              <span
+                                                className={`px-2 py-0.5 rounded border text-[10px] font-black uppercase tracking-wide ${
+                                                  stopPreviewState.evaluation.dataStatus === 'STALE'
+                                                    ? 'bg-amber-500/20 border-amber-500/50 text-amber-300'
+                                                    : stopPreviewState.evaluation.dataStatus === 'DATA_UNAVAILABLE'
+                                                    ? 'bg-rose-500/20 border-rose-500/50 text-rose-300'
+                                                    : stopPreviewState.evaluation.blocked
+                                                    ? 'bg-rose-500/20 border-rose-500/60 text-rose-200'
+                                                    : 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300'
+                                                }`}
+                                              >
+                                                {stopPreviewState.evaluation.dataStatus !== 'VALID'
+                                                  ? `${stopPreviewState.evaluation.dataStatus} · STOP BLOCAT`
+                                                  : stopPreviewState.evaluation.blocked
+                                                  ? 'STOP BLOCAT'
+                                                  : 'STOP PERMIS'}
+                                              </span>
+                                            )}
+                                            <button
+                                              type="button"
+                                              disabled={stopPreviewState.loading || isBusyCtrl}
+                                              onClick={() => void handleOpenStopPreview(bot)}
+                                              className="px-2 py-0.5 rounded bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-300 text-[10px] font-semibold cursor-pointer inline-flex items-center gap-1"
+                                            >
+                                              <RefreshCw className={`w-3 h-3 ${stopPreviewState.loading ? 'animate-spin' : ''}`} />
+                                              <span>Recalculează</span>
+                                            </button>
+                                          </div>
+                                        </div>
+
+                                        {stopPreviewState.loading && (
+                                          <div className="text-zinc-400 text-[11px] py-1">
+                                            Se încarcă poziția exactă, order book Bid/Ask și comisioanele OKX...
+                                          </div>
+                                        )}
+
+                                        {stopPreviewState.error && !stopPreviewState.loading && (
+                                          <div className="rounded border border-rose-500/40 bg-rose-950/30 px-2.5 py-2 text-rose-200 text-[11px]">
+                                            {stopPreviewState.error}
+                                          </div>
+                                        )}
+
+                                        {stopPreviewState.evaluation && !stopPreviewState.loading && (() => {
+                                          const ev = stopPreviewState.evaluation;
+                                          const fmtUsd = (val: number | null, decimals = 2) =>
+                                            val !== null && Number.isFinite(val)
+                                              ? `${val >= 0 ? '+' : '-'}$${Math.abs(val).toFixed(decimals)}`
+                                              : 'DATA_UNAVAILABLE';
+                                          const fmtPct = (val: number | null) =>
+                                            val !== null && Number.isFinite(val)
+                                              ? `${val >= 0 ? '+' : ''}${val.toFixed(2)}%`
+                                              : 'N/A';
+                                          const evPxDec = ev.currentPx
+                                            ? computeAdaptivePriceDecimals(ev.currentPx, bot.asset)
+                                            : 4;
+                                          const closeCostSlipUsd =
+                                            ev.estimatedCloseFeeUSD !== null && ev.totalExecutionSlippageUSD !== null
+                                              ? Number((ev.estimatedCloseFeeUSD + ev.totalExecutionSlippageUSD).toFixed(4))
+                                              : null;
+
+                                          return (
+                                            <div className="space-y-2.5">
+                                              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-[10px]">
+                                                <div className="rounded border border-zinc-800 bg-black/50 px-2 py-1.5">
+                                                  <div className="text-zinc-400">PnL Curent (OKX)</div>
+                                                  <div
+                                                    className={`font-bold ${
+                                                      ev.currentTotalPnlUSD === null
+                                                        ? 'text-amber-300'
+                                                        : ev.currentTotalPnlUSD >= 0
+                                                        ? 'text-emerald-300'
+                                                        : 'text-rose-300'
+                                                    }`}
+                                                  >
+                                                    {fmtUsd(ev.currentTotalPnlUSD)} ({fmtPct(ev.currentTotalPnlPct)})
+                                                  </div>
+                                                  <div className="text-[9px] text-zinc-500">
+                                                    Marjă: {ev.investedMarginUSD !== null ? `$${ev.investedMarginUSD.toFixed(2)}` : 'DATA_UNAVAILABLE'}
+                                                  </div>
+                                                </div>
+
+                                                <div className="rounded border border-zinc-800 bg-black/50 px-2 py-1.5">
+                                                  <div className="text-zinc-400">Grid Profit Realizat</div>
+                                                  <div
+                                                    className={`font-bold ${
+                                                      ev.gridProfitUSD === null
+                                                        ? 'text-amber-300'
+                                                        : ev.gridProfitUSD >= 0
+                                                        ? 'text-emerald-300'
+                                                        : 'text-rose-300'
+                                                    }`}
+                                                  >
+                                                    {fmtUsd(ev.gridProfitUSD, 3)}
+                                                  </div>
+                                                  <div className="text-[9px] text-zinc-500">
+                                                    Comis. anterioare: {fmtUsd(ev.accumulatedFeeUSD, 3)}
+                                                  </div>
+                                                </div>
+
+                                                <div className="rounded border border-zinc-800 bg-black/50 px-2 py-1.5">
+                                                  <div className="text-zinc-400">Unpaired PnL</div>
+                                                  <div
+                                                    className={`font-bold ${
+                                                      ev.unpairedPnlUSD === null
+                                                        ? 'text-amber-300'
+                                                        : ev.unpairedPnlUSD >= 0
+                                                        ? 'text-emerald-300'
+                                                        : 'text-rose-300'
+                                                    }`}
+                                                  >
+                                                    {fmtUsd(ev.unpairedPnlUSD, 3)}
+                                                  </div>
+                                                  <div className="text-[9px] text-zinc-500">
+                                                    Inventar: {ev.inventorySide ?? 'N/A'}{' '}
+                                                    {ev.remainingNotionalUSD !== null ? `$${ev.remainingNotionalUSD.toFixed(2)}` : ''}
+                                                  </div>
+                                                </div>
+
+                                                <div className="rounded border border-zinc-800 bg-black/50 px-2 py-1.5">
+                                                  <div className="text-zinc-400">Funding Acumulat</div>
+                                                  <div
+                                                    className={`font-bold ${
+                                                      ev.accumulatedFundingUSD === null
+                                                        ? 'text-amber-300'
+                                                        : ev.accumulatedFundingUSD >= 0
+                                                        ? 'text-emerald-300'
+                                                        : 'text-rose-300'
+                                                    }`}
+                                                  >
+                                                    {fmtUsd(ev.accumulatedFundingUSD, 3)}
+                                                  </div>
+                                                  <div className="text-[9px] text-zinc-500">
+                                                    Lichidare: {ev.execBookSide ?? 'N/A'}
+                                                  </div>
+                                                </div>
+
+                                                <div className="rounded border border-zinc-800 bg-black/50 px-2 py-1.5 col-span-2">
+                                                  <div className="text-zinc-400">Comision Închidere &amp; Slippage Bid/Ask</div>
+                                                  <div className="font-bold text-amber-300">
+                                                    {closeCostSlipUsd !== null
+                                                      ? `${fmtUsd(closeCostSlipUsd, 3)} (Com: ${fmtUsd(ev.estimatedCloseFeeUSD, 3)} · Exec: ${fmtUsd(ev.totalExecutionSlippageUSD, 3)})`
+                                                      : 'DATA_UNAVAILABLE'}
+                                                  </div>
+                                                  <div className="text-[9px] text-zinc-500">
+                                                    {ev.execVwapPx !== null && ev.currentPx !== null
+                                                      ? `VWAP ${ev.execBookSide}: $${ev.execVwapPx.toFixed(evPxDec)} vs Px $${ev.currentPx.toFixed(evPxDec)} (Spread ${fmtUsd(ev.bidAskSpreadImpactUSD, 3)}, Depth ${fmtUsd(ev.depthSlippageUSD, 3)})`
+                                                      : `Bid: ${ev.bestBidPx ?? 'N/A'} · Ask: ${ev.bestAskPx ?? 'N/A'} · Taker: ${ev.takerFeeRate !== null ? `${(ev.takerFeeRate * 100).toFixed(3)}%` : 'N/A'}`}
+                                                  </div>
+                                                </div>
+
+                                                <div className="rounded border border-zinc-800 bg-black/50 px-2 py-1.5">
+                                                  <div className="text-zinc-400">PnL Final Estimat STOP</div>
+                                                  <div
+                                                    className={`font-black text-xs ${
+                                                      ev.estimatedStopPnlUSD === null
+                                                        ? 'text-amber-300'
+                                                        : ev.estimatedStopPnlUSD >= 0
+                                                        ? 'text-emerald-300'
+                                                        : ev.blocked
+                                                        ? 'text-rose-300'
+                                                        : 'text-amber-200'
+                                                    }`}
+                                                  >
+                                                    {ev.estimatedStopPnlUSD !== null
+                                                      ? `${fmtUsd(ev.estimatedStopPnlUSD)} USDC (${fmtPct(ev.estimatedStopPnlPct)})`
+                                                      : ev.dataStatus}
+                                                  </div>
+                                                </div>
+
+                                                <div className="rounded border border-zinc-800 bg-black/50 px-2 py-1.5">
+                                                  <div className="text-zinc-400">Prag Configurat</div>
+                                                  <div className="font-bold text-cyan-300">
+                                                    {ev.protectionEnabled
+                                                      ? `${ev.lossThresholdPct.toFixed(2)}% (max -${ev.maxManualStopLossPct.toFixed(2)}%)`
+                                                      : 'Protecție OPRITĂ'}
+                                                  </div>
+                                                  <div className="text-[9px] text-zinc-500">
+                                                    Decizie: {ev.blocked ? 'STOP BLOCAT' : 'STOP PERMIS'}
+                                                  </div>
+                                                </div>
+                                              </div>
+
+                                              {(ev.missingFields.length > 0 || ev.warnings.length > 0) && (
+                                                <div className="rounded border border-amber-500/40 bg-amber-950/30 px-2.5 py-1.5 text-[10px] text-amber-200 space-y-0.5">
+                                                  {ev.missingFields.length > 0 && (
+                                                    <div>
+                                                      <strong>Date lipsă ({ev.dataStatus}):</strong> {ev.missingFields.join(', ')}
+                                                    </div>
+                                                  )}
+                                                  {ev.warnings.map((w, idx) => (
+                                                    <div key={idx}>{w}</div>
+                                                  ))}
+                                                </div>
+                                              )}
+
+                                              {!ev.blocked ? (
+                                                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                                                  <span className="text-[10px] text-emerald-300">{ev.reason}</span>
+                                                  <div className="flex items-center gap-2">
+                                                    <button
+                                                      type="button"
+                                                      disabled={isBusyCtrl}
+                                                      onClick={() =>
+                                                        void handleControlActiveBot(bot, 'stop', { forceStop: false })
+                                                      }
+                                                      className="px-2.5 py-1 rounded bg-rose-600 hover:bg-rose-500 text-white font-bold cursor-pointer whitespace-nowrap disabled:opacity-40"
+                                                    >
+                                                      Confirmă Oprire OKX
+                                                    </button>
+                                                    <button
+                                                      type="button"
+                                                      onClick={() => setStopPreviewState(null)}
+                                                      className="px-2 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 cursor-pointer whitespace-nowrap"
+                                                    >
+                                                      Anulează
+                                                    </button>
+                                                  </div>
+                                                </div>
+                                              ) : (
+                                                <div className="rounded border border-rose-500/50 bg-rose-950/30 p-2.5 space-y-2">
+                                                  <div className="flex items-start gap-2 text-rose-200 text-[11px]">
+                                                    <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                                                    <div>
+                                                      <div className="font-bold">STOP normal blocat de protecție</div>
+                                                      <div className="text-[10px] text-rose-200/90">
+                                                        {ev.reason}{' '}
+                                                        {ev.estimatedStopPnlUSD !== null
+                                                          ? `Oprirea acum ar realiza o pierdere estimată de ${fmtUsd(ev.estimatedStopPnlUSD)} USDC (${fmtPct(ev.estimatedStopPnlPct)}).`
+                                                          : 'Datele sunt incomplete sau expirate; pierderea reală după lichidare nu poate fi garantată.'}
+                                                      </div>
+                                                    </div>
+                                                  </div>
+
+                                                  {ev.allowForceStop ? (
+                                                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-rose-500/30">
+                                                      <label className="flex items-center gap-2 text-[10px] text-rose-100 cursor-pointer">
+                                                        <input
+                                                          type="checkbox"
+                                                          checked={stopPreviewState.forceConfirmChecked}
+                                                          onChange={(e) =>
+                                                            setStopPreviewState((prev) =>
+                                                              prev && prev.algoId === bot.algoId
+                                                                ? { ...prev, forceConfirmChecked: e.target.checked }
+                                                                : prev
+                                                            )
+                                                          }
+                                                          className="accent-rose-500 w-3.5 h-3.5 cursor-pointer"
+                                                        />
+                                                        <span>
+                                                          Confirm explicit <strong>FORCE STOP</strong> și îmi asum pierderea estimată
+                                                        </span>
+                                                      </label>
+                                                      <div className="flex items-center gap-2">
+                                                        <button
+                                                          type="button"
+                                                          disabled={!stopPreviewState.forceConfirmChecked || isBusyCtrl}
+                                                          onClick={() =>
+                                                            void handleControlActiveBot(bot, 'stop', { forceStop: true })
+                                                          }
+                                                          className="px-2.5 py-1 rounded bg-rose-700 hover:bg-rose-600 text-white font-black uppercase tracking-wide cursor-pointer whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
+                                                        >
+                                                          FORCE STOP
+                                                        </button>
+                                                        <button
+                                                          type="button"
+                                                          onClick={() => setStopPreviewState(null)}
+                                                          className="px-2 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 cursor-pointer whitespace-nowrap"
+                                                        >
+                                                          Păstrează Botul
+                                                        </button>
+                                                      </div>
+                                                    </div>
+                                                  ) : (
+                                                    <div className="flex items-center justify-between gap-2 pt-1 border-t border-rose-500/30 text-[10px] text-rose-200">
+                                                      <span>FORCE STOP este dezactivat în configurarea Auto-Management.</span>
+                                                      <button
+                                                        type="button"
+                                                        onClick={() => setStopPreviewState(null)}
+                                                        className="px-2 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 cursor-pointer whitespace-nowrap"
+                                                      >
+                                                        Închide
+                                                      </button>
+                                                    </div>
+                                                  )}
+                                                </div>
+                                              )}
+                                            </div>
+                                          );
+                                        })()}
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })()}
+                            </div>
+
+                            {/* SECTION B. ECONOMIC PERFORMANCE (READ-ONLY) */}
+                            <div className="border border-zinc-800 rounded bg-zinc-950/60 p-2.5 space-y-2">
+                              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/80 pb-1.5">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="text-[10px] font-black uppercase tracking-wider text-emerald-300">
+                                    B. Economic Performance (Read-Only)
+                                  </span>
+                                  {er && (
+                                    <span
+                                      className={`px-1.5 py-0.5 rounded border text-[10px] font-bold ${recoveryTrendBadgeClass(
+                                        er.recoveryTrend
+                                      )}`}
+                                    >
+                                      Recuperare economică: {er.recoveryTrend}
+                                    </span>
+                                  )}
+                                  {gp && (
+                                    <span
+                                      className={`px-1.5 py-0.5 rounded border text-[10px] font-bold ${integrityBadgeClass(
+                                        gp.dataStatus
+                                      )}`}
+                                    >
+                                      Productivitate grilă: {gp.dataStatus}
+                                    </span>
+                                  )}
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExpandedPerfDetails((prev) => ({
+                                      ...prev,
+                                      [rowKey]: !prev[rowKey],
+                                    }))
+                                  }
+                                  className="px-2 py-0.5 rounded bg-black hover:bg-zinc-900 border border-zinc-800 text-zinc-300 text-[10px] font-semibold cursor-pointer inline-flex items-center gap-1 whitespace-nowrap"
+                                >
+                                  {isPerfOpen ? (
+                                    <ChevronDown className="w-3 h-3" />
+                                  ) : (
+                                    <ChevronRight className="w-3 h-3" />
+                                  )}
+                                  <span>Ferestre Temporale (5m–4h) &amp; Unit Economics</span>
+                                </button>
+                              </div>
+
+                              {/* Core Economic Recovery KPI Grid */}
+                              {er ? (
+                                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2 text-[10px]">
+                                  <div className="bg-black/60 border border-zinc-800 rounded px-2 py-1.5 space-y-0.5">
+                                    <div className="text-zinc-500">Grid Profit (Brut / Fee / Net)</div>
+                                    <div
+                                      className={`font-bold ${
+                                        er.netGridProfitUSD === null
+                                          ? 'text-zinc-400'
+                                          : er.netGridProfitUSD > 0
+                                          ? 'text-emerald-300'
+                                          : er.netGridProfitUSD < 0
+                                          ? 'text-rose-400'
+                                          : 'text-zinc-300'
+                                      }`}
+                                    >
+                                      Net:{' '}
+                                      {er.netGridProfitUSD !== null
+                                        ? `${er.netGridProfitUSD > 0 ? '+' : er.netGridProfitUSD < 0 ? '-' : ''}$${Math.abs(er.netGridProfitUSD).toFixed(4)}`
+                                        : 'DATA_UNAVAILABLE'}
+                                    </div>
+                                    <div className="text-zinc-400">
+                                      Brut: {er.grossGridProfitUSD !== null ? `$${er.grossGridProfitUSD.toFixed(4)}` : '—'} · Fee:{' '}
+                                      {er.accumulatedFeesUSD !== null ? `$${er.accumulatedFeesUSD.toFixed(4)}` : '—'}
+                                    </div>
+                                  </div>
+
+                                  <div className="bg-black/60 border border-zinc-800 rounded px-2 py-1.5 space-y-0.5">
+                                    <div className="text-zinc-500">Unpaired PnL &amp; Funding</div>
+                                    <div
+                                      className={`font-bold ${
+                                        er.unpairedPnlUSD === null
+                                          ? 'text-zinc-400'
+                                          : er.unpairedPnlUSD >= 0
+                                          ? 'text-emerald-300'
+                                          : 'text-rose-300'
+                                      }`}
+                                    >
+                                      Unpaired:{' '}
+                                      {er.unpairedPnlUSD !== null
+                                        ? `${er.unpairedPnlUSD >= 0 ? '+' : ''}$${er.unpairedPnlUSD.toFixed(4)}`
+                                        : 'DATA_UNAVAILABLE'}
+                                    </div>
+                                    <div className="text-zinc-400">
+                                      Funding:{' '}
+                                      {er.accumulatedFundingUSD !== null
+                                        ? `${er.accumulatedFundingUSD >= 0 ? '+' : ''}$${er.accumulatedFundingUSD.toFixed(4)}`
+                                        : '—'}
+                                    </div>
+                                  </div>
+
+                                  <div className="bg-black/60 border border-zinc-800 rounded px-2 py-1.5 space-y-0.5">
+                                    <div className="text-zinc-500">Net Realizabil (Fără dublare)</div>
+                                    <div
+                                      className={`font-bold ${
+                                        er.netRealizablePnlUSD === null
+                                          ? 'text-zinc-400'
+                                          : er.netRealizablePnlUSD >= 0
+                                          ? 'text-cyan-300'
+                                          : 'text-rose-300'
+                                      }`}
+                                    >
+                                      {er.netRealizablePnlUSD !== null
+                                        ? `${er.netRealizablePnlUSD >= 0 ? '+' : ''}$${er.netRealizablePnlUSD.toFixed(2)}`
+                                        : 'DATA_UNAVAILABLE'}
+                                      {er.netRealizablePnlPct !== null
+                                        ? ` (${er.netRealizablePnlPct >= 0 ? '+' : ''}${er.netRealizablePnlPct.toFixed(2)}%)`
+                                        : ''}
+                                    </div>
+                                    <div className="text-zinc-500" title={er.accountingBasisNote}>
+                                      Buffer ieșire: {er.estimatedExitCostUSD !== null ? `-$${er.estimatedExitCostUSD.toFixed(2)}` : '—'}
+                                    </div>
+                                  </div>
+
+                                  <div className="bg-black/60 border border-zinc-800 rounded px-2 py-1.5 space-y-0.5">
+                                    <div className="text-zinc-500">Recovery Ratio &amp; Diferență</div>
+                                    <div
+                                      className={`font-bold ${
+                                        er.recoveryRatioState === 'AVAILABLE' && er.recoveryRatioPct !== null
+                                          ? er.recoveryRatioPct < 0
+                                            ? 'text-rose-400'
+                                            : er.recoveryRatioPct > 0
+                                            ? 'text-emerald-300'
+                                            : 'text-zinc-300'
+                                          : 'text-white'
+                                      }`}
+                                    >
+                                      {er.recoveryRatioState === 'AVAILABLE' && er.recoveryRatioPct !== null
+                                        ? `${er.recoveryRatioPct.toFixed(2)}%`
+                                        : er.recoveryRatioState === 'NO_UNPAIRED_LOSS'
+                                        ? 'NO_UNPAIRED_LOSS'
+                                        : 'DATA_UNAVAILABLE'}
+                                      {er.recoveryRatioDeltaPp !== null && (
+                                        <span
+                                          className={`ml-1 ${
+                                            er.recoveryRatioDeltaPp >= 0 ? 'text-emerald-300' : 'text-rose-300'
+                                          }`}
+                                        >
+                                          ({er.recoveryRatioDeltaPp >= 0 ? '+' : ''}
+                                          {er.recoveryRatioDeltaPp.toFixed(2)} pp)
+                                        </span>
+                                      )}
+                                    </div>
+                                    <div className="text-zinc-400">
+                                      Grid − |Unpaired|:{' '}
+                                      {er.gridMinusUnpairedLossUSD !== null
+                                        ? `${er.gridMinusUnpairedLossUSD >= 0 ? '+' : ''}$${er.gridMinusUnpairedLossUSD.toFixed(2)}`
+                                        : '—'}
+                                    </div>
+                                  </div>
+
+                                  <div className="bg-black/60 border border-zinc-800 rounded px-2 py-1.5 space-y-0.5">
+                                    <div className="text-zinc-500">Viteze &amp; Productivitate Grilă</div>
+                                    <div className="text-zinc-200">
+                                      Grid/h:{' '}
+                                      <strong className="text-emerald-300">
+                                        {er.netGridProfitRatePerHourUSD !== null
+                                          ? `${er.netGridProfitRatePerHourUSD >= 0 ? '+' : ''}$${er.netGridProfitRatePerHourUSD.toFixed(3)}/h`
+                                          : '—'}
+                                      </strong>{' '}
+                                      · Unp/h:{' '}
+                                      <strong
+                                        className={
+                                          (er.unpairedPnlRatePerHourUSD ?? 0) >= 0 ? 'text-emerald-300' : 'text-rose-300'
+                                        }
+                                      >
+                                        {er.unpairedPnlRatePerHourUSD !== null
+                                          ? `${er.unpairedPnlRatePerHourUSD >= 0 ? '+' : ''}$${er.unpairedPnlRatePerHourUSD.toFixed(3)}/h`
+                                          : '—'}
+                                      </strong>
+                                    </div>
+                                    <div className="text-zinc-400">
+                                      Exec:{' '}
+                                      {gp?.totalExecutions !== null && gp?.totalExecutions !== undefined
+                                        ? `${gp.totalExecutions} (${gp.buyExecutions ?? 0}B/${gp.sellExecutions ?? 0}S)`
+                                        : 'DATA_UNAVAILABLE'}
+                                      {gp?.isTruncated && (
+                                        <span
+                                          className="ml-1 px-1 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-amber-300 text-[9px] font-bold"
+                                          title="Lista filled OKX este limitată la ultimele 100 de sub-ordine"
+                                        >
+                                          TRUNCATED
+                                        </span>
+                                      )}{' '}
+                                      · Cicluri:{' '}
+                                      {gp?.completeCyclesStatus === 'VERIFIED' && gp.completeCycles !== null
+                                        ? gp.completeCycles
+                                        : 'DATA_UNAVAILABLE'}
+                                      {gp?.timeSinceLastExecutionMs !== null &&
+                                        gp?.timeSinceLastExecutionMs !== undefined &&
+                                        ` · Ultim: ${formatDurationShort(gp.timeSinceLastExecutionMs)}`}
+                                    </div>
+                                  </div>
+                                </div>
+                              ) : (
+                                <div className="text-[10px] text-zinc-400">
+                                  Net realizabil est.:{' '}
+                                  {typeof bot.netRealizablePnlPct === 'number' && Number.isFinite(bot.netRealizablePnlPct) ? `${bot.netRealizablePnlPct.toFixed(2)}%` : '—'} ·
+                                  Fee: {(bot.feeUSD ?? 0).toFixed(3)} · Funding: {(bot.fundingFeeUSD ?? 0).toFixed(3)}
+                                </div>
+                              )}
+
+                              {er && (
+                                <div className="text-[10px] text-zinc-400 flex flex-wrap items-center justify-between gap-2">
+                                  <span>
+                                    Trend recuperare: <strong className="text-zinc-200">{er.recoveryTrendReason}</strong> (
+                                    {er.observationCount} obs · {formatDurationShort(er.effectiveDurationMs)})
+                                  </span>
+                                  <span className="text-zinc-500">{er.accountingBasisNote}</span>
+                                </div>
+                              )}
+
+                              {/* Collapsible: Temporal Performance Table (5m, 15m, 30m, 60m, 4h) + Unit Economics & CEM 4-card metrics */}
+                              {isPerfOpen && (
+                                <div className="space-y-2 pt-1">
+                                  {mt && mt.temporalWindows.length > 0 && (
+                                    <div className="overflow-x-auto border border-zinc-800 rounded bg-black/70">
+                                      <table className="w-full text-left text-[10px] tabular-nums">
+                                        <thead className="bg-zinc-900/80 text-zinc-400">
+                                          <tr>
+                                            <th className="py-1 px-2">Fereastră</th>
+                                            <th className="py-1 px-2">Stare / Încredere</th>
+                                            <th className="py-1 px-2 text-right">Durată (Obs)</th>
+                                            <th className="py-1 px-2 text-right">Grid Net Măsurat</th>
+                                            <th className="py-1 px-2 text-right">Grid Net Extrap./h</th>
+                                            <th className="py-1 px-2 text-right">Unpaired Măsurat</th>
+                                            <th className="py-1 px-2 text-right">Unpaired Extrap./h</th>
+                                            <th className="py-1 px-2 text-right">Net Realizabil Măs.</th>
+                                            <th className="py-1 px-2 text-right">Δ Recovery Ratio</th>
+                                            <th className="py-1 px-2 text-right">Execuții / $/Exec</th>
+                                          </tr>
+                                        </thead>
+                                        <tbody className="divide-y divide-zinc-900">
+                                          {mt.temporalWindows.map((win) => (
+                                            <tr key={win.windowKey} className="hover:bg-zinc-900/40" title={win.reason}>
+                                              <td className="py-1 px-2 font-bold text-white whitespace-nowrap">
+                                                {win.windowLabel}
+                                              </td>
+                                              <td className="py-1 px-2 whitespace-nowrap">
+                                                <span
+                                                  className={`px-1.5 py-0.5 rounded border text-[9px] font-bold ${confidenceBadgeClass(
+                                                    win.confidence
+                                                  )}`}
+                                                >
+                                                  {win.status === 'OK' ? win.confidence : win.status}
+                                                </span>
+                                              </td>
+                                              <td className="py-1 px-2 text-right text-zinc-300 whitespace-nowrap">
+                                                {formatDurationShort(win.effectiveDurationMs)} ({win.observationCount})
+                                              </td>
+                                              <td className="py-1 px-2 text-right text-emerald-300">
+                                                {win.measuredGridProfitNetUSD !== null
+                                                  ? `${win.measuredGridProfitNetUSD >= 0 ? '+' : ''}$${win.measuredGridProfitNetUSD.toFixed(4)}`
+                                                  : 'INSUFFICIENT_DATA'}
+                                              </td>
+                                              <td className="py-1 px-2 text-right text-zinc-400">
+                                                {win.extrapolatedGridProfitNetPerHourUSD !== null
+                                                  ? `${win.extrapolatedGridProfitNetPerHourUSD >= 0 ? '+' : ''}$${win.extrapolatedGridProfitNetPerHourUSD.toFixed(3)}/h`
+                                                  : '—'}
+                                              </td>
+                                              <td className="py-1 px-2 text-right text-zinc-200">
+                                                {win.measuredUnpairedPnlUSD !== null
+                                                  ? `${win.measuredUnpairedPnlUSD >= 0 ? '+' : ''}$${win.measuredUnpairedPnlUSD.toFixed(4)}`
+                                                  : '—'}
+                                              </td>
+                                              <td className="py-1 px-2 text-right text-zinc-400">
+                                                {win.extrapolatedUnpairedPnlPerHourUSD !== null
+                                                  ? `${win.extrapolatedUnpairedPnlPerHourUSD >= 0 ? '+' : ''}$${win.extrapolatedUnpairedPnlPerHourUSD.toFixed(3)}/h`
+                                                  : '—'}
+                                              </td>
+                                              <td className="py-1 px-2 text-right text-cyan-300">
+                                                {win.measuredNetRealizablePnlUSD !== null
+                                                  ? `${win.measuredNetRealizablePnlUSD >= 0 ? '+' : ''}$${win.measuredNetRealizablePnlUSD.toFixed(4)}`
+                                                  : '—'}
+                                              </td>
+                                              <td className="py-1 px-2 text-right text-zinc-300">
+                                                {win.recoveryRatioDeltaPp !== null
+                                                  ? `${win.recoveryRatioDeltaPp >= 0 ? '+' : ''}${win.recoveryRatioDeltaPp.toFixed(2)} pp`
+                                                  : '—'}
+                                              </td>
+                                              <td className="py-1 px-2 text-right text-zinc-300 whitespace-nowrap">
+                                                {win.measuredExecutions !== null
+                                                  ? win.measuredExecutions
+                                                  : win.status === 'OK'
+                                                  ? 'DATA_UNAVAILABLE'
+                                                  : '—'}
+                                                {win.gridProductivityNetPerExecUSD !== null
+                                                  ? ` ($${win.gridProductivityNetPerExecUSD.toFixed(4)})`
+                                                  : ''}
+                                              </td>
+                                            </tr>
+                                          ))}
+                                        </tbody>
+                                      </table>
+                                    </div>
+                                  )}
+
+                                  {bot.unitEconomics && (
+                                    <div className="text-[10px] text-zinc-300 bg-black/50 border border-zinc-800 rounded px-2.5 py-1.5 flex flex-wrap gap-x-4 gap-y-1">
+                                      <span>
+                                        Unit Economics:{' '}
+                                        {bot.unitEconomics.roiPerDayPct !== null
+                                          ? `ROI/zi ${bot.unitEconomics.roiPerDayPct >= 0 ? '+' : ''}${bot.unitEconomics.roiPerDayPct.toFixed(1)}% · `
+                                          : ''}
+                                        {bot.unitEconomics.arbitragePerHour.toFixed(2)} arb/h ({bot.unitEconomics.holdHours.toFixed(1)}h)
+                                      </span>
+                                      {bot.unitEconomics.fundingDragPctOfGridProfit !== null && (
+                                        <span>Funding drag: {bot.unitEconomics.fundingDragPctOfGridProfit.toFixed(1)}%</span>
+                                      )}
+                                      {bot.unitEconomics.directionalFade && (
+                                        <span>
+                                          Fade {bot.unitEconomics.directionalFade.fadeSide === 'PULLBACK_BUY' ? 'Dip' : 'Rally'}:{' '}
+                                          {bot.unitEconomics.directionalFade.adverseFadeEdgePct !== null
+                                            ? `${bot.unitEconomics.directionalFade.adverseFadeEdgePct.toFixed(2)}% la limită`
+                                            : '—'}
+                                          {bot.unitEconomics.directionalFade.profitFadeFromPeakPp !== null
+                                            ? ` (-${bot.unitEconomics.directionalFade.profitFadeFromPeakPp.toFixed(2)}pp peak)`
+                                            : ''}
+                                        </span>
+                                      )}
+                                    </div>
+                                  )}
+
+                                  {bot.capitalEfficiency && (() => {
+                                    const ce = bot.capitalEfficiency;
+                                    const gridTrend = cemGridTrendLabel(ce.gridProductivityTrend);
+                                    const unpTrend = cemUnpairedTrendLabel(ce.unpairedTrend);
+                                    return (
+                                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[10px]">
+                                        <div className="bg-black/50 border border-zinc-800 rounded px-2 py-1">
+                                          <div className="text-zinc-500">Randament Net Realizabil / h (CEM)</div>
+                                          <div
+                                            className={`font-bold ${
+                                              (ce.netYieldPerHourUSD ?? 0) >= 0 ? 'text-emerald-300' : 'text-rose-300'
+                                            }`}
+                                          >
+                                            {ce.netYieldPerHourUSD !== null
+                                              ? `${ce.netYieldPerHourUSD >= 0 ? '+' : ''}$${ce.netYieldPerHourUSD.toFixed(3)}/h`
+                                              : 'DATA_UNAVAILABLE'}
+                                            {ce.roiPerDayPct !== null
+                                              ? ` (${ce.roiPerDayPct >= 0 ? '+' : ''}${ce.roiPerDayPct.toFixed(1)}%/zi)`
+                                              : ''}
+                                          </div>
+                                          <div className="text-zinc-500">
+                                            Realizabil:{' '}
+                                            {ce.netRealizablePnlUSD !== null
+                                              ? `${ce.netRealizablePnlUSD >= 0 ? '+' : ''}$${ce.netRealizablePnlUSD.toFixed(2)} (${ce.netRealizablePnlPct?.toFixed(2)}%)`
+                                              : '—'}
+                                          </div>
+                                        </div>
+                                        <div className="bg-black/50 border border-zinc-800 rounded px-2 py-1">
+                                          <div className="text-zinc-500">Capital Blocat (Marjă)</div>
+                                          <div className="font-bold text-amber-300">
+                                            {ce.blockedCapitalUSD !== null
+                                              ? `$${ce.blockedCapitalUSD.toFixed(2)} (${ce.blockedCapitalPct?.toFixed(0)}%)`
+                                              : 'DATA_UNAVAILABLE'}
+                                          </div>
+                                          <div className="text-zinc-500">Bază: ${ce.investedMarginUSD.toFixed(2)}</div>
+                                        </div>
+                                        <div className="bg-black/50 border border-zinc-800 rounded px-2 py-1">
+                                          <div className="text-zinc-500">Productivitate Grilă (CEM)</div>
+                                          <div className={`font-bold ${gridTrend.cls}`}>{gridTrend.text}</div>
+                                          <div className="text-zinc-400">
+                                            {ce.arbitragesPerHour !== null ? `${ce.arbitragesPerHour.toFixed(2)} arb/h` : '—'}
+                                            {ce.recentArbitragesPerHour !== null
+                                              ? ` (rec: ${ce.recentArbitragesPerHour.toFixed(2)}/h)`
+                                              : ''}
+                                            {ce.stagnantMinutes > 0 ? ` · stag ${ce.stagnantMinutes}m` : ''}
+                                          </div>
+                                        </div>
+                                        <div className="bg-black/50 border border-zinc-800 rounded px-2 py-1">
+                                          <div className="text-zinc-500">Tendință Unpaired PnL (CEM)</div>
+                                          <div className={`font-bold ${unpTrend.cls}`}>{unpTrend.text}</div>
+                                          <div className="text-zinc-500">{ce.readOnlyNotice}</div>
+                                        </div>
+                                      </div>
+                                    );
+                                  })()}
+                                </div>
+                              )}
+                            </div>
+
+                            {/* SECTION C. RISK MONITOR (SL CLARIFICATION + INVENTORY GEOMETRY) */}
+                            <div className="border border-zinc-800 rounded bg-zinc-950/60 p-2.5 space-y-2">
+                              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/80 pb-1.5">
+                                <span className="text-[10px] font-black uppercase tracking-wider text-amber-300">
+                                  C. Risk Monitor &amp; Clarificare SL
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExpandedRiskDetails((prev) => ({
+                                      ...prev,
+                                      [rowKey]: !prev[rowKey],
+                                    }))
+                                  }
+                                  className="px-2 py-0.5 rounded bg-black hover:bg-zinc-900 border border-zinc-800 text-zinc-300 text-[10px] font-semibold cursor-pointer inline-flex items-center gap-1 whitespace-nowrap"
+                                >
+                                  {isRiskOpen ? (
+                                    <ChevronDown className="w-3 h-3" />
+                                  ) : (
+                                    <ChevronRight className="w-3 h-3" />
+                                  )}
+                                  <span>Comparativ 3 Niveluri SL (OKX / Adaptiv TB5 / Risc Exact)</span>
+                                </button>
+                              </div>
+
+                              {/* Always-visible Risk Summary Bar */}
+                              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[10px]">
+                                <span>
+                                  Lichidare:{' '}
+                                  <strong className="text-amber-300">
+                                    {bot.liqPx ? formatUsd(bot.liqPx, botPriceDecimals) : '—'}
+                                  </strong>
+                                  {bot.withdrawAdvisory?.liqDistancePct != null
+                                    ? ` (${bot.withdrawAdvisory.liqDistancePct}% dist.)`
+                                    : bot.inventoryAdvisory?.liqDistancePct != null
+                                    ? ` (${bot.inventoryAdvisory.liqDistancePct}% dist.)`
+                                    : ''}
+                                </span>
+                                {bot.previousMinPx !== undefined && bot.previousMaxPx !== undefined && (
+                                  <span>
+                                    Bandă anterioară: {formatUsd(bot.previousMinPx, botBoundDecimals)} –{' '}
+                                    {formatUsd(bot.previousMaxPx, botBoundDecimals)}
+                                  </span>
+                                )}
+                                {bot.inventoryAdvisory && (
+                                  <>
+                                    <span>
+                                      Viteză Unpaired:{' '}
+                                      <strong
+                                        className={
+                                          bot.inventoryAdvisory.unpairedVelocityPctPerHour < -0.5
+                                            ? 'text-rose-300'
+                                            : 'text-emerald-300'
+                                        }
+                                      >
+                                        {bot.inventoryAdvisory.unpairedVelocityPctPerHour >= 0 ? '+' : ''}
+                                        {bot.inventoryAdvisory.unpairedVelocityPctPerHour.toFixed(1)}%/h
+                                      </strong>
+                                    </span>
+                                    <span>
+                                      Eficiență η:{' '}
+                                      <strong
+                                        className={
+                                          bot.inventoryAdvisory.netGridEfficiency >= 1
+                                            ? 'text-emerald-300'
+                                            : bot.inventoryAdvisory.netGridEfficiency >= 0.5
+                                            ? 'text-amber-300'
+                                            : 'text-rose-300'
+                                        }
+                                      >
+                                        {bot.inventoryAdvisory.netGridEfficiency.toFixed(2)}
+                                      </strong>
+                                    </span>
+                                    <span>
+                                      Risc dominant:{' '}
+                                      <strong className="text-amber-300">
+                                        {bot.inventoryAdvisory.dominantRiskDriver}
+                                      </strong>{' '}
+                                      <span className="text-zinc-500">({bot.inventoryAdvisory.estimationMode})</span>
+                                    </span>
+                                  </>
+                                )}
+                              </div>
+
+                              {/* Inventory & Band Geometry Summary */}
+                              {(bot.maxInventoryUSD !== undefined || bot.riskGeometryUnavailableReason) && (
+                                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[10px] bg-black/50 border border-zinc-800/70 rounded px-2 py-1">
+                                  {bot.riskGeometryUnavailableReason || bot.maxInventoryUSD === undefined ? (
+                                    <span className="text-amber-300">
+                                      Risc inventar: {bot.riskGeometryUnavailableReason || 'DATA_UNAVAILABLE'}
+                                    </span>
+                                  ) : (
+                                    <>
+                                      <span>
+                                        Inventar max:{' '}
+                                        <strong className="text-white">${bot.maxInventoryUSD.toFixed(2)}</strong>{' '}
+                                        <span className="text-cyan-300">
+                                          ({(bot.maxInventoryToMarginX ?? 0).toFixed(2)}× marjă)
+                                        </span>
+                                      </span>
+                                      <span>
+                                        Pierdere la SL:{' '}
+                                        <strong className="text-rose-300">
+                                          ${(bot.lossAtSlUSD ?? 0).toFixed(2)}
+                                        </strong>{' '}
+                                        <span className="text-zinc-400">
+                                          ({(bot.suggestedSlMarginPct ?? 0).toFixed(2)}% marjă)
+                                        </span>
+                                      </span>
+                                      <span>
+                                        SL la{' '}
+                                        <strong className="text-white">
+                                          {(bot.slDistPricePct ?? 0).toFixed(2)}% preț
+                                        </strong>
+                                        {bot.slPxFromRisk
+                                          ? ` (${formatUsd(
+                                              bot.slPxFromRisk,
+                                              computeAdaptivePriceDecimals(bot.slPxFromRisk, bot.asset)
+                                            )})`
+                                          : ''}
+                                        , banda la{' '}
+                                        <strong className="text-zinc-200">
+                                          {(bot.slDistBandPct ?? 0).toFixed(2)}% preț
+                                        </strong>
+                                      </span>
+                                      <span>
+                                        Trepte rămase active până la SL:{' '}
+                                        <strong className="text-cyan-200">
+                                          {bot.activeLevelsUntilSl ??
+                                            Math.max(0, bot.gridNum - (bot.unusedLevelsAtSl ?? 0))}
+                                        </strong>{' '}
+                                        din {bot.gridNum}
+                                      </span>
+                                      {bot.riskGeometryEstimated && (
+                                        <span className="text-amber-300">(estimat)</span>
+                                      )}
+                                      {bot.slBeforeBand && (
+                                        <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-amber-200 font-bold">
+                                          ⚠ SL înainte de ieșirea din bandă ({bot.unusedLevelsAtSl ?? 0} trepte nefolosite)
+                                        </span>
+                                      )}
+                                      {bot.slTooCloseToPrice && (
+                                        <span className="px-1.5 py-0.5 rounded bg-rose-500/20 border border-rose-500/40 text-rose-300 font-bold">
+                                          ⚠ SL la &lt; 2 trepte de grilă față de preț
+                                        </span>
+                                      )}
+                                      {bot.slNeedsUpdate && (
+                                        <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/50 text-amber-200 font-bold">
+                                          ⚠ SL de actualizat
+                                        </span>
+                                      )}
+                                    </>
+                                  )}
+                                </div>
+                              )}
+
+                              {/* Collapsible: Comparative 3-Tier SL Clarification Table */}
+                              {isRiskOpen && slc && (
+                                <div className="overflow-x-auto border border-zinc-800 rounded bg-black/70">
+                                  <table className="w-full text-left text-[10px] tabular-nums">
+                                    <thead className="bg-zinc-900/80 text-zinc-400">
+                                      <tr>
+                                        <th className="py-1 px-2">Tip SL</th>
+                                        <th className="py-1 px-2">Sursă</th>
+                                        <th className="py-1 px-2 text-right">% Marjă</th>
+                                        <th className="py-1 px-2 text-right">Preț Trigger</th>
+                                        <th className="py-1 px-2 text-right">Pierdere Est.</th>
+                                        <th className="py-1 px-2">Stare Sincronizare</th>
+                                        <th className="py-1 px-2 text-right">Actualizat</th>
+                                      </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-zinc-900">
+                                      {[slc.nativeOkx, slc.adaptiveTb5, slc.riskCalculated].map((tier) => (
+                                        <tr key={tier.kind} className="hover:bg-zinc-900/40" title={tier.note}>
+                                          <td className="py-1 px-2 font-bold text-white whitespace-nowrap">
+                                            {tier.label}
+                                          </td>
+                                          <td className="py-1 px-2 text-zinc-400">{tier.source}</td>
+                                          <td className="py-1 px-2 text-right text-rose-300 font-semibold">
+                                            {tier.slMarginPct !== null ? `-${tier.slMarginPct.toFixed(2)}%` : '—'}
+                                          </td>
+                                          <td className="py-1 px-2 text-right text-zinc-200">
+                                            {tier.triggerPx !== null
+                                              ? formatUsd(
+                                                  tier.triggerPx,
+                                                  computeAdaptivePriceDecimals(tier.triggerPx, bot.asset)
+                                                )
+                                              : '—'}
+                                          </td>
+                                          <td className="py-1 px-2 text-right text-rose-300">
+                                            {tier.estimatedLossUSD !== null
+                                              ? `-$${tier.estimatedLossUSD.toFixed(2)} USDC`
+                                              : '—'}
+                                          </td>
+                                          <td className="py-1 px-2">
+                                            <span className="px-1.5 py-0.5 rounded border border-zinc-700 bg-zinc-900 text-zinc-200 text-[9px] font-semibold">
+                                              {tier.syncStatusLabel}
+                                            </span>
+                                          </td>
+                                          <td className="py-1 px-2 text-right text-zinc-400 whitespace-nowrap">
+                                            {tier.updatedAt ? formatRoTime(tier.updatedAt) : '—'}
+                                          </td>
+                                        </tr>
+                                      ))}
+                                    </tbody>
+                                  </table>
+                                </div>
+                              )}
+                            </div>
+
+                            {/* SECTION D. DECISION HISTORY (CEM & IA-ASG) */}
+                            {(bot.capitalEfficiency || bot.inventoryAdvisory) && (() => {
+                              const ce = bot.capitalEfficiency;
+                              const liveCountdownMs = ce ? Math.max(0, ce.nextEvaluationAt - Date.now()) : null;
+                              const cemSnaps = Array.isArray(bot.cemSnapshots)
+                                ? [...bot.cemSnapshots].reverse()
+                                : [];
+                              const iaSnaps = Array.isArray(bot.iaAsgSnapshots)
+                                ? [...bot.iaAsgSnapshots].reverse()
+                                : [];
+                              return (
+                                <div className="border border-zinc-800 rounded bg-zinc-950/60 p-2.5 space-y-2">
+                                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/80 pb-1.5">
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      <span className="text-[10px] font-black uppercase tracking-wider text-zinc-200">
+                                        D. Decision History
+                                      </span>
+                                      {ce?.transitionLabel && (
+                                        <span
+                                          className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold ${
+                                            ce.transitionStatus === 'PENDING'
+                                              ? 'bg-amber-950/50 border-amber-700/60 text-amber-200'
+                                              : ce.transitionStatus === 'CONFIRMED'
+                                              ? 'bg-cyan-950/50 border-cyan-700/60 text-cyan-200'
+                                              : 'bg-zinc-900 border-zinc-700 text-zinc-300'
+                                          }`}
+                                        >
+                                          {ce.transitionLabel}
+                                        </span>
+                                      )}
+                                      {ce && ce.peerCount >= 2 && ce.peerRank !== null && (
+                                        <span className="text-[10px] text-zinc-400">
+                                          Portofoliu:{' '}
+                                          <strong className="text-cyan-300">
+                                            #{ce.peerRank}/{ce.peerCount} ({ce.peerComparison})
+                                          </strong>
+                                          {ce.portfolioAvgRoiPerDayPct !== null
+                                            ? ` · Medie ${ce.portfolioAvgRoiPerDayPct >= 0 ? '+' : ''}${ce.portfolioAvgRoiPerDayPct.toFixed(1)}%/zi`
+                                            : ''}
+                                        </span>
+                                      )}
+                                    </div>
+                                    <div className="flex items-center gap-2">
+                                      {liveCountdownMs !== null && (
+                                        <span className="text-[10px] text-zinc-400">
+                                          Reevaluare CEM:{' '}
+                                          <strong className="text-cyan-300">{formatCemCountdown(liveCountdownMs)}</strong>
+                                        </span>
+                                      )}
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setExpandedHistoryDetails((prev) => ({
+                                            ...prev,
+                                            [rowKey]: !prev[rowKey],
+                                          }))
+                                        }
+                                        className="px-2 py-0.5 rounded bg-black hover:bg-zinc-900 border border-zinc-800 text-zinc-300 text-[10px] font-semibold cursor-pointer inline-flex items-center gap-1 whitespace-nowrap"
+                                      >
+                                        {isHistoryOpen ? (
+                                          <ChevronDown className="w-3 h-3" />
+                                        ) : (
+                                          <ChevronRight className="w-3 h-3" />
+                                        )}
+                                        <span>
+                                          Playbook &amp; Istoric CEM ({cemSnaps.length}) / IA-ASG ({iaSnaps.length})
+                                        </span>
+                                      </button>
+                                    </div>
+                                  </div>
+
+                                  <div className="space-y-1 text-[10px]">
+                                    {ce && <div className="text-zinc-300">{ce.reason}</div>}
+                                    {bot.inventoryAdvisory && (
+                                      <div className="text-zinc-400">
+                                        IA-ASG: {bot.inventoryAdvisory.reason}
+                                      </div>
+                                    )}
+                                    {ce?.transitionReason &&
+                                      (ce.transitionStatus === 'PENDING' ||
+                                        ce.transitionStatus === 'CONFIRMED' ||
+                                        ce.transitionReason.startsWith('Confirmare resetată')) && (
+                                        <div className="text-zinc-400">
+                                          Histerezis CEM: {ce.transitionReason}
+                                        </div>
+                                      )}
+                                  </div>
+
+                                  {isHistoryOpen && (
+                                    <div className="space-y-2 pt-1">
+                                      {ce?.actionPlaybook && (
+                                        <div className="space-y-1.5 text-[10px]">
+                                          <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                                            <div className="bg-emerald-950/25 border border-emerald-800/40 rounded px-2 py-1.5 space-y-0.5">
+                                              <div className="flex items-center justify-between gap-2">
+                                                <span className="font-bold text-emerald-300">
+                                                  Plan A · Scenariul bun
+                                                </span>
+                                                <span className="text-[9px] text-emerald-200/80 font-semibold">
+                                                  {ce.actionPlaybook.stance}
+                                                </span>
+                                              </div>
+                                              <div className="text-zinc-200 leading-snug">
+                                                {ce.actionPlaybook.goodScenario}
+                                              </div>
+                                            </div>
+                                            <div className="bg-rose-950/25 border border-rose-800/40 rounded px-2 py-1.5 space-y-0.5">
+                                              <div className="font-bold text-rose-300">
+                                                Plan B · Când închizi manual
+                                              </div>
+                                              <div className="text-zinc-200 leading-snug">
+                                                {ce.actionPlaybook.badScenario}
+                                              </div>
+                                            </div>
+                                          </div>
+                                          {ce.actionPlaybook.recommendedVerdict && (
+                                            <div
+                                              className={`rounded border px-2.5 py-1.5 leading-snug ${
+                                                ce.recommendation === 'CONTINUE'
+                                                  ? 'bg-emerald-950/35 border-emerald-700/50 text-emerald-100'
+                                                  : ce.recommendation === 'REVIEW'
+                                                  ? 'bg-amber-950/35 border-amber-700/50 text-amber-100'
+                                                  : ce.recommendation === 'CLOSE CANDIDATE' ||
+                                                    ce.recommendation === 'EMERGENCY'
+                                                  ? 'bg-rose-950/40 border-rose-700/60 text-rose-100'
+                                                  : 'bg-zinc-900/80 border-zinc-700 text-zinc-200'
+                                              }`}
+                                            >
+                                              <span className="font-bold mr-1">Recomandare finală:</span>
+                                              <span>{ce.actionPlaybook.recommendedVerdict}</span>
+                                            </div>
+                                          )}
+                                        </div>
+                                      )}
+
+                                      {cemSnaps.length > 0 && (
+                                        <div>
+                                          <div className="text-[10px] text-zinc-400 font-bold mb-1">
+                                            Istoric CEM (ultimele {cemSnaps.length}/10 evaluări)
+                                          </div>
+                                          <div className="overflow-x-auto max-h-32 overflow-y-auto border border-zinc-800/80 rounded">
+                                            <table className="w-full text-left text-[10px] font-mono tabular-nums">
+                                              <thead className="bg-black/80 text-zinc-500 sticky top-0">
+                                                <tr>
+                                                  <th className="py-1 px-1.5">Ora</th>
+                                                  <th className="py-1 px-1.5">Stabilizată</th>
+                                                  <th className="py-1 px-1.5">Brut (Scor)</th>
+                                                  <th className="py-1 px-1.5 text-right">Net%</th>
+                                                  <th className="py-1 px-1.5 text-right">Arb/h</th>
+                                                  <th className="py-1 px-1.5">Grilă / Unpaired</th>
+                                                  <th className="py-1 px-1.5">Tranziție</th>
+                                                </tr>
+                                              </thead>
+                                              <tbody className="divide-y divide-zinc-900">
+                                                {cemSnaps.map((snap, idx) => (
+                                                  <tr
+                                                    key={`${snap.ts}-${idx}`}
+                                                    className="hover:bg-zinc-900/50"
+                                                    title={snap.transitionReason || snap.reason}
+                                                  >
+                                                    <td className="py-0.5 px-1.5 text-zinc-400 whitespace-nowrap">
+                                                      {formatRoTime(snap.ts)}
+                                                    </td>
+                                                    <td className="py-0.5 px-1.5 font-bold text-zinc-200 whitespace-nowrap">
+                                                      {snap.recommendation}
+                                                    </td>
+                                                    <td className="py-0.5 px-1.5 text-white whitespace-nowrap">
+                                                      {snap.rawRecommendation &&
+                                                      snap.rawRecommendation !== snap.recommendation ? (
+                                                        <span className="text-amber-300">
+                                                          {snap.rawRecommendation} ({snap.efficiencyScore ?? '—'})
+                                                        </span>
+                                                      ) : (
+                                                        <span>
+                                                          {snap.rawRecommendation ?? snap.recommendation} (
+                                                          {snap.efficiencyScore !== null ? snap.efficiencyScore : '—'})
+                                                        </span>
+                                                      )}
+                                                    </td>
+                                                    <td
+                                                      className={`py-0.5 px-1.5 text-right ${
+                                                        (snap.netRealizablePnlPct ?? 0) >= 0
+                                                          ? 'text-emerald-300'
+                                                          : 'text-rose-300'
+                                                      }`}
+                                                    >
+                                                      {snap.netRealizablePnlPct !== null
+                                                        ? `${snap.netRealizablePnlPct >= 0 ? '+' : ''}${snap.netRealizablePnlPct.toFixed(2)}%`
+                                                        : '—'}
+                                                    </td>
+                                                    <td className="py-0.5 px-1.5 text-right text-zinc-300">
+                                                      {snap.arbitragesPerHour !== null
+                                                        ? snap.arbitragesPerHour.toFixed(2)
+                                                        : '—'}
+                                                    </td>
+                                                    <td className="py-0.5 px-1.5 text-zinc-400 whitespace-nowrap">
+                                                      {snap.gridProductivityTrend} / {snap.unpairedTrend}
+                                                    </td>
+                                                    <td className="py-0.5 px-1.5 text-zinc-400 whitespace-nowrap">
+                                                      {snap.transitionLabel || '—'}
+                                                    </td>
+                                                  </tr>
+                                                ))}
+                                              </tbody>
+                                            </table>
+                                          </div>
+                                        </div>
+                                      )}
+
+                                      {iaSnaps.length > 0 && (
+                                        <div>
+                                          <div className="text-[10px] text-zinc-400 font-bold mb-1">
+                                            Audit IA-ASG (ultimele {iaSnaps.length} observații)
+                                          </div>
+                                          <div className="overflow-x-auto max-h-28 overflow-y-auto border border-zinc-800/80 rounded">
+                                            <table className="w-full text-left text-[10px] font-mono tabular-nums">
+                                              <thead className="bg-black/80 text-zinc-500 sticky top-0">
+                                                <tr>
+                                                  <th className="py-1 px-1.5">Ora</th>
+                                                  <th className="py-1 px-1.5">Acțiune</th>
+                                                  <th className="py-1 px-1.5 text-right">IPI</th>
+                                                  <th className="py-1 px-1.5 text-right">Sat.%</th>
+                                                  <th className="py-1 px-1.5 text-right">PnL%</th>
+                                                  <th className="py-1 px-1.5">Mod</th>
+                                                </tr>
+                                              </thead>
+                                              <tbody className="divide-y divide-zinc-900">
+                                                {iaSnaps.map((snap, idx) => (
+                                                  <tr key={`${snap.ts}-${idx}`} className="hover:bg-zinc-900/50">
+                                                    <td className="py-0.5 px-1.5 text-zinc-400 whitespace-nowrap">
+                                                      {formatRoTime(snap.ts)}
+                                                    </td>
+                                                    <td className="py-0.5 px-1.5 text-zinc-200 whitespace-nowrap">
+                                                      {snap.action}
+                                                    </td>
+                                                    <td className="py-0.5 px-1.5 text-right text-white">
+                                                      {snap.ipi}/100
+                                                    </td>
+                                                    <td className="py-0.5 px-1.5 text-right text-zinc-300">
+                                                      {snap.inventorySaturationPct !== null
+                                                        ? `${snap.inventorySaturationPct}%`
+                                                        : 'DATA_UNAVAILABLE'}
+                                                    </td>
+                                                    <td
+                                                      className={`py-0.5 px-1.5 text-right ${
+                                                        snap.totalPnlPct >= 0 ? 'text-emerald-300' : 'text-rose-300'
+                                                      }`}
+                                                    >
+                                                      {snap.totalPnlPct >= 0 ? '+' : ''}
+                                                      {snap.totalPnlPct.toFixed(2)}%
+                                                    </td>
+                                                    <td className="py-0.5 px-1.5 text-zinc-400 whitespace-nowrap">
+                                                      {snap.estimationMode}
+                                                    </td>
+                                                  </tr>
+                                                ))}
+                                              </tbody>
+                                            </table>
+                                          </div>
+                                        </div>
+                                      )}
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })()}
+                          </td>
+                        </tr>
+                      );
+                    })()}
+                  </React.Fragment>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </section>
+  );
+};

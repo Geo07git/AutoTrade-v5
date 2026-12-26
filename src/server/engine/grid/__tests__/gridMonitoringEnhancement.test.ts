@@ -1253,7 +1253,7 @@ test('R7, R8 & R9 (P3 & P6): 100-item filled window sets isTruncated, uses arbit
   eq(winArb5.measuredExecutions, 6, 'rising arbitrageNum (50->56) measured accurately despite 100-item filled cap');
 
   // 9: Verify UI exposes TRUNCATED indicator & P6 semantic negative colors
-  const uiPath = path.join(process.cwd(), 'src', 'components', 'BtcXPerpSignalsPanel.tsx');
+  const uiPath = path.join(process.cwd(), 'src', 'components', 'XPerpActiveBotsSupervisionPanel.tsx');
   const uiSrc = fs.readFileSync(uiPath, 'utf8');
   ok(uiSrc.includes('gp?.isTruncated') && uiSrc.includes('TRUNCATED'), 'UI renders explicit TRUNCATED badge when gp.isTruncated is true');
   ok(uiSrc.includes("er.netGridProfitUSD < 0") && uiSrc.includes("er.recoveryRatioPct < 0"), 'UI handles negative Net Grid Profit and negative Recovery Ratio colors in red');

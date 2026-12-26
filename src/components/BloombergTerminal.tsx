@@ -13,6 +13,7 @@ import {
   GridCandidateAnalysis,
   GridSpacingType,
   ExchangePlatformId,
+  XPerpAssetKey,
 } from '../shared/types';
 import { buildExternalNativeSymbolFromXPerpParams } from '../shared/xPerpFormat';
 import {
@@ -56,6 +57,7 @@ import { HistoricalGridResearchPanel, ApplyToGridParams } from './HistoricalGrid
 import { DeepSeekAgentPanel } from './DeepSeekAgentPanel';
 import { DeepSeekApiKeyCard } from './DeepSeekApiKeyCard';
 import { BtcXPerpSignalsPanel } from './BtcXPerpSignalsPanel';
+import { XPerpActiveBotsSupervisionPanel } from './XPerpActiveBotsSupervisionPanel';
 
 interface BloombergTerminalProps {
   status: BotStatusResponse | null;
@@ -157,6 +159,10 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
     | 'RESEARCH'
     | 'AI_AGENT'
   >('BTC_SIGNALS');
+  const [selectedXPerpAsset, setSelectedXPerpAsset] = useState<XPerpAssetKey>('BTC');
+  const [xperpSupervisionRefreshNonce, setXperpSupervisionRefreshNonce] = useState<number>(0);
+  const [xperpPanelRefreshNonce, setXperpPanelRefreshNonce] = useState<number>(0);
+  const [openXPerpSettingsNonce, setOpenXPerpSettingsNonce] = useState<number>(0);
   const [mobileDashView, setMobileDashView] = useState<'BOTS' | 'LAUNCH'>('BOTS');
   const [showFeeCalculatorModal, setShowFeeCalculatorModal] = useState<boolean>(false);
 
@@ -2050,6 +2056,32 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
       {/* 4. MAIN WORKSPACE CONTENT                                           */}
       {/* =================================================================== */}
       <main className="flex-1 min-h-0 p-2 pb-20 lg:pb-4 overflow-y-auto overflow-x-hidden bg-black terminal-scrollbar">
+        {/* ================================================================= */}
+        {/* SUPRAVEGHERE BOȚI ACTIVI OKX — SUS SUB ANTET & TABURI PRINCIPALE   */}
+        {/* Vizibil în tabul BTC/ETH/ZEC/... și în tabul [1:OKX NATIVE] (grid) */}
+        {/* ================================================================= */}
+        {(activeTab === 'BTC_SIGNALS' || activeTab === 'NATIVE_GRID') && (
+          <div className="mb-3">
+            <XPerpActiveBotsSupervisionPanel
+              controlToken={controlToken}
+              selectedAsset={selectedXPerpAsset}
+              onSelectAsset={setSelectedXPerpAsset}
+              onNotify={(banner) => setLocalBanner(banner)}
+              onRefreshParent={onRefresh}
+              onOpenSettings={() => {
+                setActiveTab('BTC_SIGNALS');
+                setOpenXPerpSettingsNonce((n) => n + 1);
+              }}
+              refreshSignal={xperpSupervisionRefreshNonce}
+              onMutated={() => setXperpPanelRefreshNonce((n) => n + 1)}
+              btcSummary={status?.btcSignals}
+              ethSummary={status?.ethSignals}
+              zecSummary={status?.zecSignals}
+              topMoverSummary={status?.topMoverSignals}
+            />
+          </div>
+        )}
+
         {/* ================================================================= */}
         {/* TAB 1: SETĂRI BOT & BOȚI ACTIVI PE TOATĂ ÎNĂLȚIMEA                */}
         {/* ================================================================= */}
@@ -4180,6 +4212,11 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
             controlToken={controlToken}
             onNotify={(banner) => setLocalBanner(banner)}
             onRefreshParent={onRefresh}
+            selectedAsset={selectedXPerpAsset}
+            onSelectAsset={setSelectedXPerpAsset}
+            refreshSignal={xperpPanelRefreshNonce}
+            onBotsMutated={() => setXperpSupervisionRefreshNonce((n) => n + 1)}
+            openSettingsSignal={openXPerpSettingsNonce}
             onSendToBuilder={(params) => {
               setExternalNativeSymbol(buildExternalNativeSymbolFromXPerpParams(params));
               setActiveTab('NATIVE_GRID');
