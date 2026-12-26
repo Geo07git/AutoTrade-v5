@@ -39,6 +39,7 @@ interface OKXNativeGridPanelProps {
   feeTierInfo?: OKXFeeTierInfo;
   freeBalanceUSDT: number;
   controlToken: string;
+  nextScanInSec?: number;
   onRefresh: () => void;
   onNotify: (banner: { type: 'success' | 'error' | 'info'; text: string }) => void;
   onInspectLadder?: (botId: string) => void;
@@ -67,6 +68,7 @@ export const OKXNativeGridPanel: React.FC<OKXNativeGridPanelProps> = ({
   feeTierInfo,
   freeBalanceUSDT,
   controlToken,
+  nextScanInSec,
   onRefresh,
   onNotify,
   onInspectLadder,
@@ -1164,9 +1166,14 @@ export const OKXNativeGridPanel: React.FC<OKXNativeGridPanelProps> = ({
                   ? 'bg-cyan-400 text-black border-cyan-200 shadow-[0_0_12px_rgba(34,211,238,0.45)]'
                   : 'bg-zinc-900 text-zinc-300 border-zinc-700 hover:border-cyan-500/50'
               }`}
+              title="Comută Autopilotul Unificat din [1:OKX NATIVE & AUTO-LIMIT GRID] (Ramura 1: Ordine Limit)"
             >
-              <Zap className="w-3.5 h-3.5" />
-              <span>{apEnabled ? 'AUTOPILOT NATIV: ON' : 'AUTOPILOT NATIV: OFF'}</span>
+              <Zap className="w-3.5 h-3.5 shrink-0" />
+              <span className="tabular-nums">
+                {apEnabled
+                  ? `AUTO: ON (${typeof nextScanInSec === 'number' ? `${nextScanInSec}s | ` : ''}≥${effectiveMinScore}p)`
+                  : `AUTO: OFF${typeof nextScanInSec === 'number' ? ` (${nextScanInSec}s)` : ''}`}
+              </span>
             </button>
           </div>
         </div>

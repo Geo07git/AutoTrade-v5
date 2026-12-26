@@ -47,6 +47,8 @@ import {
   BrainCircuit,
   Bell,
   BellOff,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
 import { RepoUpdateBadge } from './RepoUpdateBadge';
 import { formatPrice, formatTimeLocal, formatDateTimeLocal } from '../shared/formatters';
@@ -165,6 +167,19 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
   const [openXPerpSettingsNonce, setOpenXPerpSettingsNonce] = useState<number>(0);
   const [mobileDashView, setMobileDashView] = useState<'BOTS' | 'LAUNCH'>('BOTS');
   const [showFeeCalculatorModal, setShowFeeCalculatorModal] = useState<boolean>(false);
+  const [showEquityDetails, setShowEquityDetails] = useState<boolean>(false);
+  const equityDropdownRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!showEquityDetails) return;
+    const handleClickOutside = (e: MouseEvent) => {
+      if (equityDropdownRef.current && !equityDropdownRef.current.contains(e.target as Node)) {
+        setShowEquityDetails(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, [showEquityDetails]);
 
   const profile = status?.profileConfig;
   const gridBots: GridBotInstance[] = status?.gridBots || [];
@@ -1487,274 +1502,215 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
       {/* =================================================================== */}
       {/* 1. TOP BLOOMBERG HEADER — 100% NEUTRAL FUTURES GRID                 */}
       {/* =================================================================== */}
-      <header className="bg-zinc-950 border-b border-amber-500/40 px-2.5 sm:px-3 py-1.5 flex flex-col lg:flex-row lg:flex-wrap lg:items-center lg:justify-between gap-2 shrink-0 overflow-hidden">
-        <div className="flex items-center justify-between lg:justify-start gap-1.5 sm:gap-2.5 flex-wrap">
-          <div className="flex items-center space-x-1.5 bg-amber-500 text-black px-2 sm:px-2.5 py-1 rounded font-black text-[11px] sm:text-xs tracking-wider shadow-[0_0_12px_rgba(245,158,11,0.4)]">
-            <Layers className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
-            <span className="truncate">TB5 // GRID</span>
+      <header className="bg-zinc-950 border-b border-amber-500/40 px-2.5 sm:px-3 py-1.5 space-y-1.5 shrink-0 relative z-40">
+        {/* RÂND 1: Titlu principal mare + Badge Update (doar când există update/restart/eroare git) */}
+        <div className="flex items-center justify-center relative min-h-[28px]">
+          <div className="inline-flex items-center space-x-2 bg-amber-500 text-black px-3.5 sm:px-4 py-1 rounded font-black text-sm sm:text-base tracking-[0.16em] shadow-[0_0_14px_rgba(245,158,11,0.4)]">
+            <Layers className="w-4 h-4 sm:w-4.5 sm:h-4.5 shrink-0" />
+            <span className="whitespace-nowrap">TB5 // GRID</span>
           </div>
 
-          {/* LIVE HEARTBEAT & NETWORK TELEMETRY CAPSULE */}
+          <div className="sm:absolute sm:right-0 ml-2">
+            <RepoUpdateBadge
+              controlToken={controlToken}
+              inline
+              onlyWhenActionable
+              onNotify={(type, text) => setLocalBanner({ type, text })}
+              onRefresh={() => onRefresh()}
+            />
+          </div>
+        </div>
+
+        {/* RÂND 2: 3 blocuri simetrice și egale — LIVE & Ceas · EQUITY OKX (extensibil) · STOP URGENȚĂ */}
+        <div className="grid grid-cols-3 gap-1.5 sm:gap-2.5 items-stretch">
+          {/* 1. LIVE & CEAS */}
           <div
-            className={`flex items-center space-x-1.5 sm:space-x-2 px-2 py-1 rounded border text-[10px] sm:text-[11px] transition-all duration-300 ${
+            className={`min-h-[42px] sm:min-h-[46px] px-2 sm:px-3 py-1 rounded border flex flex-col items-center justify-center text-center transition-all duration-300 ${
               !isStreamAlive
                 ? 'bg-rose-950/90 border-rose-500 text-rose-200 animate-pulse'
                 : rxFlash
-                ? 'bg-emerald-950/80 border-emerald-400 text-emerald-200 shadow-[0_0_12px_rgba(16,185,129,0.45)]'
+                ? 'bg-emerald-950/80 border-emerald-400 text-emerald-200 shadow-[0_0_10px_rgba(16,185,129,0.35)]'
                 : 'bg-black border-emerald-500/40 text-zinc-200'
             }`}
             title="Telemetrie în timp real: conexiune backend, pachete RX, latență și ceas live"
           >
-            {/* Blinking Radar LED */}
-            <span className="relative flex h-2 w-2 sm:h-2.5 sm:w-2.5">
-              <span
-                className={`animate-ping absolute inline-flex h-full w-full rounded-full opacity-75 ${
-                  !isStreamAlive
-                    ? 'bg-rose-400'
-                    : rxFlash
-                    ? 'bg-cyan-300'
-                    : 'bg-emerald-400'
-                }`}
-              />
-              <span
-                className={`relative inline-flex rounded-full h-2 w-2 sm:h-2.5 sm:w-2.5 ${
-                  !isStreamAlive
-                    ? 'bg-rose-500'
-                    : rxFlash
-                    ? 'bg-cyan-400'
-                    : 'bg-emerald-500'
-                }`}
-              />
-            </span>
-
-            <span className="font-black tracking-wide text-emerald-400">
-              {!isStreamAlive ? 'RECONECTARE...' : 'LIVE'}
-            </span>
-
-            <span className="text-zinc-500 hidden sm:inline">|</span>
-
-            <span
-              className={`font-bold px-1 rounded transition-colors hidden sm:inline ${
-                rxFlash ? 'bg-cyan-500/30 text-cyan-200' : 'text-cyan-400'
-              }`}
-            >
-              RX #{tickCount}
-            </span>
-
-            <span className="text-zinc-400 tabular-nums">{pingMs}ms</span>
-
-            <span className="text-zinc-500 hidden md:inline">|</span>
-
-            <span className="text-amber-300 font-bold tabular-nums hidden md:inline">{liveClockStr}</span>
+            <div className="flex items-center justify-center gap-1.5 text-[10px] sm:text-xs font-black leading-none">
+              <span className="relative flex h-2 w-2 shrink-0">
+                <span
+                  className={`animate-ping absolute inline-flex h-full w-full rounded-full opacity-75 ${
+                    !isStreamAlive
+                      ? 'bg-rose-400'
+                      : rxFlash
+                      ? 'bg-cyan-300'
+                      : 'bg-emerald-400'
+                  }`}
+                />
+                <span
+                  className={`relative inline-flex rounded-full h-2 w-2 ${
+                    !isStreamAlive
+                      ? 'bg-rose-500'
+                      : rxFlash
+                      ? 'bg-cyan-400'
+                      : 'bg-emerald-500'
+                  }`}
+                />
+              </span>
+              <span className="text-emerald-400 tracking-wide">
+                {!isStreamAlive ? 'RECONECT.' : 'LIVE'}
+              </span>
+              <span className="text-zinc-400 font-semibold tabular-nums hidden sm:inline">
+                {pingMs}ms
+              </span>
+            </div>
+            <div className="mt-1 flex items-center justify-center gap-1.5 text-[10px] sm:text-[11px] font-bold tabular-nums leading-none">
+              <span className="text-amber-300">{liveClockStr}</span>
+              <span className="text-cyan-400 hidden sm:inline">· RX #{tickCount}</span>
+            </div>
           </div>
 
-          {/* Execution Mode Switcher: PAPER vs LIVE */}
-          <div className="flex items-center bg-black border border-amber-500/40 rounded p-0.5 text-[11px] sm:text-xs">
+          {/* 2. EQUITY OKX (KPY UNIFICAT EXPANDABIL PENTRU TOATE DATELE DE CONT) */}
+          <div ref={equityDropdownRef} className="relative flex">
             <button
-              onClick={() => onSwitchMode('PAPER')}
-              className={`px-2 py-0.5 rounded font-bold cursor-pointer transition-colors ${
-                execMode === 'PAPER'
-                  ? 'bg-emerald-500 text-black'
-                  : 'text-zinc-400 hover:text-white'
+              type="button"
+              onClick={() => setShowEquityDetails((prev) => !prev)}
+              aria-expanded={showEquityDetails}
+              className={`w-full min-h-[42px] sm:min-h-[46px] bg-black border px-2 sm:px-3 py-1 rounded flex flex-col items-center justify-center text-center cursor-pointer transition-colors ${
+                showEquityDetails
+                  ? 'border-amber-400 bg-zinc-900/90'
+                  : rxFlash
+                  ? 'border-emerald-500/60 hover:border-amber-500/70'
+                  : 'border-zinc-800 hover:border-amber-500/60'
               }`}
+              title="Click pentru a extinde Equity, Disponibil, Blocat, Profit Realizat și PnL Net Cont"
             >
-              PAPER
+              <span className="text-zinc-400 text-[9px] sm:text-[10px] font-bold inline-flex items-center gap-1 leading-none">
+                <span className="truncate">{execMode === 'LIVE' ? 'EQUITY OKX' : 'EQUITY TOTAL'}</span>
+                {showEquityDetails ? (
+                  <ChevronUp className="w-3 h-3 text-amber-400 shrink-0" />
+                ) : (
+                  <ChevronDown className="w-3 h-3 text-amber-400 shrink-0" />
+                )}
+              </span>
+              <span className="mt-1 font-black text-white tabular-nums text-xs sm:text-sm leading-none">
+                ${equity.toFixed(2)}
+              </span>
             </button>
-            <button
-              onClick={() => onSwitchMode('LIVE')}
-              className={`px-2 py-0.5 rounded font-bold cursor-pointer transition-colors ${
-                execMode === 'LIVE'
-                  ? 'bg-rose-600 text-white animate-pulse'
-                  : 'text-zinc-400 hover:text-white'
-              }`}
-            >
-              LIVE OKX
-            </button>
-          </div>
 
-          {/* Quick Unified Autopilot Switch in Top Bar with Live Countdown */}
-          <button
-            type="button"
-            onClick={() => handleSaveAutopilot(!Boolean(nativeGridAutopilot?.enabled ?? apEnabled))}
-            disabled={isSavingAutopilot}
-            className={`px-2 sm:px-2.5 py-1 rounded text-[11px] sm:text-xs font-black flex items-center space-x-1 cursor-pointer border transition-all ${
-              Boolean(nativeGridAutopilot?.enabled ?? apEnabled)
-                ? 'bg-cyan-500 text-black border-cyan-300 shadow-[0_0_12px_rgba(6,182,212,0.5)]'
-                : 'bg-zinc-900 text-zinc-300 border-zinc-700 hover:border-cyan-500/50'
-            }`}
-            title="Comută Autopilotul Unificat din [1:OKX NATIVE & AUTO-LIMIT GRID] (Ramura 1: Ordine Limit)"
-          >
-            <Zap className="w-3.5 h-3.5 shrink-0" />
-            <span className="tabular-nums truncate">
-              {Boolean(nativeGridAutopilot?.enabled ?? apEnabled)
-                ? `AUTO: ON (${nextScanInSec}s | ≥${nativeGridAutopilot?.minSuitabilityScore || apMinScore}p)`
-                : `AUTO: OFF (${nextScanInSec}s)`}
-            </span>
-          </button>
-        </div>
+            {showEquityDetails && (
+              <div className="fixed inset-x-2.5 top-[102px] sm:inset-x-auto sm:absolute sm:top-full sm:left-1/2 sm:-translate-x-1/2 sm:mt-1.5 sm:w-[370px] z-50 bg-zinc-950 border border-amber-500/60 rounded-md p-3 shadow-[0_12px_36px_rgba(0,0,0,0.9)] space-y-2 text-xs">
+                <div className="flex items-center justify-between border-b border-zinc-800 pb-1.5">
+                  <span className="text-[11px] font-black text-amber-400 uppercase tracking-wide">
+                    Sumar Cont {execMode === 'LIVE' ? 'OKX EEA' : 'PAPER'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowEquityDetails(false)}
+                    className="text-[10px] text-zinc-400 hover:text-white px-1.5 py-0.5 rounded bg-zinc-900 cursor-pointer"
+                  >
+                    Închide ✕
+                  </button>
+                </div>
 
-        {/* Accounting KPI Bar */}
-        <div className="grid grid-cols-3 sm:flex sm:flex-wrap items-center gap-1.5 sm:gap-2 text-xs">
-          <div
-            className={`bg-black border px-2 py-1 rounded transition-colors duration-300 ${
-              rxFlash ? 'border-emerald-500/60' : 'border-zinc-800'
-            }`}
-            title="Equity total din contul OKX (totalEq = Cash Portofel + PnL Nerealizat)"
-          >
-            <span className="text-zinc-500 text-[9px] sm:text-[10px] block truncate">
-              {execMode === 'LIVE' ? 'EQUITY OKX' : 'EQUITY TOTAL'}
-            </span>
-            <span className="font-bold text-white tabular-nums text-[11px] sm:text-xs">
-              ${equity.toFixed(2)}
-            </span>
-            {execMode === 'LIVE' && (
-              <span className="text-[9px] text-zinc-400 block tabular-nums truncate">
-                Cash: ${walletBalance.toFixed(2)}
-              </span>
+                <div className="grid grid-cols-2 gap-2">
+                  <div className="bg-black border border-zinc-800 rounded p-2">
+                    <span className="text-zinc-500 text-[10px] block">
+                      {execMode === 'LIVE' ? 'EQUITY OKX' : 'EQUITY TOTAL'}
+                    </span>
+                    <span className="font-bold text-white tabular-nums text-xs">
+                      ${equity.toFixed(2)}
+                    </span>
+                    {execMode === 'LIVE' && (
+                      <span className="text-[10px] text-zinc-400 block tabular-nums">
+                        Cash: ${walletBalance.toFixed(2)}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="bg-black border border-zinc-800 rounded p-2">
+                    <span className="text-zinc-500 text-[10px] block">
+                      {execMode === 'LIVE' ? 'DISPONIBIL OKX' : 'MARJĂ LIBERĂ'}
+                    </span>
+                    <span className="font-bold text-emerald-400 tabular-nums text-xs">
+                      ${freeBalance.toFixed(2)}
+                    </span>
+                    {execMode === 'LIVE' && (
+                      <span className="text-[10px] text-zinc-400 block tabular-nums">
+                        Nealocat: ${unallocatedBalance.toFixed(2)}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="bg-black border border-zinc-800 rounded p-2">
+                    <span className="text-zinc-500 text-[10px] block">
+                      {execMode === 'LIVE' ? 'BLOCAT OKX / BUGET' : 'ÎN GRILE'}
+                    </span>
+                    <span className="font-bold text-amber-400 tabular-nums text-xs">
+                      {execMode === 'LIVE'
+                        ? `$${exchangeFrozenMargin.toFixed(2)} / $${marginInvested.toFixed(2)}`
+                        : `$${marginInvested.toFixed(2)}`}
+                    </span>
+                    {execMode === 'LIVE' && (
+                      <span className="text-[10px] text-zinc-400 block tabular-nums">
+                        În ordine OKX / Alocat
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="bg-black border border-zinc-800 rounded p-2">
+                    <span className="text-zinc-500 text-[10px] block">PNL NET CONT</span>
+                    <span
+                      className={`font-bold tabular-nums text-xs ${
+                        totalProfit >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                      }`}
+                    >
+                      {totalProfit >= 0 ? '+' : ''}${totalProfit.toFixed(2)}
+                    </span>
+                    <span className="text-[10px] text-zinc-400 block tabular-nums">
+                      UPL: {unrealizedPnL >= 0 ? '+' : ''}${unrealizedPnL.toFixed(2)}
+                    </span>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowEquityDetails(false);
+                    setShowFeeCalculatorModal(true);
+                  }}
+                  className="w-full text-left bg-black border border-zinc-800 hover:border-amber-500/60 rounded p-2 flex items-center justify-between gap-2 cursor-pointer transition-colors"
+                >
+                  <div>
+                    <span className="text-zinc-500 text-[10px] block">
+                      PROFIT REALIZAT • {feeTierInfo?.level || 'Lv1'}
+                    </span>
+                    <span
+                      className={`font-bold tabular-nums text-xs ${
+                        gridProfitTotal >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                      }`}
+                    >
+                      {gridProfitTotal >= 0 ? '+' : ''}${gridProfitTotal.toFixed(2)} ({completedArbitragesTotal})
+                    </span>
+                  </div>
+                  <div className="text-right">
+                    <span className="text-[10px] text-amber-300 block tabular-nums">
+                      Fee OKX: -${totalFees.toFixed(Math.abs(totalFees) > 0 && Math.abs(totalFees) < 0.01 ? 4 : 2)}
+                    </span>
+                    <span className="text-[9px] text-zinc-400 block tabular-nums">
+                      {feeTierInfo?.totalVolumeUSDT && feeTierInfo.totalVolumeUSDT > 0
+                        ? `Vol $${feeTierInfo.totalVolumeUSDT.toFixed(0)} · Calculator →`
+                        : `${feeTierInfo?.makerFeePct ?? 0.02}%/${feeTierInfo?.takerFeePct ?? 0.05}% · Calculator →`}
+                    </span>
+                  </div>
+                </button>
+              </div>
             )}
           </div>
-          <div
-            className="bg-black border border-zinc-800 px-2 py-1 rounded"
-            title="Balanța disponibilă pe OKX (availBal după scăderea ordinelor active) și bugetul nealocat boților"
-          >
-            <span className="text-zinc-500 text-[9px] sm:text-[10px] block truncate">
-              {execMode === 'LIVE' ? 'DISPONIBIL OKX' : 'MARJĂ LIBERĂ'}
-            </span>
-            <span className="font-bold text-emerald-400 tabular-nums text-[11px] sm:text-xs">
-              ${freeBalance.toFixed(2)}
-            </span>
-            {execMode === 'LIVE' && (
-              <span className="text-[9px] text-zinc-400 block tabular-nums truncate">
-                Nealocat: ${unallocatedBalance.toFixed(2)}
-              </span>
-            )}
-          </div>
-          <div
-            className="bg-black border border-zinc-800 px-2 py-1 rounded"
-            title="Marja înghețată efectiv pe OKX vs. bugetul total alocat tuturor boților activi (BTC / ETH / ZEC / TOP 24H + AUTO-LIMIT)"
-          >
-            <span className="text-zinc-500 text-[9px] sm:text-[10px] block truncate">
-              {execMode === 'LIVE' ? 'BLOCAT OKX / BUGET' : 'ÎN GRILE'}
-            </span>
-            <span className="font-bold text-amber-400 tabular-nums text-[11px] sm:text-xs">
-              {execMode === 'LIVE'
-                ? `$${exchangeFrozenMargin.toFixed(2)} / $${marginInvested.toFixed(2)}`
-                : `$${marginInvested.toFixed(2)}`}
-            </span>
-            {execMode === 'LIVE' && (
-              <span className="text-[9px] text-zinc-400 block tabular-nums truncate">
-                În ordine OKX / Alocat
-              </span>
-            )}
-          </div>
-          <div
-            onClick={() => setShowFeeCalculatorModal(true)}
-            className="bg-black border border-zinc-800 hover:border-amber-500/60 px-2 py-1 rounded cursor-pointer transition-colors"
-            title="Profit realizat și comisioane OKX din toate execuțiile (FUTURES, SWAP, SPOT · inclusiv boții BTC/ETH/ZEC/TOP 24H și AUTO-LIMIT). Click pentru calculator."
-          >
-            <span className="text-zinc-500 text-[9px] sm:text-[10px] block truncate">
-              PROFIT REALIZAT • {feeTierInfo?.level || 'Lv1'}
-            </span>
-            <span
-              className={`font-bold tabular-nums text-[11px] sm:text-xs ${
-                gridProfitTotal >= 0 ? 'text-emerald-400' : 'text-rose-400'
-              }`}
-            >
-              {gridProfitTotal >= 0 ? '+' : ''}${gridProfitTotal.toFixed(2)} ({completedArbitragesTotal})
-            </span>
-            <span className="text-[9px] text-amber-300 hover:text-amber-200 block tabular-nums truncate">
-              Fee OKX Live: -${totalFees.toFixed(Math.abs(totalFees) > 0 && Math.abs(totalFees) < 0.01 ? 4 : 2)}
-              {feeTierInfo?.totalVolumeUSDT && feeTierInfo.totalVolumeUSDT > 0
-                ? ` (Vol $${feeTierInfo.totalVolumeUSDT.toFixed(0)})`
-                : ` (${feeTierInfo?.makerFeePct ?? 0.02}%/${feeTierInfo?.takerFeePct ?? 0.05}%)`}
-            </span>
-          </div>
-          <div
-            className="bg-black border border-zinc-800 px-2 py-1 rounded"
-            title="PnL Net Cont = Profit Realizat OKX (toate execuțiile) - Comisioane OKX + UPL (inclusiv poziții deschise BTC/ETH/ZEC/TOP 24H și AUTO-LIMIT)"
-          >
-            <span className="text-zinc-500 text-[9px] sm:text-[10px] block truncate">PNL NET CONT</span>
-            <span
-              className={`font-bold tabular-nums text-[11px] sm:text-xs ${
-                totalProfit >= 0 ? 'text-emerald-400' : 'text-rose-400'
-              }`}
-            >
-              {totalProfit >= 0 ? '+' : ''}${totalProfit.toFixed(2)}
-            </span>
-            <span className="text-[9px] text-zinc-400 block tabular-nums truncate">
-              UPL: {unrealizedPnL >= 0 ? '+' : ''}${unrealizedPnL.toFixed(2)}
-            </span>
-          </div>
 
-          <button
-            type="button"
-            disabled={isTogglingTelegram}
-            onClick={handleToggleTelegramClick}
-            className={`px-2 sm:px-2.5 py-1.5 rounded font-bold text-[10px] sm:text-xs flex items-center justify-center space-x-1 cursor-pointer border transition-colors ${
-              telegramNotificationsEnabled
-                ? 'bg-emerald-950/70 border-emerald-500/60 text-emerald-300 hover:bg-emerald-900/70'
-                : 'bg-zinc-900 border-rose-500/50 text-rose-300 hover:bg-rose-950/50'
-            }`}
-            title={
-              telegramConfigured
-                ? telegramNotificationsEnabled
-                  ? 'Mesaje Telegram PORNITE (ON). Click pentru a le opri.'
-                  : 'Mesaje Telegram OPRITE (OFF). Click pentru a le porni.'
-                : telegramNotificationsEnabled
-                ? 'Mesaje Telegram: ON (bot neconfigurat în Tab 6). Click pentru OFF.'
-                : 'Mesaje Telegram: OFF. Click pentru ON.'
-            }
-          >
-            {telegramNotificationsEnabled ? (
-              <Bell className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-            ) : (
-              <BellOff className="w-3.5 h-3.5 text-rose-400 shrink-0" />
-            )}
-            <span className="truncate font-mono">
-              {isTogglingTelegram ? 'TG...' : telegramNotificationsEnabled ? 'TG: ON' : 'TG: OFF'}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setShowTokenModal(true)}
-            className="px-2 sm:px-2.5 py-1.5 rounded font-bold text-[10px] sm:text-xs flex items-center justify-center space-x-1 cursor-pointer border bg-zinc-900 border-amber-500/40 text-amber-300 hover:bg-zinc-800 transition-colors"
-            title="Configurează sau verifică Bot Control Token"
-          >
-            <Key className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-            <span className="hidden sm:inline">TOKEN:</span>
-            <span className="text-emerald-400 font-mono text-[9px] sm:text-[10px]">
-              {controlToken ? 'CONECTAT' : 'LIPSEȘTE'}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            disabled={isRestartingServer}
-            onClick={() => setShowRestartConfirm(true)}
-            className={`px-2 sm:px-2.5 py-1.5 rounded font-bold text-[10px] sm:text-xs flex items-center justify-center space-x-1 cursor-pointer border transition-colors ${
-              isRestartingServer
-                ? 'bg-cyan-500/20 text-cyan-200 border-cyan-400'
-                : 'bg-zinc-900 text-cyan-300 border-cyan-500/40 hover:bg-zinc-800'
-            }`}
-            title="Repornește serverul TB5 (rulează scripts/restart-app.ps1 pe Windows și verifică /api/health)"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${isRestartingServer ? 'animate-spin' : ''}`} />
-            <span className="truncate">{isRestartingServer ? 'REPORNIRE...' : 'RESTART SERVER'}</span>
-          </button>
-
-          {/* Repo update badge: check runs on the server every 5 min; one click pulls + lints + restarts */}
-          <RepoUpdateBadge
-            controlToken={controlToken}
-            inline
-            onNotify={(type, text) => setLocalBanner({ type, text })}
-            onRefresh={() => onRefresh()}
-          />
-
+          {/* 3. STOP URGENȚĂ */}
           <button
             type="button"
             onClick={() => setShowKillSwitchConfirm(true)}
-            className={`px-2 sm:px-3 py-1.5 rounded font-bold text-[10px] sm:text-xs flex items-center justify-center space-x-1 cursor-pointer border transition-all ${
+            className={`min-h-[42px] sm:min-h-[46px] px-2 sm:px-3 py-1 rounded font-black text-[10px] sm:text-xs flex items-center justify-center gap-1.5 cursor-pointer border transition-all ${
               isKillSwitch
                 ? 'bg-rose-600 text-white border-rose-400 animate-pulse'
                 : 'bg-zinc-900 text-rose-400 border-rose-500/50 hover:bg-rose-950'
@@ -1765,7 +1721,7 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
                 : 'Oprire de urgență cu confirmare: închide toți boții și pozițiile active'
             }
           >
-            <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
+            <ShieldAlert className="w-4 h-4 shrink-0" />
             <span className="truncate">{isKillSwitch ? 'KILL ACTIV' : 'STOP URGENȚĂ'}</span>
           </button>
         </div>
@@ -3850,6 +3806,110 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
         {/* ================================================================= */}
         {activeTab === 'API' && (
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            {/* CONTROALE SISTEM & EXECUȚIE TB5 (Mutate din antet în Tab OKX API) */}
+            <div className="lg:col-span-2 bg-zinc-950 border border-amber-500/40 rounded p-3 flex flex-wrap items-center justify-between gap-2.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-[11px] font-black text-amber-400 uppercase tracking-wider mr-1">
+                  Control Sistem &amp; Execuție:
+                </span>
+
+                {/* Execution Mode Switcher: PAPER vs LIVE */}
+                <div className="flex items-center bg-black border border-amber-500/40 rounded p-0.5 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => onSwitchMode('PAPER')}
+                    className={`px-2.5 py-1 rounded font-bold cursor-pointer transition-colors ${
+                      execMode === 'PAPER'
+                        ? 'bg-emerald-500 text-black'
+                        : 'text-zinc-400 hover:text-white'
+                    }`}
+                  >
+                    PAPER
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onSwitchMode('LIVE')}
+                    className={`px-2.5 py-1 rounded font-bold cursor-pointer transition-colors ${
+                      execMode === 'LIVE'
+                        ? 'bg-rose-600 text-white animate-pulse'
+                        : 'text-zinc-400 hover:text-white'
+                    }`}
+                  >
+                    LIVE OKX
+                  </button>
+                </div>
+
+                {/* Telegram ON/OFF */}
+                <button
+                  type="button"
+                  disabled={isTogglingTelegram}
+                  onClick={handleToggleTelegramClick}
+                  className={`px-2.5 py-1.5 rounded font-bold text-xs flex items-center space-x-1.5 cursor-pointer border transition-colors ${
+                    telegramNotificationsEnabled
+                      ? 'bg-emerald-950/70 border-emerald-500/60 text-emerald-300 hover:bg-emerald-900/70'
+                      : 'bg-zinc-900 border-rose-500/50 text-rose-300 hover:bg-rose-950/50'
+                  }`}
+                  title={
+                    telegramConfigured
+                      ? telegramNotificationsEnabled
+                        ? 'Mesaje Telegram PORNITE (ON). Click pentru a le opri.'
+                        : 'Mesaje Telegram OPRITE (OFF). Click pentru a le porni.'
+                      : telegramNotificationsEnabled
+                      ? 'Mesaje Telegram: ON (bot neconfigurat). Click pentru OFF.'
+                      : 'Mesaje Telegram: OFF. Click pentru ON.'
+                  }
+                >
+                  {telegramNotificationsEnabled ? (
+                    <Bell className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  ) : (
+                    <BellOff className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                  )}
+                  <span className="font-mono">
+                    {isTogglingTelegram ? 'TG...' : telegramNotificationsEnabled ? 'TG: ON' : 'TG: OFF'}
+                  </span>
+                </button>
+
+                {/* Token status modal shortcut */}
+                <button
+                  type="button"
+                  onClick={() => setShowTokenModal(true)}
+                  className="px-2.5 py-1.5 rounded font-bold text-xs flex items-center space-x-1.5 cursor-pointer border bg-zinc-900 border-amber-500/40 text-amber-300 hover:bg-zinc-800 transition-colors"
+                  title="Configurează sau verifică Bot Control Token"
+                >
+                  <Key className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  <span>TOKEN:</span>
+                  <span className="text-emerald-400 font-mono">
+                    {controlToken ? 'CONECTAT' : 'LIPSEȘTE'}
+                  </span>
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={isRestartingServer}
+                  onClick={() => setShowRestartConfirm(true)}
+                  className={`px-2.5 py-1.5 rounded font-bold text-xs flex items-center space-x-1.5 cursor-pointer border transition-colors ${
+                    isRestartingServer
+                      ? 'bg-cyan-500/20 text-cyan-200 border-cyan-400'
+                      : 'bg-zinc-900 text-cyan-300 border-cyan-500/40 hover:bg-zinc-800'
+                  }`}
+                  title="Repornește serverul TB5 (rulează scripts/restart-app.ps1 pe Windows și verifică /api/health)"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${isRestartingServer ? 'animate-spin' : ''}`} />
+                  <span>{isRestartingServer ? 'REPORNIRE...' : 'RESTART SERVER'}</span>
+                </button>
+
+                {/* Repo update badge — vizibil permanent în Tab OKX API */}
+                <RepoUpdateBadge
+                  controlToken={controlToken}
+                  inline
+                  onNotify={(type, text) => setLocalBanner({ type, text })}
+                  onRefresh={() => onRefresh()}
+                />
+              </div>
+            </div>
+
             {/* OKX EEA API CREDENTIALS */}
             <div className="bg-zinc-950 border border-amber-500/40 rounded p-4 space-y-3">
               <div className="flex items-center justify-between border-b border-amber-500/30 pb-2">
@@ -4244,6 +4304,7 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
             feeTierInfo={feeTierInfo}
             freeBalanceUSDT={freeBalance}
             controlToken={controlToken}
+            nextScanInSec={nextScanInSec}
             onRefresh={onRefresh}
             onNotify={(banner) => setLocalBanner(banner)}
             onInspectLadder={(botId) => {

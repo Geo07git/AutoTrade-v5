@@ -44,6 +44,8 @@ export interface RepoUpdateBadgeProps {
   controlToken: string;
   /** Renders as a header button instead of a floating pill (same state, same click). */
   inline?: boolean;
+  /** When true, hides the badge when code is current or offline (only shows on update/stale/blocked). */
+  onlyWhenActionable?: boolean;
   /** Surfaces the outcome through the desk's existing alert banner. */
   onNotify?: (type: 'success' | 'error' | 'info', text: string) => void;
   /** Re-reads desk state after the pull/restart actually happened. */
@@ -69,6 +71,7 @@ const fmtClock = (ms: number): string => {
 export const RepoUpdateBadge: React.FC<RepoUpdateBadgeProps> = ({
   controlToken,
   inline = false,
+  onlyWhenActionable = false,
   onNotify,
   onRefresh,
 }) => {
@@ -367,7 +370,8 @@ export const RepoUpdateBadge: React.FC<RepoUpdateBadgeProps> = ({
     );
   };
 
-  if (!status || isDismissed) return null;
+  const isActionable = variant === 'update' || variant === 'stale' || variant === 'blocked';
+  if (!status || isDismissed || (onlyWhenActionable && !isActionable)) return null;
 
   return (
     <div className={inline ? 'flex items-center' : 'fixed right-2 bottom-24 lg:bottom-3 z-[60] flex items-center'}>
