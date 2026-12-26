@@ -4305,29 +4305,6 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
           />
         )}
 
-        {/* STICKY ACTIVE BOTS DOCK (MOBILE & DESKTOP QUICK ACCESS) */}
-        <div className="sticky bottom-0 z-30 bg-zinc-950/95 border-t border-amber-500/40 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs backdrop-blur-md shadow-[0_-4px_20px_rgba(0,0,0,0.8)]">
-          <div className="flex items-center space-x-2">
-            <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-emerald-500/25 border border-emerald-500/50 text-emerald-300 font-black">
-              <Activity className="w-3.5 h-3.5 animate-pulse" />
-              <span>BOȚI ACTIVI: {runningNativeBotsCount + (status?.btcSignals?.activeBotsCount || 0) + (status?.ethSignals?.activeBotsCount || 0) + (status?.zecSignals?.activeBotsCount || 0) + (status?.topMoverSignals?.activeBotsCount || 0)}</span>
-            </span>
-            <span className="text-zinc-400 text-[11px] hidden sm:inline">
-              Acces instant la panoul de execuție și supraveghere pe OKX EEA.
-            </span>
-          </div>
-
-          <div className="flex items-center space-x-2">
-            <button
-              type="button"
-              onClick={() => setActiveTab('NATIVE_GRID')}
-              className="px-3 py-1 rounded bg-cyan-500 hover:bg-cyan-400 text-black font-black text-xs inline-flex items-center gap-1.5 cursor-pointer shadow-[0_0_10px_rgba(34,211,238,0.4)]"
-            >
-              <Zap className="w-3.5 h-3.5" />
-              <span>Deschide Grile Active (Tab 1)</span>
-            </button>
-          </div>
-        </div>
       </main>
 
       {/* =================================================================== */}
@@ -4772,46 +4749,6 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
           </div>
         </div>
       )}
-
-      {/* =================================================================== */}
-      {/* STICKY BOTTOM ACTIVE BOTS QUICK-DOCK (FINCEPT UX OPTIMIZATION)      */}
-      {/* =================================================================== */}
-      <div className="bg-zinc-950/95 border-t border-amber-500/50 px-3 py-1.5 flex items-center justify-between gap-2 text-xs shrink-0 z-30 shadow-2xl backdrop-blur-md">
-        <div className="flex items-center space-x-2 overflow-x-auto min-w-0">
-          <div className="flex items-center space-x-1 text-emerald-400 font-bold shrink-0">
-            <Activity className="w-3.5 h-3.5 animate-pulse" />
-            <span className="hidden sm:inline">BOȚI ACTIVI:</span>
-            <span>({runningBots.length}):</span>
-          </div>
-          {runningBots.length === 0 ? (
-            <span className="text-zinc-400 text-[11px]">Niciun bot activ momentan în executare.</span>
-          ) : (
-            runningBots.map((b) => (
-              <button
-                key={b.botId}
-                onClick={() => {
-                  setSelectedBotIdForLadder(b.botId);
-                  setActiveTab('LADDER');
-                }}
-                className="px-2 py-0.5 bg-black hover:bg-zinc-900 border border-emerald-500/40 rounded text-[11px] font-bold text-white flex items-center space-x-1 shrink-0 cursor-pointer"
-                title={`Click pentru a vedea treptele pentru ${b.symbol}`}
-              >
-                <span className="text-emerald-400">{b.symbol}</span>
-                <span className={b.totalNetPnlUSDT >= 0 ? 'text-emerald-300' : 'text-rose-400'}>
-                  {b.totalNetPnlUSDT >= 0 ? '+' : ''}${b.totalNetPnlUSDT.toFixed(2)}
-                </span>
-                <span className="text-[9px] text-zinc-400">({b.completedArbitrages} match)</span>
-              </button>
-            ))
-          )}
-        </div>
-        <button
-          onClick={() => setActiveTab('BTC_SIGNALS')}
-          className="px-2.5 py-1 bg-amber-500 hover:bg-amber-400 text-black font-black text-[11px] rounded shrink-0 cursor-pointer shadow"
-        >
-          Panou X-PERP ➔
-        </button>
-      </div>
 
       {/* =================================================================== */}
       {/* 6. MOBILE BOTTOM THUMB-ZONE NAVIGATION BAR (< lg)                   */}
