@@ -451,7 +451,8 @@ export const RepoUpdateBadge: React.FC<RepoUpdateBadgeProps> = ({
       </div>
       </div>
       <ConfirmActionModal
-        pending={pendingConfirm}
+        action={pendingConfirm}
+        isBusy={syncing}
         onClose={() => setPendingConfirm(null)}
       />
     </>
