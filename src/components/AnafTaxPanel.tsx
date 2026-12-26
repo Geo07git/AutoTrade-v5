@@ -29,6 +29,7 @@ import {
   RotateCcw,
   Eye,
 } from 'lucide-react';
+import { ConfirmActionModal, PendingConfirmAction } from './ConfirmActionModal';
 
 interface AnafTaxPanelProps {
   controlToken: string;
@@ -116,8 +117,10 @@ export const AnafTaxPanel: React.FC<AnafTaxPanelProps> = ({ controlToken, onNoti
   const [startDate, setStartDate] = useState<string>(getDefaultStartDateForYear(initialYear));
   const [taxRatePct, setTaxRatePct] = useState<number>(10);
   const [minWageGrossRON, setMinWageGrossRON] = useState<number>(4050);
+  const [savedMinWageGrossRON, setSavedMinWageGrossRON] = useState<number>(4050);
   const [bnrRateInput, setBnrRateInput] = useState<string>('');
   const [settingsLoaded, setSettingsLoaded] = useState<boolean>(false);
+  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmAction | null>(null);
 
   const [report, setReport] = useState<AnafTaxSummary | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(false);
@@ -184,7 +187,9 @@ export const AnafTaxPanel: React.FC<AnafTaxPanelProps> = ({ controlToken, onNoti
           setSelectedYear(fy);
           setStartDate(s.startDate || getDefaultStartDateForYear(fy));
           setTaxRatePct(Number(s.taxRatePct) === 16 ? 16 : 10);
-          setMinWageGrossRON(Number(s.minWageGrossRON) || 4050);
+          const loadedMinWage = Number(s.minWageGrossRON) || 4050;
+          setMinWageGrossRON(loadedMinWage);
+          setSavedMinWageGrossRON(loadedMinWage);
           if (s.customUsdRonRate !== null && s.customUsdRonRate !== undefined) {
             setBnrRateInput(String(s.customUsdRonRate));
           } else if (data.liveRates?.usdRon) {
@@ -386,7 +391,7 @@ export const AnafTaxPanel: React.FC<AnafTaxPanelProps> = ({ controlToken, onNoti
     }
   };
 
-  const handleYearChange = (newYear: number) => {
+  const applyYearChange = (newYear: number) => {
     const nextStart = getDefaultStartDateForYear(newYear);
     setSelectedYear(newYear);
     setStartDate(nextStart);
@@ -394,29 +399,59 @@ export const AnafTaxPanel: React.FC<AnafTaxPanelProps> = ({ controlToken, onNoti
     void persistSettings({ fiscalYear: newYear, startDate: nextStart });
   };
 
-  const handleApplyCustomBnr = async () => {
+  const handleYearChange = (newYear: number) => {
+    if (newYear === selectedYear) return;
+    setPendingConfirm({
+      title: `Schimbi anul fiscal pe ${newYear}?`,
+      subtitle: 'Modul Fiscal ANAF',
+      description: `Se va salva anul fiscal ${newYear} și se vor recalcula toate cifrele fiscale pentru acest an.`,
+      confirmLabel: `Setează ${newYear}`,
+      tone: 'info',
+      onConfirm: () => applyYearChange(newYear),
+    });
+  };
+
+  const handleApplyCustomBnr = () => {
     const parsed = parseFloat(bnrRateInput.replace(',', '.'));
     if (!Number.isFinite(parsed) || parsed <= 0 || parsed >= 20) {
       onNotify({ type: 'error', text: 'Introdu un curs BNR USD/RON valid (ex: 4.6500).' });
       return;
     }
-    const ok = await persistSettings({ customUsdRonRate: parsed });
-    if (ok) {
-      onNotify({
-        type: 'success',
-        text: `Curs BNR suprascris și salvat: 1 USD = ${parsed.toFixed(4)} RON. Toate valorile au fost recalculate.`,
-      });
-    }
+    setPendingConfirm({
+      title: `Salvezi cursul manual USD/RON = ${parsed.toFixed(4)} RON?`,
+      subtitle: 'Suprascriere curs BNR',
+      description: 'Toate sumele în RON din raportul ANAF și Declarația Unică vor fi recalculate cu acest curs.',
+      confirmLabel: 'Aplică cursul manual',
+      tone: 'warning',
+      onConfirm: async () => {
+        const ok = await persistSettings({ customUsdRonRate: parsed });
+        if (ok) {
+          onNotify({
+            type: 'success',
+            text: `Curs BNR suprascris și salvat: 1 USD = ${parsed.toFixed(4)} RON. Toate valorile au fost recalculate.`,
+          });
+        }
+      },
+    });
   };
 
-  const handleRevertLiveBnr = async () => {
-    const ok = await persistSettings({ customUsdRonRate: null, clearCustomUsdRonRate: true });
-    if (ok) {
-      onNotify({
-        type: 'info',
-        text: 'Revenit la cursul BNR Live. Toate valorile în RON au fost recalculate automat.',
-      });
-    }
+  const handleRevertLiveBnr = () => {
+    setPendingConfirm({
+      title: 'Revii la cursul oficial BNR Live?',
+      subtitle: 'Resetare curs USD/RON',
+      description: 'Suprascrierea manuală a cursului va fi ștearsă și valorile în RON vor folosi cursul BNR Live.',
+      confirmLabel: 'Revino la BNR Live',
+      tone: 'info',
+      onConfirm: async () => {
+        const ok = await persistSettings({ customUsdRonRate: null, clearCustomUsdRonRate: true });
+        if (ok) {
+          onNotify({
+            type: 'info',
+            text: 'Revenit la cursul BNR Live. Toate valorile în RON au fost recalculate automat.',
+          });
+        }
+      },
+    });
   };
 
   const handleCopy = (key: string, val: string | number) => {
@@ -483,7 +518,7 @@ export const AnafTaxPanel: React.FC<AnafTaxPanelProps> = ({ controlToken, onNoti
         });
         if (Array.isArray(data.yearsFound) && data.yearsFound.length > 0 && !data.yearsFound.includes(selectedYear)) {
           const recYear = data.yearsFound[data.yearsFound.length - 1];
-          handleYearChange(recYear);
+          applyYearChange(recYear);
         }
         setShowUploadModal(false);
         setCsvUploadText('');
@@ -498,24 +533,33 @@ export const AnafTaxPanel: React.FC<AnafTaxPanelProps> = ({ controlToken, onNoti
     }
   };
 
-  const handleClearCsv = async () => {
-    try {
-      const res = await fetch('/api/bot/fiscal/clear-csv', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-bot-token': controlToken,
-        },
-      });
-      const data = await res.json();
-      if (data?.success) {
-        onNotify({ type: 'info', text: 'Tranzacțiile CSV importate anterior au fost șterse.' });
-        setShowUploadModal(false);
-        await fetchTaxReport(false);
-      }
-    } catch (err: any) {
-      onNotify({ type: 'error', text: err.message || 'Eroare la ștergerea tranzacțiilor CSV.' });
-    }
+  const handleClearCsv = () => {
+    setPendingConfirm({
+      title: 'Ștergi toate datele CSV importate?',
+      subtitle: 'Istoric fiscal importat',
+      description: 'Înregistrările adăugate din fișierele CSV OKX vor fi eliminate permanent din cache-ul fiscal.',
+      confirmLabel: 'Șterge CSV importat',
+      tone: 'danger',
+      onConfirm: async () => {
+        try {
+          const res = await fetch('/api/bot/fiscal/clear-csv', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-bot-token': controlToken,
+            },
+          });
+          const data = await res.json();
+          if (data?.success) {
+            onNotify({ type: 'info', text: 'Tranzacțiile CSV importate anterior au fost șterse.' });
+            setShowUploadModal(false);
+            await fetchTaxReport(false);
+          }
+        } catch (err: any) {
+          onNotify({ type: 'error', text: err.message || 'Eroare la ștergerea tranzacțiilor CSV.' });
+        }
+      },
+    });
   };
 
   const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -612,9 +656,18 @@ export const AnafTaxPanel: React.FC<AnafTaxPanelProps> = ({ controlToken, onNoti
               max={`${selectedYear}-12-31`}
               onChange={(e) => {
                 const next = e.target.value;
-                if (/^\d{4}-\d{2}-\d{2}$/.test(next)) {
-                  setStartDate(next);
-                  void persistSettings({ startDate: next });
+                if (/^\d{4}-\d{2}-\d{2}$/.test(next) && next !== startDate) {
+                  setPendingConfirm({
+                    title: `Schimbi data de start la ${next}?`,
+                    subtitle: 'Interval calcul ANAF',
+                    description: 'Toate rapoartele și totalurile YTD se vor recalcula începând cu această dată.',
+                    confirmLabel: `Setează ${next}`,
+                    tone: 'info',
+                    onConfirm: async () => {
+                      setStartDate(next);
+                      await persistSettings({ startDate: next });
+                    },
+                  });
                 }
               }}
               className="w-full bg-zinc-900 border border-zinc-700 rounded px-2.5 py-1.5 text-white font-mono tabular-nums"
@@ -630,8 +683,18 @@ export const AnafTaxPanel: React.FC<AnafTaxPanelProps> = ({ controlToken, onNoti
               <button
                 type="button"
                 onClick={() => {
-                  setTaxRatePct(10);
-                  void persistSettings({ taxRatePct: 10 });
+                  if (taxRatePct === 10) return;
+                  setPendingConfirm({
+                    title: 'Schimbi cota de impozit la 10% (Crypto)?',
+                    subtitle: 'Calcul ANAF Art. 116',
+                    description: 'Se va aplica cota de 10% și se va salva configurația fiscală.',
+                    confirmLabel: 'Aplică 10%',
+                    tone: 'info',
+                    onConfirm: async () => {
+                      setTaxRatePct(10);
+                      await persistSettings({ taxRatePct: 10 });
+                    },
+                  });
                 }}
                 className={`py-1.5 px-2 rounded text-[11px] font-bold cursor-pointer border whitespace-nowrap ${
                   taxRatePct === 10
@@ -644,8 +707,18 @@ export const AnafTaxPanel: React.FC<AnafTaxPanelProps> = ({ controlToken, onNoti
               <button
                 type="button"
                 onClick={() => {
-                  setTaxRatePct(16);
-                  void persistSettings({ taxRatePct: 16 });
+                  if (taxRatePct === 16) return;
+                  setPendingConfirm({
+                    title: 'Schimbi cota de impozit la 16% (Derivate)?',
+                    subtitle: 'Calcul ANAF',
+                    description: 'Se va aplica cota de 16% și se va salva configurația fiscală.',
+                    confirmLabel: 'Aplică 16%',
+                    tone: 'info',
+                    onConfirm: async () => {
+                      setTaxRatePct(16);
+                      await persistSettings({ taxRatePct: 16 });
+                    },
+                  });
                 }}
                 className={`py-1.5 px-2 rounded text-[11px] font-bold cursor-pointer border whitespace-nowrap ${
                   taxRatePct === 16
@@ -668,7 +741,21 @@ export const AnafTaxPanel: React.FC<AnafTaxPanelProps> = ({ controlToken, onNoti
                 type="number"
                 value={minWageGrossRON}
                 onChange={(e) => setMinWageGrossRON(parseFloat(e.target.value) || 4050)}
-                onBlur={() => void persistSettings({ minWageGrossRON })}
+                onBlur={() => {
+                  if (minWageGrossRON === savedMinWageGrossRON) return;
+                  const nextWage = minWageGrossRON;
+                  setPendingConfirm({
+                    title: `Salvezi salariul minim CASS la ${nextWage} RON?`,
+                    subtitle: 'Praguri 6 / 12 / 24 salarii',
+                    description: 'Modifică pragurile pentru calculul contribuției CASS în raportul fiscal.',
+                    confirmLabel: `Salvează ${nextWage} RON`,
+                    tone: 'info',
+                    onConfirm: async () => {
+                      const ok = await persistSettings({ minWageGrossRON: nextWage });
+                      if (ok) setSavedMinWageGrossRON(nextWage);
+                    },
+                  });
+                }}
                 className="w-full bg-zinc-900 border border-zinc-700 rounded px-2.5 py-1.5 text-amber-300 font-bold tabular-nums"
               />
               <span className="text-[11px] text-zinc-400 font-semibold">RON</span>
@@ -1446,6 +1533,10 @@ export const AnafTaxPanel: React.FC<AnafTaxPanelProps> = ({ controlToken, onNoti
           </div>
         </div>
       )}
+      <ConfirmActionModal
+        pending={pendingConfirm}
+        onClose={() => setPendingConfirm(null)}
+      />
     </div>
   );
 };

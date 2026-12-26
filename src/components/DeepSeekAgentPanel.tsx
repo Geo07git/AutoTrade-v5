@@ -26,6 +26,7 @@ import type {
   DeepSeekAgentStatus,
 } from '../shared/types';
 import { AgentDesk } from './AgentDesk';
+import { ConfirmActionModal, PendingConfirmAction } from './ConfirmActionModal';
 
 interface DeepSeekAgentPanelProps {
   agentStatus?: DeepSeekAgentStatus;
@@ -182,6 +183,7 @@ export const DeepSeekAgentPanel: React.FC<DeepSeekAgentPanelProps> = ({
   const [apiKeyInput, setApiKeyInput] = useState('');
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmAction | null>(null);
   const hydratedRef = useRef(false);
 
   const cfg = status?.config;
@@ -269,21 +271,36 @@ export const DeepSeekAgentPanel: React.FC<DeepSeekAgentPanelProps> = ({
   );
 
   const changeMode = useCallback(
-    async (mode: DeepSeekAgentMode) => {
-      if (mode === 'AUTONOMOUS') {
-        const confirmed = window.confirm(
-          'AUTONOMOUS: agentul va putea DESCHIDE si OPRI griduri native pe contul LIVE, in limitele configurate.\n\n' +
-            'Guard-urile dure (SL, distanta la lichidare, breakout, bot fara arbitraje) raman active si nu depind de model.\n\n' +
-            'Confirmi activarea executiei autonome?'
-        );
-        if (!confirmed) return;
-      }
-      await saveConfig({ mode }, `Mod ${mode}`);
+    (nextMode: DeepSeekAgentMode) => {
+      const details =
+        nextMode === 'AUTONOMOUS'
+          ? [
+              'Agentul va putea DESCHIDE și OPRI griduri pe contul LIVE în limitele configurate.',
+              'Guard-urile dure (SL, lichidare, breakout) rămân active independent de model.',
+            ]
+          : nextMode === 'ADVISOR'
+          ? ['Agentul analizează și jurnalizează deciziile, fără a executa ordine.']
+          : ['Bucla autonomă este oprită; ciclurile manuale rulează exclusiv dry-run.'];
+      setPendingConfirm({
+        title:
+          nextMode === 'AUTONOMOUS'
+            ? 'ACTIVEZI modul AUTONOMOUS (execuție reală)?'
+            : `Comuți agentul pe modul ${nextMode}?`,
+        subtitle: 'DeepSeek Autonomous Agent',
+        description:
+          nextMode === 'AUTONOMOUS'
+            ? 'Confirmă activarea execuției autonome pe baza limitelor și guardrails-urilor configurate.'
+            : `Agentul va trece în modul ${nextMode}.`,
+        details,
+        confirmLabel: `Activează ${nextMode}`,
+        tone: nextMode === 'AUTONOMOUS' ? 'danger' : 'warning',
+        onConfirm: () => saveConfig({ mode: nextMode }, `Mod ${nextMode}`),
+      });
     },
     [saveConfig]
   );
 
-  const saveKey = useCallback(async () => {
+  const executeSaveKey = useCallback(async () => {
     setBusy('key');
     setError(null);
     try {
@@ -302,8 +319,19 @@ export const DeepSeekAgentPanel: React.FC<DeepSeekAgentPanelProps> = ({
     }
   }, [apiKeyInput, loadStatus, onNotify, postJson]);
 
-  const clearKey = useCallback(async () => {
-    if (!window.confirm('Stergi cheia DeepSeek? Agentul va rula pe fallback determinist.')) return;
+  const saveKey = useCallback(() => {
+    if (!apiKeyInput.trim()) return;
+    setPendingConfirm({
+      title: 'Salvezi cheia API DeepSeek?',
+      subtitle: 'Credențiale LLM locale',
+      description: 'Cheia API introdusă va fi salvată local pentru apelurile agentului DeepSeek.',
+      confirmLabel: 'Salvează cheia',
+      tone: 'warning',
+      onConfirm: executeSaveKey,
+    });
+  }, [apiKeyInput, executeSaveKey]);
+
+  const executeClearKey = useCallback(async () => {
     setBusy('clear-key');
     setError(null);
     try {
@@ -317,7 +345,18 @@ export const DeepSeekAgentPanel: React.FC<DeepSeekAgentPanelProps> = ({
     }
   }, [loadStatus, onNotify, postJson]);
 
-  const runNow = useCallback(async () => {
+  const clearKey = useCallback(() => {
+    setPendingConfirm({
+      title: 'Ștergi cheia API DeepSeek?',
+      subtitle: 'Credențiale LLM locale',
+      description: 'Cheia salvată va fi eliminată, iar agentul va rula exclusiv pe fallback determinist local.',
+      confirmLabel: 'Șterge cheia',
+      tone: 'danger',
+      onConfirm: executeClearKey,
+    });
+  }, [executeClearKey]);
+
+  const executeRunNow = useCallback(async () => {
     setBusy('run');
     setError(null);
     try {
@@ -341,13 +380,22 @@ export const DeepSeekAgentPanel: React.FC<DeepSeekAgentPanelProps> = ({
     }
   }, [loadStatus, onNotify, postJson]);
 
-  const panicStop = useCallback(async () => {
-    const confirmed = window.confirm(
-      'PANIC STOP: agentul trece pe OFF si bucla moare imediat.\n\n' +
-        'Botii deja deschisi NU sunt atinsi (ii opresti din tab-ul 1 sau cu STOP URGENTA).\n\n' +
-        'Continui?'
-    );
-    if (!confirmed) return;
+  const runNow = useCallback(() => {
+    const curMode = status?.mode || 'OFF';
+    const isLiveExec = curMode === 'AUTONOMOUS' && status?.accountSnapshot?.executionMode === 'LIVE';
+    setPendingConfirm({
+      title: 'Rulezi un ciclu manual al agentului?',
+      subtitle: `Mod curent: ${curMode} · ${status?.accountSnapshot?.executionMode || 'PAPER'}`,
+      description: isLiveExec
+        ? 'ATENȚIE: Agentul este în modul AUTONOMOUS pe cont LIVE — acțiunile aprobate din acest ciclu se vor executa real pe OKX.'
+        : 'În modurile OFF și ADVISOR (sau PAPER), ciclul rulează ca analiză dry-run fără ordine reale.',
+      confirmLabel: isLiveExec ? 'Execută ciclu LIVE' : 'Rulează ciclu manual',
+      tone: isLiveExec ? 'danger' : 'info',
+      onConfirm: executeRunNow,
+    });
+  }, [executeRunNow, status?.accountSnapshot?.executionMode, status?.mode]);
+
+  const executePanicStop = useCallback(async () => {
     setBusy('panic');
     setError(null);
     try {
@@ -364,12 +412,24 @@ export const DeepSeekAgentPanel: React.FC<DeepSeekAgentPanelProps> = ({
     }
   }, [loadStatus, onNotify, postJson]);
 
+  const panicStop = useCallback(() => {
+    setPendingConfirm({
+      title: 'PANIC STOP Agent DeepSeek?',
+      subtitle: 'Oprire imediată buclă autonomă',
+      description:
+        'Agentul trece imediat pe OFF și bucla automată se oprește. Boții deja deschiși NU sunt atinși (îi oprești din Tab 1 sau cu STOP URGENȚĂ).',
+      confirmLabel: 'Confirmă PANIC OFF',
+      tone: 'danger',
+      onConfirm: executePanicStop,
+    });
+  }, [executePanicStop]);
+
   const setField = (key: keyof AgentFormState, value: string) => {
     setForm((prev) => ({ ...prev, [key]: value }));
     setFormDirty(true);
   };
 
-  const submitForm = useCallback(async () => {
+  const executeSubmitForm = useCallback(async () => {
     await saveConfig(
       {
         runIntervalSec: n(form.runIntervalSec, 300),
@@ -398,6 +458,21 @@ export const DeepSeekAgentPanel: React.FC<DeepSeekAgentPanelProps> = ({
       'Limite si guardrails'
     );
   }, [form, saveConfig]);
+
+  const submitForm = useCallback(() => {
+    setPendingConfirm({
+      title: 'Salvezi limitele și guardrails-urile agentului?',
+      subtitle: 'Parametri de risc și execuție',
+      description: 'Noile plafoane de marjă, levier, scor minim, Hard SL și cost API vor intra imediat în vigoare.',
+      details: [
+        `Buget/bot: ${form.budgetPerBotUSDT} U · Marjă max: ${form.maxTotalMarginUSDT} U · Max boți: ${form.maxConcurrentBots}`,
+        `Levier max: ${form.maxLeverage}x · Hard SL: ${form.hardStopLossPct}% · Dist. liq min: ${form.hardMinLiqDistancePct}%`,
+      ],
+      confirmLabel: 'Salvează limitele',
+      tone: 'warning',
+      onConfirm: executeSubmitForm,
+    });
+  }, [executeSubmitForm, form.budgetPerBotUSDT, form.hardMinLiqDistancePct, form.hardStopLossPct, form.maxConcurrentBots, form.maxLeverage, form.maxTotalMarginUSDT]);
 
   const snapshot = status?.accountSnapshot;
   const usage = status?.tokenUsage;
@@ -768,7 +843,21 @@ export const DeepSeekAgentPanel: React.FC<DeepSeekAgentPanelProps> = ({
               <button
                 key={String(key)}
                 type="button"
-                onClick={() => void saveConfig({ [key]: !value }, label)}
+                onClick={() => {
+                  const nextVal = !value;
+                  const disablingHardGuard = key === 'enforceHardGuardrails' && !nextVal;
+                  const enablingExecution = (key === 'allowOpenBots' || key === 'allowStopBots') && nextVal;
+                  setPendingConfirm({
+                    title: `${nextVal ? 'Activezi' : 'Dezactivezi'} permisiunea agentului?`,
+                    subtitle: tag,
+                    description: disablingHardGuard
+                      ? 'ATENȚIE: Dezactivarea guardrails-urilor dure elimină stratul de siguranță pentru SL / lichidare / breakout.'
+                      : label,
+                    confirmLabel: nextVal ? 'Activează' : 'Dezactivează',
+                    tone: disablingHardGuard || enablingExecution ? 'danger' : 'warning',
+                    onConfirm: () => saveConfig({ [key]: nextVal }, label),
+                  });
+                }}
                 disabled={busy !== null}
                 className={`flex items-center justify-between gap-2 px-2 py-1.5 rounded border text-[11px] cursor-pointer transition-colors ${
                   value
@@ -1002,6 +1091,10 @@ export const DeepSeekAgentPanel: React.FC<DeepSeekAgentPanelProps> = ({
         <code className="text-zinc-300">validateActions()</code>. Fiecare ciclu este jurnalizat cu decizia,
         respingerile si rezultatul.
       </div>
+      <ConfirmActionModal
+        pending={pendingConfirm}
+        onClose={() => setPendingConfirm(null)}
+      />
     </div>
   );
 };

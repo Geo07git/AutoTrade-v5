@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import type { DeepSeekAgentStatus } from '../shared/types';
 import { AgentDesk } from './AgentDesk';
+import { ConfirmActionModal, PendingConfirmAction } from './ConfirmActionModal';
 
 interface DeepSeekApiKeyCardProps {
   agentStatus?: Omit<DeepSeekAgentStatus, 'decisions'> | null;
@@ -40,6 +41,7 @@ export const DeepSeekApiKeyCard: React.FC<DeepSeekApiKeyCardProps> = ({
   const [keyInput, setKeyInput] = useState('');
   const [showKey, setShowKey] = useState(false);
   const [busy, setBusy] = useState<null | 'save' | 'clear'>(null);
+  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmAction | null>(null);
 
   const authHeaders = useCallback((): Record<string, string> => {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -176,7 +178,18 @@ export const DeepSeekApiKeyCard: React.FC<DeepSeekApiKeyCardProps> = ({
         </button>
         <button
           type="button"
-          onClick={() => void postKey(keyInput.trim(), 'save')}
+          onClick={() => {
+            const trimmed = keyInput.trim();
+            if (!trimmed) return;
+            setPendingConfirm({
+              title: 'Salvezi cheia API DeepSeek?',
+              subtitle: 'Credențiale LLM locale',
+              description: 'Cheia API introdusă va fi salvată local pentru agentul DeepSeek.',
+              confirmLabel: 'Salvează cheia',
+              tone: 'warning',
+              onConfirm: () => postKey(trimmed, 'save'),
+            });
+          }}
           disabled={busy !== null || !keyInput.trim()}
           className="px-3 py-1.5 rounded bg-violet-500 text-black text-[11px] font-black flex items-center gap-1.5 cursor-pointer hover:bg-violet-400 disabled:opacity-40"
         >
@@ -184,7 +197,16 @@ export const DeepSeekApiKeyCard: React.FC<DeepSeekApiKeyCardProps> = ({
         </button>
         <button
           type="button"
-          onClick={() => void postKey('', 'clear')}
+          onClick={() =>
+            setPendingConfirm({
+              title: 'Ștergi cheia API DeepSeek?',
+              subtitle: 'Credențiale LLM locale',
+              description: 'Cheia salvată va fi eliminată, iar agentul va rula exclusiv pe fallback determinist local.',
+              confirmLabel: 'Șterge cheia',
+              tone: 'danger',
+              onConfirm: () => postKey('', 'clear'),
+            })
+          }
           disabled={busy !== null || !keySet}
           className="px-3 py-1.5 rounded bg-zinc-900 border border-zinc-700 text-zinc-300 text-[11px] font-bold flex items-center gap-1.5 cursor-pointer hover:bg-zinc-800 disabled:opacity-40"
         >
@@ -221,6 +243,10 @@ export const DeepSeekApiKeyCard: React.FC<DeepSeekApiKeyCardProps> = ({
           sunt in tabul <strong>8: DEEPSEEK AGENT</strong>.
         </span>
       </p>
+      <ConfirmActionModal
+        pending={pendingConfirm}
+        onClose={() => setPendingConfirm(null)}
+      />
     </div>
   );
 };

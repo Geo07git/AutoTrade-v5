@@ -30,6 +30,7 @@ import {
   Square,
   Zap,
 } from 'lucide-react';
+import { ConfirmActionModal, PendingConfirmAction } from './ConfirmActionModal';
 
 interface OKXNativeGridPanelProps {
   opportunities: NativeGridOpportunity[];
@@ -201,6 +202,7 @@ export const OKXNativeGridPanel: React.FC<OKXNativeGridPanelProps> = ({
     enableEarlyStopOnMarketDeterioration:
       gridAnalyzer?.thresholds?.enableEarlyStopOnMarketDeterioration ?? true,
   });
+  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmAction | null>(null);
 
   const hasHydratedAutopilot = useRef<boolean>(false);
   const lastSyncedAutopilotSig = useRef<string>('');
@@ -943,19 +945,6 @@ export const OKXNativeGridPanel: React.FC<OKXNativeGridPanelProps> = ({
   };
 
   const handleClearStoppedBots = async () => {
-    // Bulk destructive action: one click used to wipe EVERY stopped bot from the list — and the
-    // same endpoint also clears the TB5 history in grid_bots.json. The rows are now soft-deleted
-    // (they stay in the store and in grid_bots_archive.json), but the intent still needs confirming.
-    if (
-      !window.confirm(
-        'Ștergi TOȚI boții opriți din listă?\n\n' +
-          'Acțiunea atinge și istoricul TB5 (grid_bots.json). Rândurile sunt șterse logic: dispar ' +
-          'din liste, dar rămân în store și în grid_bots_archive.json, iar totalele desk-ului ' +
-          '(fees, arbitraje, PnL) nu se schimbă.'
-      )
-    ) {
-      return;
-    }
     try {
       const res = await fetch('/api/bot/native-grid/clear-stopped', {
         method: 'POST',
@@ -1160,7 +1149,23 @@ export const OKXNativeGridPanel: React.FC<OKXNativeGridPanelProps> = ({
             <button
               type="button"
               disabled={isSavingAp}
-              onClick={() => handleSaveAutopilot(!apEnabled)}
+              onClick={() => {
+                const nextEnabled = !apEnabled;
+                setPendingConfirm({
+                  title: `${nextEnabled ? 'Activează' : 'Dezactivează'} AUTOPILOT OKX Nativ (LIVE)`,
+                  description: nextEnabled
+                    ? 'Autopilotul va putea lansa automat boți LIVE pe OKX EEA (cont real) folosind bugetul și regulile configurate.'
+                    : 'Autopilotul nu va mai deschide boți noi automat; boții deja activi rămân în execuție.',
+                  details: [
+                    `Buget Max / Bot: $${effectiveMaxBudget.toFixed(2)}`,
+                    `Max Boți Simultani: ${maxConcurrentBots} · Levier Max: ${maxLeverage}x`,
+                    `Scor Minim: ≥${effectiveMinScore} · SL/TP: -${stopLossPct}% / +${takeProfitPct}%`,
+                  ],
+                  confirmLabel: nextEnabled ? 'Activează AUTO (LIVE)' : 'Oprește AUTO',
+                  tone: nextEnabled ? 'danger' : 'warning',
+                  onConfirm: () => handleSaveAutopilot(nextEnabled),
+                });
+              }}
               className={`px-3 py-1 rounded font-black text-xs flex items-center space-x-1.5 cursor-pointer border transition-all ${
                 apEnabled
                   ? 'bg-cyan-400 text-black border-cyan-200 shadow-[0_0_12px_rgba(34,211,238,0.45)]'
@@ -1458,31 +1463,44 @@ export const OKXNativeGridPanel: React.FC<OKXNativeGridPanelProps> = ({
                 <button
                   type="button"
                   disabled={isSavingThresholds}
-                  onClick={async () => {
-                    setIsSavingThresholds(true);
-                    try {
-                      const res = await fetch('/api/bot/native-grid/analyzer/thresholds', {
-                        method: 'POST',
-                        headers: {
-                          'Content-Type': 'application/json',
-                          ...(controlToken ? { 'x-Persist-Token': controlToken } : {}),
-                        },
-                        body: JSON.stringify(analyzerThresholds),
-                      });
-                      const data = await res.json();
-                      if (data.success) {
-                        onRefresh();
-                        onNotify({
-                          type: 'success',
-                          text: 'Pragurile GridBotAnalyzer au fost salvate și aplicate în timp real.',
-                        });
-                      }
-                    } catch (e: any) {
-                      onNotify({ type: 'error', text: e.message || 'Eroare la salvarea pragurilor' });
-                    } finally {
-                      setIsSavingThresholds(false);
-                    }
-                  }}
+                  onClick={() =>
+                    setPendingConfirm({
+                      title: 'Salvează Pragurile GridBotAnalyzer',
+                      description: 'Noile praguri de risc și stagnare vor fi salvate și aplicate imediat pe supravegherea boților activi.',
+                      details: [
+                        `ADX Stop: >${analyzerThresholds.adxStopThreshold} · Choppiness Stop: <${analyzerThresholds.chopStopThreshold}`,
+                        `Drawdown Warn/Stop: -${analyzerThresholds.warningDrawdownPct}% / -${analyzerThresholds.stopDrawdownPct}%`,
+                        `Siguranță LiqPx: ${analyzerThresholds.minLiqSafetyPct}% · Stagnare Stop: ${analyzerThresholds.stagnationStopMinutes ?? 180}m`,
+                      ],
+                      confirmLabel: 'Salvează Pragurile',
+                      tone: 'warning',
+                      onConfirm: async () => {
+                        setIsSavingThresholds(true);
+                        try {
+                          const res = await fetch('/api/bot/native-grid/analyzer/thresholds', {
+                            method: 'POST',
+                            headers: {
+                              'Content-Type': 'application/json',
+                              ...(controlToken ? { 'x-Persist-Token': controlToken } : {}),
+                            },
+                            body: JSON.stringify(analyzerThresholds),
+                          });
+                          const data = await res.json();
+                          if (data.success) {
+                            onRefresh();
+                            onNotify({
+                              type: 'success',
+                              text: 'Pragurile GridBotAnalyzer au fost salvate și aplicate în timp real.',
+                            });
+                          }
+                        } catch (e: any) {
+                          onNotify({ type: 'error', text: e.message || 'Eroare la salvarea pragurilor' });
+                        } finally {
+                          setIsSavingThresholds(false);
+                        }
+                      },
+                    })
+                  }
                   className="px-3 py-1 rounded bg-amber-500 hover:bg-amber-400 text-black font-black text-xs cursor-pointer"
                 >
                   {isSavingThresholds ? 'Se salvează...' : 'Salvează Pragurile'}
@@ -2310,7 +2328,20 @@ export const OKXNativeGridPanel: React.FC<OKXNativeGridPanelProps> = ({
           <div className="flex items-center space-x-2">
             <button
               type="button"
-              onClick={() => handleSaveAutopilot()}
+              onClick={() =>
+                setPendingConfirm({
+                  title: 'Salvează Configurația Nativă OKX',
+                  description: `Salvezi parametrii globali pentru modulul OKX Native & Auto-Limit Grid (Autopilot: ${apEnabled ? 'ON' : 'OFF'})?`,
+                  details: [
+                    `Buget Max / Bot: $${Math.max(5, Number(maxBudgetPerBot) || 10)} · Rezervă: $${Number(minReserve) || 0}`,
+                    `Max Boți: ${maxConcurrentBots} · Levier Max: ${maxLeverage}x · Scor Min: ≥${minScore}`,
+                    `SL: -${stopLossPct}% / TP: +${takeProfitPct}% · stopType: ${defaultStopType} · Range: ${defaultRangeVariant}`,
+                  ],
+                  confirmLabel: 'Salvează Configurația',
+                  tone: apEnabled ? 'danger' : 'warning',
+                  onConfirm: () => handleSaveAutopilot(),
+                })
+              }
               disabled={isSavingAp}
               className="px-3 py-1 rounded bg-amber-500 hover:bg-amber-400 text-black font-black cursor-pointer"
             >
@@ -3055,7 +3086,20 @@ export const OKXNativeGridPanel: React.FC<OKXNativeGridPanelProps> = ({
               </div>
               <button
                 type="button"
-                onClick={() => handleCreateNativeBot()}
+                onClick={() =>
+                  setPendingConfirm({
+                    title: `Confirmă Lansare LIVE AUTO-LIMIT`,
+                    description: `Plasezi ordinele Limit reale pe OKX EEA (cont LIVE) pentru ${instId}?`,
+                    details: [
+                      `Instrument: ${instId} · Direcție: ${botDirection.toUpperCase()}`,
+                      `Interval: $${formatPrice(Number(minPx))} – $${formatPrice(Number(maxPx))} · ${gridNum} grile (${runType === '1' ? 'Aritm' : 'Geom'})`,
+                      `Marjă: $${Math.max(5, Number(sz) || Number(maxBudgetPerBot) || 5).toFixed(2)} @ ${lever}x · SL -${stopLossPct}% / TP +${takeProfitPct}%`,
+                    ],
+                    confirmLabel: 'Lansează LIVE pe OKX',
+                    tone: 'danger',
+                    onConfirm: () => handleCreateNativeBot(),
+                  })
+                }
                 disabled={isCreating || !instId || minPx <= 0 || maxPx <= minPx}
                 className="w-full py-2 px-3 rounded bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-black font-black text-xs flex items-center justify-center space-x-1.5 cursor-pointer shadow-[0_0_12px_rgba(16,185,129,0.4)]"
               >
@@ -3131,7 +3175,19 @@ export const OKXNativeGridPanel: React.FC<OKXNativeGridPanelProps> = ({
               {stoppedNativeBots.length > 0 && (
                 <button
                   type="button"
-                  onClick={handleClearStoppedBots}
+                  onClick={() =>
+                    setPendingConfirm({
+                      title: `Șterge TOȚI boții opriți (${stoppedNativeBots.length})`,
+                      description: 'Ștergi logic toți boții opriți din lista activă și din istoricul curent grid_bots.json?',
+                      details: [
+                        `Boți afectați: ${stoppedNativeBots.length}`,
+                        'Arhiva istorică (grid_bots_archive.json) și totalurile desk-ului rămân intacte.',
+                      ],
+                      confirmLabel: `Șterge ${stoppedNativeBots.length} Opriți`,
+                      tone: 'danger',
+                      onConfirm: () => handleClearStoppedBots(),
+                    })
+                  }
                   className="px-2 py-1 rounded bg-zinc-900 hover:bg-rose-950 text-rose-300 border border-rose-500/40 text-[10px] font-bold cursor-pointer"
                   title="Șterge toți boții opriți din această listă"
                 >
@@ -3338,7 +3394,19 @@ export const OKXNativeGridPanel: React.FC<OKXNativeGridPanelProps> = ({
                             </button>
                             <button
                               type="button"
-                              onClick={() => handleClosePositionOnly(b.algoId)}
+                              onClick={() =>
+                                setPendingConfirm({
+                                  title: `Închide Poziția la Piață (OKX)`,
+                                  description: `Trimiți close-position la prețul pieței pentru ${b.instId} (#${b.algoId})?`,
+                                  details: [
+                                    `Instrument: ${b.instId} · Mod: ${b.environment}`,
+                                    `PnL curent: ${Number(b.totalPnl || 0) >= 0 ? '+' : ''}$${Number(b.totalPnl || 0).toFixed(3)}`,
+                                  ],
+                                  confirmLabel: 'Închide Poziția Acum',
+                                  tone: 'danger',
+                                  onConfirm: () => handleClosePositionOnly(b.algoId),
+                                })
+                              }
                               className="px-2 py-1 rounded bg-zinc-900 hover:bg-amber-950 text-amber-300 border border-amber-500/40 text-[10px] font-bold cursor-pointer"
                               title="POST /api/v5/tradingBot/grid/close-position"
                             >
@@ -3346,7 +3414,19 @@ export const OKXNativeGridPanel: React.FC<OKXNativeGridPanelProps> = ({
                             </button>
                             <button
                               type="button"
-                              onClick={() => handleStopNativeBot(b.algoId, '1')}
+                              onClick={() =>
+                                setPendingConfirm({
+                                  title: `Oprește Bot + Închide Poziția (stopType 1)`,
+                                  description: `Oprești botul ${b.instId} (#${b.algoId}) și lichidezi poziția deschisă la piață?`,
+                                  details: [
+                                    `Instrument: ${b.instId} · Marjă: $${Number(b.sz || 0).toFixed(2)}`,
+                                    `PnL curent: ${Number(b.totalPnl || 0) >= 0 ? '+' : ''}$${Number(b.totalPnl || 0).toFixed(3)}`,
+                                  ],
+                                  confirmLabel: 'Oprește & Închide Poziția',
+                                  tone: 'danger',
+                                  onConfirm: () => handleStopNativeBot(b.algoId, '1'),
+                                })
+                              }
                               className="px-2 py-1 rounded bg-rose-600 hover:bg-rose-500 text-white text-[10px] font-black cursor-pointer"
                               title="Oprește botul și închide poziția la piață (stopType 1)"
                             >
@@ -3354,7 +3434,19 @@ export const OKXNativeGridPanel: React.FC<OKXNativeGridPanelProps> = ({
                             </button>
                             <button
                               type="button"
-                              onClick={() => handleStopNativeBot(b.algoId, '2')}
+                              onClick={() =>
+                                setPendingConfirm({
+                                  title: `Oprește Bot + Păstrează Poziția (stopType 2)`,
+                                  description: `Oprești grila ${b.instId} (#${b.algoId}) păstrând poziția deschisă pe OKX?`,
+                                  details: [
+                                    `Instrument: ${b.instId} · Atenție: poziția rămâne expusă pe cont fără grilă!`,
+                                    `PnL curent: ${Number(b.totalPnl || 0) >= 0 ? '+' : ''}$${Number(b.totalPnl || 0).toFixed(3)}`,
+                                  ],
+                                  confirmLabel: 'Oprește & Păstrează Poziția',
+                                  tone: 'warning',
+                                  onConfirm: () => handleStopNativeBot(b.algoId, '2'),
+                                })
+                              }
                               className="px-2 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-rose-300 border border-rose-500/40 text-[10px] font-bold cursor-pointer"
                               title="Oprește botul și păstrează poziția deschisă (stopType 2)"
                             >
@@ -3376,7 +3468,22 @@ export const OKXNativeGridPanel: React.FC<OKXNativeGridPanelProps> = ({
                             <button
                               type="button"
                               disabled={isCreating}
-                              onClick={() => handleRestartStoppedBot(b)}
+                              onClick={() => {
+                                const safeSz = parseFloat(
+                                  Math.max(5, Number(b.sz) || 0, Number(maxBudgetPerBot) || 5).toFixed(2)
+                                );
+                                setPendingConfirm({
+                                  title: `Repornește Bot LIVE pe OKX`,
+                                  description: `Lansezi un bot nou AUTO-LIMIT LIVE pe ${b.instId} cu parametrii botului #${b.algoId}?`,
+                                  details: [
+                                    `Interval: $${formatPrice(b.minPx)} – $${formatPrice(b.maxPx)} · ${b.gridNum} grile`,
+                                    `Marjă estimată: $${safeSz.toFixed(2)} @ ${b.lever || 1}x`,
+                                  ],
+                                  confirmLabel: 'Repornește LIVE',
+                                  tone: 'danger',
+                                  onConfirm: () => handleRestartStoppedBot(b),
+                                });
+                              }}
                               className="px-2 py-1 rounded bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-black text-[10px] font-black cursor-pointer"
                               title="Pornește un bot nou LIVE pe OKX cu aceeași configurație"
                             >
@@ -3392,7 +3499,16 @@ export const OKXNativeGridPanel: React.FC<OKXNativeGridPanelProps> = ({
                             </button>
                             <button
                               type="button"
-                              onClick={() => handleDeleteNativeBot(b.algoId, b.instId)}
+                              onClick={() =>
+                                setPendingConfirm({
+                                  title: `Șterge Bot Oprit #${b.algoId}`,
+                                  description: `Ștergi botul oprit ${b.instId} (#${b.algoId}) din listă?`,
+                                  details: [`Instrument: ${b.instId}`],
+                                  confirmLabel: 'Șterge din Listă',
+                                  tone: 'warning',
+                                  onConfirm: () => handleDeleteNativeBot(b.algoId, b.instId),
+                                })
+                              }
                               className="px-2 py-1 rounded bg-zinc-900 hover:bg-rose-950 text-rose-300 border border-rose-500/40 text-[10px] font-bold cursor-pointer"
                               title="Șterge acest bot oprit din listă"
                             >
@@ -3769,19 +3885,30 @@ export const OKXNativeGridPanel: React.FC<OKXNativeGridPanelProps> = ({
                             !activeVar.feeCheckPassed ||
                             isCreating
                           }
-                          onClick={() =>
-                            handleCreateNativeBot({
-                              ...opp,
-                              minPx: activeVar.minPx,
-                              maxPx: activeVar.maxPx,
-                              gridNum: activeVar.gridNum,
-                              lever: activeVar.lever,
-                              minInvestmentUSDT: activeVar.minInvestmentUSDT,
-                              recommendedInvestmentUSDT: computeBotInvestmentUSDT(
-                                activeVar.minInvestmentUSDT
-                              ),
-                            })
-                          }
+                          onClick={() => {
+                            const allocAmt = computeBotInvestmentUSDT(activeVar.minInvestmentUSDT);
+                            setPendingConfirm({
+                              title: `Confirmă Lansare LIVE AUTO-LIMIT (${opp.instId})`,
+                              description: `Deschizi grilă AUTO-LIMIT LIVE pe OKX EEA pentru ${opp.instId} [${activeVar.label}]?`,
+                              details: [
+                                `Interval: $${formatPrice(activeVar.minPx)} – $${formatPrice(activeVar.maxPx)} (±${activeVar.halfRangePct.toFixed(2)}%)`,
+                                `Grile: ${activeVar.gridNum} · Levier: ${activeVar.lever}x · Marjă: $${allocAmt.toFixed(2)}`,
+                                `SL/TP: -${stopLossPct}% / +${takeProfitPct}%`,
+                              ],
+                              confirmLabel: 'Lansează LIVE pe OKX',
+                              tone: 'danger',
+                              onConfirm: () =>
+                                handleCreateNativeBot({
+                                  ...opp,
+                                  minPx: activeVar.minPx,
+                                  maxPx: activeVar.maxPx,
+                                  gridNum: activeVar.gridNum,
+                                  lever: activeVar.lever,
+                                  minInvestmentUSDT: activeVar.minInvestmentUSDT,
+                                  recommendedInvestmentUSDT: allocAmt,
+                                }),
+                            });
+                          }}
                           className="px-2.5 py-1 rounded bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-black text-[10px] font-black cursor-pointer"
                           title={
                             !activeVar.feeCheckPassed
@@ -3879,6 +4006,11 @@ export const OKXNativeGridPanel: React.FC<OKXNativeGridPanelProps> = ({
           </div>
         </div>
       )}
+      <ConfirmActionModal
+        action={pendingConfirm}
+        isBusy={isSavingAp || isCreating || isSavingThresholds}
+        onClose={() => setPendingConfirm(null)}
+      />
     </div>
   );
 };

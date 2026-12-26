@@ -60,6 +60,7 @@ import { DeepSeekAgentPanel } from './DeepSeekAgentPanel';
 import { DeepSeekApiKeyCard } from './DeepSeekApiKeyCard';
 import { BtcXPerpSignalsPanel } from './BtcXPerpSignalsPanel';
 import { XPerpActiveBotsSupervisionPanel } from './XPerpActiveBotsSupervisionPanel';
+import { ConfirmActionModal, PendingConfirmAction } from './ConfirmActionModal';
 
 interface BloombergTerminalProps {
   status: BotStatusResponse | null;
@@ -547,6 +548,7 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
   const [showRestartConfirm, setShowRestartConfirm] = useState<boolean>(false);
   const [isRestartingServer, setIsRestartingServer] = useState<boolean>(false);
   const [isTogglingTelegram, setIsTogglingTelegram] = useState<boolean>(false);
+  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmAction | null>(null);
 
   const telegramNotificationsEnabled = status?.telegramStatus?.notificationsEnabled !== false;
   const telegramConfigured = Boolean(status?.telegramActive ?? status?.telegramStatus?.configured);
@@ -1096,18 +1098,6 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
   };
 
   const handleDeleteStoppedBot = async (botId: string) => {
-    // One click used to DELETE trading history with no dialog in front of it. The delete is now a
-    // soft delete (the row survives in the store and in the archive), but the intent still needs
-    // confirming.
-    if (
-      !window.confirm(
-        `Ștergi botul ${botId} din istorie?\n\n` +
-          'Rândul dispare din liste, dar rămâne în grid_bots.json și în arhivă, iar totalele ' +
-          'desk-ului (fees, arbitraje, PnL) nu se schimbă. Nu oprește niciun bot în funcțiune.'
-      )
-    ) {
-      return;
-    }
     try {
       await fetch(`/api/bot/grid/${botId}`, {
         method: 'DELETE',
@@ -1846,7 +1836,18 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
         <div className="flex items-center space-x-2 shrink-0 pl-2">
           {execMode === 'PAPER' && (
             <button
-              onClick={onResetPaper}
+              onClick={() =>
+                setPendingConfirm({
+                  title: 'Resetează Contul PAPER',
+                  description: 'Resetezi soldul și boții simulați din modul PAPER?',
+                  details: [
+                    'Afectează exclusiv modul PAPER; boții LIVE pe OKX EEA nu sunt atinși.',
+                  ],
+                  confirmLabel: 'Resetează PAPER',
+                  tone: 'warning',
+                  onConfirm: () => onResetPaper(),
+                })
+              }
               className="px-2 py-1 rounded text-[10px] bg-zinc-900 hover:bg-zinc-800 text-amber-300 border border-amber-500/30 cursor-pointer whitespace-nowrap"
             >
               Reset Paper
@@ -2309,7 +2310,18 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
                         value={leverage}
                         onChange={(e) => {
                           const nextLev = parseInt(e.target.value, 10) || 1;
-                          syncLeverageAndMarginMode(nextLev, marginMode);
+                          if (nextLev === leverage) return;
+                          setPendingConfirm({
+                            title: `Modifică Levierul (${leverage}x → ${nextLev}x)`,
+                            description: `Aplici noul levier ${nextLev}x (${marginMode.toUpperCase()}) în configurația TB5 / OKX?`,
+                            details: [
+                              `Levier curent: ${leverage}x · Levier nou: ${nextLev}x`,
+                              `Mod marjă: ${marginMode.toUpperCase()}`,
+                            ],
+                            confirmLabel: `Setează ${nextLev}x`,
+                            tone: nextLev >= 10 ? 'danger' : 'warning',
+                            onConfirm: () => syncLeverageAndMarginMode(nextLev, marginMode),
+                          });
                         }}
                         className="w-full bg-zinc-900 border border-amber-500/50 rounded px-2.5 py-1.5 text-xs text-amber-300 font-bold"
                       >
@@ -2328,7 +2340,18 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
                         value={marginMode}
                         onChange={(e) => {
                           const nextMode = e.target.value as 'cross' | 'isolated';
-                          syncLeverageAndMarginMode(leverage, nextMode);
+                          if (nextMode === marginMode) return;
+                          setPendingConfirm({
+                            title: `Schimbă Modul de Marjă (${marginMode.toUpperCase()} → ${nextMode.toUpperCase()})`,
+                            description: `Comuți modul de marjă la ${nextMode.toUpperCase()} (${leverage}x)?`,
+                            details: [
+                              `Mod curent: ${marginMode.toUpperCase()} · Mod nou: ${nextMode.toUpperCase()}`,
+                              `Levier: ${leverage}x`,
+                            ],
+                            confirmLabel: `Setează ${nextMode.toUpperCase()}`,
+                            tone: 'warning',
+                            onConfirm: () => syncLeverageAndMarginMode(leverage, nextMode),
+                          });
                         }}
                         className="w-full bg-zinc-900 border border-zinc-700 rounded px-2.5 py-1.5 text-xs text-white font-bold"
                       >
@@ -2536,7 +2559,20 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
               <div className="pt-2 border-t border-amber-500/30 flex flex-col sm:flex-row gap-2">
                 <button
                   type="button"
-                  onClick={handleCreateAndStartGridBot}
+                  onClick={() =>
+                    setPendingConfirm({
+                      title: `Lansează Bot Neutral Grid (${execMode})`,
+                      description: `Pornești un bot Neutral Grid pe ${selectedSymbol} în modul ${execMode}?`,
+                      details: [
+                        `Interval: $${formatPrice(Number(lowerPrice))} – $${formatPrice(Number(upperPrice))} · ${gridCount} trepte (${gridType})`,
+                        `Marjă: $${Number(marginInvestedUSDT).toFixed(2)} @ ${leverage}x ${marginMode.toUpperCase()}`,
+                        `SL: -${stopLossPct}% / TP: +${takeProfitPct}%`,
+                      ],
+                      confirmLabel: `Lansează (${execMode})`,
+                      tone: execMode === 'LIVE' ? 'danger' : 'warning',
+                      onConfirm: () => handleCreateAndStartGridBot(),
+                    })
+                  }
                   disabled={isCreatingBot || isKillSwitch || !selectedSymbol || lowerPrice <= 0 || upperPrice <= 0}
                   className="flex-1 py-2.5 px-4 rounded bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-black font-black text-xs tracking-wider flex items-center justify-center space-x-2 cursor-pointer shadow-[0_0_15px_rgba(16,185,129,0.4)]"
                 >
@@ -2552,7 +2588,19 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
 
                 <button
                   type="button"
-                  onClick={handleSaveDefaultSettings}
+                  onClick={() =>
+                    setPendingConfirm({
+                      title: 'Salvează Setările Implicite Neutral Grid',
+                      description: `Salvezi parametrii impliciți pentru ${selectedSymbol || 'Neutral Grid'} în configurația TB5?`,
+                      details: [
+                        `Grile: ${gridCount} (${gridType}) · Marjă: $${marginInvestedUSDT} @ ${leverage}x ${marginMode.toUpperCase()}`,
+                        `SL: -${stopLossPct}% / TP: +${takeProfitPct}%`,
+                      ],
+                      confirmLabel: 'Salvează Setările',
+                      tone: 'warning',
+                      onConfirm: () => handleSaveDefaultSettings(),
+                    })
+                  }
                   className="py-2.5 px-3 rounded bg-zinc-900 hover:bg-zinc-800 text-amber-300 border border-amber-500/40 font-bold text-xs flex items-center justify-center space-x-1.5 cursor-pointer"
                 >
                   <Save className="w-3.5 h-3.5" />
@@ -2735,7 +2783,19 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
                                     [SL / TP]
                                   </button>
                                   <button
-                                    onClick={() => handleStopGridBot(bot.botId, bot.symbol)}
+                                    onClick={() =>
+                                      setPendingConfirm({
+                                        title: `Oprește Bot Grid ${bot.symbol}`,
+                                        description: `Oprești botul ${bot.symbol} (#${bot.botId}) și anulezi ordinele limit deschise?`,
+                                        details: [
+                                          `Mod: ${bot.executionMode} · Trepte: ${bot.config.gridCount}`,
+                                          `PnL net curent: ${bot.totalNetPnlUSDT >= 0 ? '+' : ''}$${bot.totalNetPnlUSDT.toFixed(2)}`,
+                                        ],
+                                        confirmLabel: 'Oprește Botul',
+                                        tone: 'danger',
+                                        onConfirm: () => handleStopGridBot(bot.botId, bot.symbol),
+                                      })
+                                    }
                                     className="px-2.5 py-1 bg-rose-600 hover:bg-rose-500 text-white rounded text-[11px] font-bold flex items-center space-x-1 cursor-pointer"
                                   >
                                     <Square className="w-3 h-3 fill-current" />
@@ -2745,7 +2805,18 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
                               )}
                               {bot.status !== 'RUNNING' && (
                                 <button
-                                  onClick={() => handleDeleteStoppedBot(bot.botId)}
+                                  onClick={() =>
+                                    setPendingConfirm({
+                                      title: `Șterge Bot ${bot.symbol} din listă`,
+                                      description: `Elimini botul oprit ${bot.symbol} (#${bot.botId}) din istoricul curent?`,
+                                      details: [
+                                        'Rândul rămâne în arhivă, iar totalurile desk-ului nu se modifică.',
+                                      ],
+                                      confirmLabel: 'Șterge din Istoric',
+                                      tone: 'warning',
+                                      onConfirm: () => handleDeleteStoppedBot(bot.botId),
+                                    })
+                                  }
                                   className="px-2 py-1 bg-zinc-900 hover:bg-rose-950 text-zinc-400 hover:text-rose-300 border border-zinc-700 rounded text-[11px] cursor-pointer"
                                   title="Șterge din istoric"
                                 >
@@ -2935,7 +3006,21 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
 
                   <button
                     type="button"
-                    onClick={() => handleSaveAutopilot(!apEnabled)}
+                    onClick={() => {
+                      const nextOn = !apEnabled;
+                      setPendingConfirm({
+                        title: `${nextOn ? 'Activează' : 'Oprește'} AUTOPILOT (${execMode})`,
+                        description: nextOn
+                          ? 'Autopilotul va putea lansa automat boți noi când apar candidați peste scorul minim.'
+                          : 'Autopilotul va fi oprit; boții deja activi rămân în execuție.',
+                        details: [
+                          `Buget/Bot: $${apMarginPerBot} · Max Boți: ${apMaxBots} · Scor Min: ≥${apMinScore}`,
+                        ],
+                        confirmLabel: nextOn ? 'Activează Autopilot' : 'Oprește Autopilot',
+                        tone: nextOn && execMode === 'LIVE' ? 'danger' : 'warning',
+                        onConfirm: () => handleSaveAutopilot(nextOn),
+                      });
+                    }}
                     disabled={isSavingAutopilot}
                     className={`px-3 py-1.5 rounded text-xs font-black cursor-pointer transition-all ${
                       apEnabled
@@ -3071,8 +3156,18 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
                         value={apDefaultLeverage}
                         onChange={(e) => {
                           const nextLev = parseInt(e.target.value, 10) || 3;
-                          setApUseAnalyzerLeverage(false);
-                          syncLeverageAndMarginMode(nextLev, apMarginMode);
+                          if (nextLev === apDefaultLeverage) return;
+                          setPendingConfirm({
+                            title: `Modifică Levier Implicit Autopilot (${apDefaultLeverage}x → ${nextLev}x)`,
+                            description: `Aplici levierul ${nextLev}x (${apMarginMode.toUpperCase()}) în configurația Autopilot / OKX?`,
+                            details: [`Levier nou: ${nextLev}x`, `Mod marjă: ${apMarginMode.toUpperCase()}`],
+                            confirmLabel: `Setează ${nextLev}x`,
+                            tone: nextLev >= 10 ? 'danger' : 'warning',
+                            onConfirm: () => {
+                              setApUseAnalyzerLeverage(false);
+                              syncLeverageAndMarginMode(nextLev, apMarginMode);
+                            },
+                          });
                         }}
                         className="w-full bg-zinc-900 border border-amber-500/40 rounded px-2 py-1.5 text-xs text-amber-300 font-bold"
                       >
@@ -3091,7 +3186,15 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
                         value={apMarginMode}
                         onChange={(e) => {
                           const nextMode = e.target.value as 'cross' | 'isolated';
-                          syncLeverageAndMarginMode(apDefaultLeverage, nextMode);
+                          if (nextMode === apMarginMode) return;
+                          setPendingConfirm({
+                            title: `Schimbă Mod Marjă Autopilot (${apMarginMode.toUpperCase()} → ${nextMode.toUpperCase()})`,
+                            description: `Comuți modul de marjă Autopilot la ${nextMode.toUpperCase()}?`,
+                            details: [`Mod nou: ${nextMode.toUpperCase()} · Levier: ${apDefaultLeverage}x`],
+                            confirmLabel: `Setează ${nextMode.toUpperCase()}`,
+                            tone: 'warning',
+                            onConfirm: () => syncLeverageAndMarginMode(apDefaultLeverage, nextMode),
+                          });
                         }}
                         className="w-full bg-zinc-900 border border-zinc-700 rounded px-2 py-1.5 text-xs text-white font-bold"
                       >
@@ -3199,7 +3302,19 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
               <div className="pt-2 border-t border-cyan-500/30 flex flex-col sm:flex-row gap-2">
                 <button
                   type="button"
-                  onClick={() => handleSaveAutopilot()}
+                  onClick={() =>
+                    setPendingConfirm({
+                      title: 'Salvează Setările Autopilot',
+                      description: `Aplici setările curente Autopilot (${apEnabled ? 'ON' : 'OFF'})?`,
+                      details: [
+                        `Scor Min: ≥${apMinScore} · Max Boți: ${apMaxBots} · Marjă/Bot: $${apMarginPerBot}`,
+                        `SL: -${apStopLossPct}% / TP: +${apTakeProfitPct}%`,
+                      ],
+                      confirmLabel: 'Salvează Setări Autopilot',
+                      tone: 'warning',
+                      onConfirm: () => handleSaveAutopilot(),
+                    })
+                  }
                   disabled={isSavingAutopilot}
                   className="flex-1 py-2.5 px-3 rounded bg-cyan-500 hover:bg-cyan-400 text-black font-black text-xs flex items-center justify-center space-x-1.5 cursor-pointer"
                 >
@@ -3210,7 +3325,19 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={handleRunAutopilotNow}
+                  onClick={() =>
+                    setPendingConfirm({
+                      title: `Execută Ciclu Autopilot Acum (${execMode})`,
+                      description: 'Rulezi imediat o evaluare Autopilot care poate lansa boți dacă există candidați eligibili?',
+                      details: [
+                        `Mod execuție: ${execMode} · Scor Min: ≥${apMinScore}`,
+                        `Buget / Bot: $${apMarginPerBot}`,
+                      ],
+                      confirmLabel: 'Rulează Autopilot Acum',
+                      tone: execMode === 'LIVE' ? 'danger' : 'warning',
+                      onConfirm: () => handleRunAutopilotNow(),
+                    })
+                  }
                   disabled={isRunningAutopilotNow || isKillSwitch}
                   className="py-2.5 px-3 rounded bg-amber-500 hover:bg-amber-400 text-black font-black text-xs flex items-center justify-center space-x-1.5 cursor-pointer"
                 >
@@ -3331,12 +3458,21 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
                       key={sec}
                       type="button"
                       onClick={() => {
-                        setApScanIntervalSec(sec);
-                        fetch('/api/bot/grid/autopilot', {
-                          method: 'POST',
-                          headers: authHeaders(),
-                          body: JSON.stringify({ scanIntervalSec: sec }),
-                        }).then(() => onRefresh());
+                        if (sec === apScanIntervalSec) return;
+                        setPendingConfirm({
+                          title: `Schimbă Intervalul de Scanare (${apScanIntervalSec}s → ${sec}s)`,
+                          description: `Setezi intervalul automat de scanare al Autopilotului la ${sec} secunde?`,
+                          confirmLabel: `Setează ${sec}s`,
+                          tone: 'info',
+                          onConfirm: () => {
+                            setApScanIntervalSec(sec);
+                            fetch('/api/bot/grid/autopilot', {
+                              method: 'POST',
+                              headers: authHeaders(),
+                              body: JSON.stringify({ scanIntervalSec: sec }),
+                            }).then(() => onRefresh());
+                          },
+                        });
                       }}
                       className={`px-1.5 py-0.5 rounded text-[10px] font-bold cursor-pointer ${
                         apScanIntervalSec === sec
@@ -3351,7 +3487,19 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
 
                 <button
                   type="button"
-                  onClick={() => handleSaveAutopilot(!apEnabled)}
+                  onClick={() => {
+                    const nextOn = !apEnabled;
+                    setPendingConfirm({
+                      title: `${nextOn ? 'Activează' : 'Oprește'} AUTOPILOT (${execMode})`,
+                      description: nextOn
+                        ? 'Autopilotul va putea lansa automat boți noi când scorul candidaților este eligibil.'
+                        : 'Autopilotul va fi oprit.',
+                      details: [`Scor Minim: ≥${apMinScore} · Max Boți: ${apMaxBots}`],
+                      confirmLabel: nextOn ? 'Activează Autopilot' : 'Oprește Autopilot',
+                      tone: nextOn && execMode === 'LIVE' ? 'danger' : 'warning',
+                      onConfirm: () => handleSaveAutopilot(nextOn),
+                    });
+                  }}
                   className={`px-3 py-1.5 rounded font-black text-xs flex items-center space-x-1.5 cursor-pointer ${
                     apEnabled
                       ? 'bg-cyan-500 text-black'
@@ -3446,7 +3594,27 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
                       <td className="py-2 px-2">
                         <div className="flex items-center space-x-1.5">
                           <button
-                            onClick={() => handleDirectLaunchCandidate(cand)}
+                            onClick={() => {
+                              const budget =
+                                Number(nativeGridAutopilot?.maxBudgetPerBotUSDT) ||
+                                Number(apMarginPerBot) ||
+                                15;
+                              const lev =
+                                Number(cand.recommendedLeverage) ||
+                                Number(nativeGridAutopilot?.maxLeverage) ||
+                                3;
+                              setPendingConfirm({
+                                title: `Lansează Grilă LIVE (${cand.symbol})`,
+                                description: `Deschizi imediat o grilă AUTO-LIMIT LIVE pe OKX EEA pentru ${cand.symbol}?`,
+                                details: [
+                                  `Interval: $${formatPrice(cand.recommendedLowerPrice)} – $${formatPrice(cand.recommendedUpperPrice)}`,
+                                  `Trepte: ${cand.recommendedGridCount} · Levier: ${lev}x · Buget: $${budget}`,
+                                ],
+                                confirmLabel: 'Lansează LIVE pe OKX',
+                                tone: 'danger',
+                                onConfirm: () => handleDirectLaunchCandidate(cand),
+                              });
+                            }}
                             disabled={isCreatingBot || isKillSwitch}
                             className="px-2.5 py-1 bg-emerald-500 hover:bg-emerald-400 text-black font-black rounded text-[11px] cursor-pointer"
                             title="Lansează imediat botul cu parametrii recomandați"
@@ -3528,7 +3696,16 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
                 </button>
                 {onClearOrders && (
                   <button
-                    onClick={onClearOrders}
+                    onClick={() =>
+                      setPendingConfirm({
+                        title: 'Șterge Istoricul Ordinelor (.data/orders.json)',
+                        description: `Golești registrul local cu cele ${orders.length} ordine salvate?`,
+                        details: ['Această acțiune nu anulează ordinele active de pe OKX.'],
+                        confirmLabel: 'Șterge Istoric Ordine',
+                        tone: 'danger',
+                        onConfirm: () => onClearOrders(),
+                      })
+                    }
                     className="px-2.5 py-1 rounded bg-zinc-900 hover:bg-rose-950 text-zinc-300 hover:text-rose-300 border border-zinc-700 text-[11px] font-bold cursor-pointer"
                   >
                     Șterge Istoric Ordine (.data/orders.json)
@@ -3771,7 +3948,15 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
                 </button>
                 {onClearLogs && (
                   <button
-                    onClick={onClearLogs}
+                    onClick={() =>
+                      setPendingConfirm({
+                        title: 'Golește Jurnalul de Audit',
+                        description: `Ștergi toate cele ${logs.length} înregistrări din Grid Journal?`,
+                        confirmLabel: 'Golește Jurnalul',
+                        tone: 'danger',
+                        onConfirm: () => onClearLogs(),
+                      })
+                    }
                     className="px-2.5 py-1 bg-zinc-900 hover:bg-zinc-800 text-zinc-300 border border-zinc-700 rounded text-xs cursor-pointer"
                   >
                     Golește Jurnalul
@@ -3817,7 +4002,17 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
                 <div className="flex items-center bg-black border border-amber-500/40 rounded p-0.5 text-xs">
                   <button
                     type="button"
-                    onClick={() => onSwitchMode('PAPER')}
+                    onClick={() => {
+                      if (execMode === 'PAPER') return;
+                      setPendingConfirm({
+                        title: 'Comută Execuția în Modul PAPER',
+                        description: 'Schimbi modul de execuție al terminalului din LIVE OKX în PAPER (simulat)?',
+                        details: ['Boții deja activi pe OKX nu sunt opriți automat.'],
+                        confirmLabel: 'Comută în PAPER',
+                        tone: 'warning',
+                        onConfirm: () => onSwitchMode('PAPER'),
+                      });
+                    }}
                     className={`px-2.5 py-1 rounded font-bold cursor-pointer transition-colors ${
                       execMode === 'PAPER'
                         ? 'bg-emerald-500 text-black'
@@ -3828,7 +4023,19 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={() => onSwitchMode('LIVE')}
+                    onClick={() => {
+                      if (execMode === 'LIVE') return;
+                      setPendingConfirm({
+                        title: 'ATENTIE: Comută Execuția în LIVE OKX',
+                        description: 'Comuți terminalul în modul LIVE OKX EEA (fonduri și ordine reale)?',
+                        details: [
+                          'Orice lansare manuală sau automată ulterioară va executa tranzacții reale pe contul OKX.',
+                        ],
+                        confirmLabel: 'Confirmă LIVE OKX',
+                        tone: 'danger',
+                        onConfirm: () => onSwitchMode('LIVE'),
+                      });
+                    }}
                     className={`px-2.5 py-1 rounded font-bold cursor-pointer transition-colors ${
                       execMode === 'LIVE'
                         ? 'bg-rose-600 text-white animate-pulse'
@@ -3843,7 +4050,19 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
                 <button
                   type="button"
                   disabled={isTogglingTelegram}
-                  onClick={handleToggleTelegramClick}
+                  onClick={() => {
+                    const nextTg = !telegramNotificationsEnabled;
+                    setPendingConfirm({
+                      title: `${nextTg ? 'Pornește' : 'Oprește'} Mesajele Telegram Global`,
+                      description: nextTg
+                        ? 'Reiei trimiterea alertelor și rapoartelor TB5 către Telegram?'
+                        : 'Oprești global trimiterea mesajelor Telegram din TB5?',
+                      details: [`Stare nouă: ${nextTg ? 'TG: ON' : 'TG: OFF'}`],
+                      confirmLabel: nextTg ? 'Pornește TG' : 'Oprește TG',
+                      tone: 'warning',
+                      onConfirm: () => handleToggleTelegramClick(),
+                    });
+                  }}
                   className={`px-2.5 py-1.5 rounded font-bold text-xs flex items-center space-x-1.5 cursor-pointer border transition-colors ${
                     telegramNotificationsEnabled
                       ? 'bg-emerald-950/70 border-emerald-500/60 text-emerald-300 hover:bg-emerald-900/70'
@@ -4003,37 +4222,48 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
                 <div className="flex space-x-2 pt-2">
                   <button
                     type="button"
-                    onClick={async () => {
-                      const cleanKey = apiKeyInput.trim();
-                      const cleanSecret = secretKeyInput.trim();
-                      const cleanPass = passphraseInput.trim();
-                      try {
-                        localStorage.setItem(
-                          'tb5_okx_creds_backup',
-                          JSON.stringify({
-                            apiKey: cleanKey,
-                            secretKey: cleanSecret,
-                            passphrase: cleanPass,
-                            testnet: okxDemoMode,
-                            region: okxRegionInput,
-                          })
-                        );
-                      } catch {}
-                      if (!onUpdateCredentials) return;
-                      const res = await onUpdateCredentials(
-                        cleanKey,
-                        cleanSecret,
-                        cleanPass,
-                        okxDemoMode,
-                        okxRegionInput
-                      );
-                      if (res?.success) {
-                        setLocalBanner({
-                          type: 'success',
-                          text: `Cheile OKX (${okxDemoMode ? 'DEMO' : 'LIVE'} / ${okxRegionInput}) au fost salvate persistent pe server și în backup-ul local.`,
-                        });
-                      }
-                    }}
+                    onClick={() =>
+                      setPendingConfirm({
+                        title: 'Salvează Acreditările API OKX',
+                        description: `Salvezi noile chei OKX (${okxDemoMode ? 'Cont DEMO' : 'Cont REAL LIVE'} / ${okxRegionInput}) pe server și în backup?`,
+                        details: [
+                          `Regiune: ${okxRegionInput} · Tip cont: ${okxDemoMode ? 'DEMO' : 'LIVE'}`,
+                        ],
+                        confirmLabel: 'Salvează Cheile OKX',
+                        tone: okxDemoMode ? 'warning' : 'danger',
+                        onConfirm: async () => {
+                          const cleanKey = apiKeyInput.trim();
+                          const cleanSecret = secretKeyInput.trim();
+                          const cleanPass = passphraseInput.trim();
+                          try {
+                            localStorage.setItem(
+                              'tb5_okx_creds_backup',
+                              JSON.stringify({
+                                apiKey: cleanKey,
+                                secretKey: cleanSecret,
+                                passphrase: cleanPass,
+                                testnet: okxDemoMode,
+                                region: okxRegionInput,
+                              })
+                            );
+                          } catch {}
+                          if (!onUpdateCredentials) return;
+                          const res = await onUpdateCredentials(
+                            cleanKey,
+                            cleanSecret,
+                            cleanPass,
+                            okxDemoMode,
+                            okxRegionInput
+                          );
+                          if (res?.success) {
+                            setLocalBanner({
+                              type: 'success',
+                              text: `Cheile OKX (${okxDemoMode ? 'DEMO' : 'LIVE'} / ${okxRegionInput}) au fost salvate persistent pe server și în backup-ul local.`,
+                            });
+                          }
+                        },
+                      })
+                    }
                     className="flex-1 py-2 bg-amber-500 hover:bg-amber-400 text-black font-black rounded cursor-pointer"
                   >
                     Salvează Cheile OKX
@@ -4125,7 +4355,19 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
                   <button
                     type="button"
                     disabled={isTogglingTelegram}
-                    onClick={handleToggleTelegramClick}
+                    onClick={() => {
+                      const nextTg = !telegramNotificationsEnabled;
+                      setPendingConfirm({
+                        title: `${nextTg ? 'Pornește' : 'Oprește'} Mesajele Telegram Global`,
+                        description: nextTg
+                          ? 'Reiei trimiterea alertelor și rapoartelor TB5 către Telegram?'
+                          : 'Oprești global trimiterea mesajelor Telegram din TB5?',
+                        details: [`Stare nouă: ${nextTg ? 'MESAJE TELEGRAM: ON' : 'MESAJE TELEGRAM: OFF'}`],
+                        confirmLabel: nextTg ? 'Pornește Telegram' : 'Oprește Telegram',
+                        tone: 'warning',
+                        onConfirm: () => handleToggleTelegramClick(),
+                      });
+                    }}
                     className={`px-2.5 py-1 rounded text-xs font-bold flex items-center gap-1.5 cursor-pointer border transition-colors ${
                       telegramNotificationsEnabled
                         ? 'bg-emerald-950/80 border-emerald-500/60 text-emerald-300 hover:bg-emerald-900/80'
@@ -4167,11 +4409,20 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
                 <div className="flex space-x-2">
                   <button
                     type="button"
-                    onClick={async () => {
-                      if (!onSaveTelegramConfig) return;
-                      const r = await onSaveTelegramConfig(tgToken, tgChatId);
-                      setTgTestResult(r);
-                    }}
+                    onClick={() =>
+                      setPendingConfirm({
+                        title: 'Salvează Configurația Telegram',
+                        description: 'Suprascrii Bot Token-ul și Chat ID-ul Telegram pe server?',
+                        details: [`Chat ID: ${tgChatId || '(nespecificat)'}`],
+                        confirmLabel: 'Salvează Telegram',
+                        tone: 'warning',
+                        onConfirm: async () => {
+                          if (!onSaveTelegramConfig) return;
+                          const r = await onSaveTelegramConfig(tgToken, tgChatId);
+                          setTgTestResult(r);
+                        },
+                      })
+                    }
                     className="px-3 py-1.5 bg-amber-500 text-black font-bold rounded text-xs cursor-pointer"
                   >
                     Salvează Telegram
@@ -4225,23 +4476,39 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
                       />
                       <button
                         type="button"
-                        onClick={() => {
-                          if (onUpdateControlToken) {
-                            onUpdateControlToken(tokenInput);
-                          }
-                        }}
+                        onClick={() =>
+                          setPendingConfirm({
+                            title: 'Actualizează Bot Control Token',
+                            description: 'Salvezi noul token local de autorizare pentru comenzile critice?',
+                            confirmLabel: 'Salvează Token',
+                            tone: 'warning',
+                            onConfirm: () => {
+                              if (onUpdateControlToken) {
+                                onUpdateControlToken(tokenInput);
+                              }
+                            },
+                          })
+                        }
                         className="px-3 py-1.5 bg-amber-500 text-black font-bold rounded text-xs cursor-pointer hover:bg-amber-400 whitespace-nowrap"
                       >
                         Salvează Token
                       </button>
                       <button
                         type="button"
-                        onClick={() => {
-                          setTokenInput('tradebot5_admin_token');
-                          if (onUpdateControlToken) {
-                            onUpdateControlToken('tradebot5_admin_token');
-                          }
-                        }}
+                        onClick={() =>
+                          setPendingConfirm({
+                            title: 'Resetează Token-ul la Default',
+                            description: 'Resetezi Bot Control Token-ul local la valoarea implicită de dev (tradebot5_admin_token)?',
+                            confirmLabel: 'Resetează Token',
+                            tone: 'warning',
+                            onConfirm: () => {
+                              setTokenInput('tradebot5_admin_token');
+                              if (onUpdateControlToken) {
+                                onUpdateControlToken('tradebot5_admin_token');
+                              }
+                            },
+                          })
+                        }
                         className="px-3 py-1.5 bg-zinc-900 border border-zinc-700 text-zinc-300 font-bold rounded text-xs cursor-pointer hover:bg-zinc-800 whitespace-nowrap"
                         title="Resetează la tokenul de dev implicit"
                       >
@@ -4606,12 +4873,12 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
               </div>
             )}
 
-            <div className="flex items-center justify-end space-x-2.5 pt-2 border-t border-zinc-800">
+            <div className="flex flex-col-reverse sm:flex-row sm:items-center sm:justify-end gap-2 pt-2 border-t border-zinc-800">
               <button
                 type="button"
                 disabled={isExecutingKillSwitch}
                 onClick={() => setShowKillSwitchConfirm(false)}
-                className="px-4 py-2 bg-zinc-900 hover:bg-zinc-800 text-zinc-200 border border-zinc-700 font-bold rounded text-xs cursor-pointer transition-colors"
+                className="w-full sm:w-auto min-h-[44px] sm:min-h-[38px] px-4 py-2 bg-zinc-900 hover:bg-zinc-800 text-zinc-200 border border-zinc-700 font-bold rounded text-xs cursor-pointer transition-colors"
               >
                 ANULEAZĂ (RENUNȚĂ)
               </button>
@@ -4627,13 +4894,13 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
                     setShowKillSwitchConfirm(false);
                   }
                 }}
-                className={`px-4 py-2 font-black rounded text-xs flex items-center space-x-1.5 cursor-pointer transition-all ${
+                className={`w-full sm:w-auto min-h-[44px] sm:min-h-[38px] px-4 py-2 font-black rounded text-xs flex items-center justify-center space-x-1.5 cursor-pointer transition-all ${
                   isKillSwitch
                     ? 'bg-emerald-500 hover:bg-emerald-400 text-black shadow-[0_0_15px_rgba(16,185,129,0.4)]'
                     : 'bg-rose-600 hover:bg-rose-500 text-white border border-rose-400 shadow-[0_0_15px_rgba(244,63,94,0.5)]'
                 }`}
               >
-                <ShieldAlert className="w-4 h-4" />
+                <ShieldAlert className="w-4 h-4 shrink-0" />
                 <span>
                   {isExecutingKillSwitch
                     ? 'SE EXECUTĂ...'
@@ -4698,12 +4965,12 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
               </ul>
             </div>
 
-            <div className="flex items-center justify-end space-x-2.5 pt-2 border-t border-zinc-800">
+            <div className="flex flex-col-reverse sm:flex-row sm:items-center sm:justify-end gap-2 pt-2 border-t border-zinc-800">
               <button
                 type="button"
                 disabled={isRestartingServer}
                 onClick={() => setShowRestartConfirm(false)}
-                className="px-4 py-2 bg-zinc-900 hover:bg-zinc-800 text-zinc-200 border border-zinc-700 font-bold rounded text-xs cursor-pointer"
+                className="w-full sm:w-auto min-h-[44px] sm:min-h-[38px] px-4 py-2 bg-zinc-900 hover:bg-zinc-800 text-zinc-200 border border-zinc-700 font-bold rounded text-xs cursor-pointer"
               >
                 ANULEAZĂ
               </button>
@@ -4711,9 +4978,9 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
                 type="button"
                 disabled={isRestartingServer}
                 onClick={() => void handleRestartServer()}
-                className="px-4 py-2 bg-cyan-500 hover:bg-cyan-400 text-black font-black rounded text-xs flex items-center space-x-1.5 cursor-pointer"
+                className="w-full sm:w-auto min-h-[44px] sm:min-h-[38px] px-4 py-2 bg-cyan-500 hover:bg-cyan-400 text-black font-black rounded text-xs flex items-center justify-center space-x-1.5 cursor-pointer"
               >
-                <RefreshCw className="w-4 h-4" />
+                <RefreshCw className="w-4 h-4 shrink-0" />
                 <span>CONFIRMĂ RESTART SERVER</span>
               </button>
             </div>
@@ -4943,6 +5210,16 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
           <span>Agent</span>
         </button>
       </nav>
+      <ConfirmActionModal
+        action={pendingConfirm}
+        isBusy={
+          isCreatingBot ||
+          isSavingAutopilot ||
+          isRunningAutopilotNow ||
+          isTogglingTelegram
+        }
+        onClose={() => setPendingConfirm(null)}
+      />
     </div>
   );
 };

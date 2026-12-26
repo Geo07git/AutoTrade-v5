@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Download, X } from 'lucide-react';
+import { ConfirmActionModal, PendingConfirmAction } from './ConfirmActionModal';
 
 /**
  * Proactive "update available" badge.
@@ -80,6 +81,7 @@ export const RepoUpdateBadge: React.FC<RepoUpdateBadgeProps> = ({
   const [checking, setChecking] = useState<boolean>(false);
   // Dismissed per remote revision: a new update must reappear, a dismissed one stays dismissed.
   const [dismissedKey, setDismissedKey] = useState<string | null>(null);
+  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmAction | null>(null);
   const aliveRef = useRef<boolean>(true);
   const syncingRef = useRef<boolean>(false);
 
@@ -213,45 +215,10 @@ export const RepoUpdateBadge: React.FC<RepoUpdateBadgeProps> = ({
     }
   };
 
-  const handleSync = async () => {
+  const executeSync = async () => {
     if (!status || syncingRef.current) return;
 
-    if (status.blockedReason) {
-      notify('error', status.blockedReason);
-      return;
-    }
-
-    const commitPreview = (status.incomingCommits || [])
-      .slice(0, 5)
-      .map((c) => `- ${c.sha} ${c.subject}`)
-      .join('\n');
-
     const staleOnly = Boolean(status.stale) && status.behind === 0;
-
-    // The click on the badge IS the decision. A docs-only pull changes nothing that is running,
-    // so it goes straight through; only a pull that will replace the running process stops to be
-    // read first. That is the single question worth asking, and it is asked once.
-    if (status.restartRequired) {
-      const confirmed = window.confirm(
-        staleOnly
-          ? `Repornesc serverul ca sa incarce codul de pe disc?\n\n` +
-            `Procesul ruleaza ${status.runningSha || '?'}, discul are ${status.headSha}.\n\n` +
-            'Ce se intampla:\n' +
-            '1. npm run lint pe arborele curent\n' +
-            '2. repornire automata: copie .data/, shutdown curat, pornire, /api/health\n' +
-            '\nDaca lint-ul pica, serverul vechi ramane sus si functional.\n' +
-            `Log: ${syncLogPath}`
-          : `Aduc ${status.behind} commit(uri) de pe origin/${status.branch || 'main'}?\n\n` +
-            (commitPreview ? `${commitPreview}\n\n` : '') +
-            'Ce se intampla, in ordine:\n' +
-            '1. git pull --ff-only (fara merge, fara rebase; refuza daca ai modificari locale)\n' +
-            '2. npm run lint pe codul nou\n' +
-            '3. repornire automata: copie .data/, shutdown curat, pornire, /api/health\n' +
-            '\nDaca lint-ul pica, serverul vechi ramane sus si functional.\n' +
-            `Log: ${syncLogPath}`
-      );
-      if (!confirmed) return;
-    }
 
     syncingRef.current = true;
     setSyncing(true);
@@ -370,11 +337,49 @@ export const RepoUpdateBadge: React.FC<RepoUpdateBadgeProps> = ({
     );
   };
 
+  const requestSyncConfirm = () => {
+    if (!status || syncingRef.current) return;
+    if (status.blockedReason) {
+      notify('error', status.blockedReason);
+      return;
+    }
+    const staleOnly = Boolean(status.stale) && status.behind === 0;
+    const commitDetails = (status.incomingCommits || [])
+      .slice(0, 5)
+      .map((c) => `${c.sha} ${c.subject}`);
+
+    setPendingConfirm({
+      title: staleOnly
+        ? 'Repornești serverul pentru a încărca codul nou?'
+        : `Aduci ${status.behind} commit(uri) de pe origin/${status.branch || 'main'}?`,
+      subtitle: staleOnly
+        ? `Proces: ${status.runningSha || '?'} -> Disc: ${status.headSha}`
+        : `${status.headSha} -> ${status.remoteSha}`,
+      description: staleOnly
+        ? 'Se va rula npm run lint pe arborele curent, apoi serverul va face backup .data/, shutdown curat și repornire.'
+        : status.restartRequired
+        ? 'Se va executa git pull --ff-only, npm run lint și repornirea automată a serverului (cu backup .data/). Dacă lint-ul pică, serverul vechi rămâne activ.'
+        : 'Se va executa git pull --ff-only + npm run lint (fără restart de server).',
+      details:
+        commitDetails.length > 0
+          ? [...commitDetails, `Log: ${syncLogPath}`]
+          : [`Log: ${syncLogPath}`],
+      confirmLabel: staleOnly
+        ? 'Rulează lint & Repornește'
+        : status.restartRequired
+        ? 'Pull & Repornește'
+        : 'Execută Pull',
+      tone: status.restartRequired ? 'danger' : 'warning',
+      onConfirm: executeSync,
+    });
+  };
+
   const isActionable = variant === 'update' || variant === 'stale' || variant === 'blocked';
   if (!status || isDismissed || (onlyWhenActionable && !isActionable)) return null;
 
   return (
-    <div className={inline ? 'flex items-center' : 'fixed right-2 bottom-24 lg:bottom-3 z-[60] flex items-center'}>
+    <>
+      <div className={inline ? 'flex items-center' : 'fixed right-2 bottom-24 lg:bottom-3 z-[60] flex items-center'}>
       <div
         className={`flex items-center gap-1.5 rounded border font-mono ${chipClass} ${
           inline
@@ -396,7 +401,7 @@ export const RepoUpdateBadge: React.FC<RepoUpdateBadgeProps> = ({
           disabled={syncing}
           onClick={() =>
             void (variant === 'update' || variant === 'blocked' || variant === 'stale'
-              ? handleSync()
+              ? requestSyncConfirm()
               : handleRecheck())
           }
           className="font-black tracking-wide cursor-pointer disabled:cursor-wait whitespace-nowrap"
@@ -444,6 +449,11 @@ export const RepoUpdateBadge: React.FC<RepoUpdateBadgeProps> = ({
           </button>
         )}
       </div>
-    </div>
+      </div>
+      <ConfirmActionModal
+        pending={pendingConfirm}
+        onClose={() => setPendingConfirm(null)}
+      />
+    </>
   );
 };

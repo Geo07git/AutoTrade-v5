@@ -73,6 +73,7 @@ import {
   shortAssetLabelFor,
   volatilityRegimeBadgeClass,
 } from './xPerpUiHelpers';
+import { ConfirmActionModal, PendingConfirmAction } from './ConfirmActionModal';
 
 export interface XPerpBuilderParams {
   asset?: XPerpAssetKey;
@@ -184,6 +185,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
   const [maxManualStopLossInput, setMaxManualStopLossInput] = useState<string>('1.0');
   const [executionToleranceInput, setExecutionToleranceInput] = useState<string>('5');
   const [executionToleranceMaxWaitSecInput, setExecutionToleranceMaxWaitSecInput] = useState<string>('45');
+  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmAction | null>(null);
 
   const status = statusByAsset[selectedAsset] || null;
   const effectiveSelectedSum =
@@ -683,26 +685,77 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
     }
   };
 
-  const handleSelectScannerInstrument = async (item: UpDownScannerInstrumentResult) => {
-    setSelectingScannerInstId(item.instId);
-    try {
-      await handleUpdateConfig({
-        topMoverSelection: 'SCANNER',
-        selectedTopMoverInstId: item.instId,
-      });
-    } finally {
-      setSelectingScannerInstId(null);
-    }
+  const requestConfigConfirm = (params: {
+    title: string;
+    subtitle?: string;
+    description: string;
+    details?: string[];
+    confirmLabel?: string;
+    tone?: 'danger' | 'warning' | 'info';
+    patch: Parameters<typeof handleUpdateConfig>[0];
+  }) => {
+    setPendingConfirm({
+      title: params.title,
+      subtitle: params.subtitle ?? `${displayInstrument} (${selectedShortLabel})`,
+      description: params.description,
+      details: params.details,
+      confirmLabel: params.confirmLabel ?? 'Confirmă modificarea',
+      tone: params.tone ?? 'warning',
+      onConfirm: () => handleUpdateConfig(params.patch),
+    });
   };
 
-  const handleApplyPreferredGridNum = async (resetToAuto = false) => {
+  const handleSelectScannerInstrument = (item: UpDownScannerInstrumentResult) => {
+    const isAlreadySelected =
+      status?.topMoverSelection === 'SCANNER' &&
+      status?.selectedTopMoverInstId === item.instId;
+    if (isAlreadySelected) return;
+    setPendingConfirm({
+      title: `Selectare ${item.baseSymbol} în TOP MOVERS?`,
+      subtitle: item.instId,
+      description:
+        'Contractul activ pentru TOP MOVERS va fi comutat pe acest instrument din Scanner și se va rula o nouă analiză completă.',
+      details: [
+        `Preț curent: $${item.currentPrice} · 24h: ${item.priceChange24hPct >= 0 ? '+' : ''}${item.priceChange24hPct.toFixed(1)}%`,
+      ],
+      confirmLabel: 'Selectează & Analizează',
+      tone: 'warning',
+      onConfirm: async () => {
+        setSelectingScannerInstId(item.instId);
+        try {
+          await handleUpdateConfig({
+            topMoverSelection: 'SCANNER',
+            selectedTopMoverInstId: item.instId,
+          });
+        } finally {
+          setSelectingScannerInstId(null);
+        }
+      },
+    });
+  };
+
+  const handleApplyPreferredGridNum = (resetToAuto = false) => {
     if (resetToAuto) {
-      await handleUpdateConfig({ preferredGridNum: null });
+      requestConfigConfirm({
+        title: `Resetezi numărul de grile (${selectedShortLabel}) la Auto?`,
+        description:
+          'Numărul de grile va fi calculat din nou automat pe baza ATR și a intervalului recomandat.',
+        confirmLabel: 'Resetează la Auto',
+        tone: 'info',
+        patch: { preferredGridNum: null },
+      });
       return;
     }
     const raw = gridNumInput.trim();
     if (!raw) {
-      await handleUpdateConfig({ preferredGridNum: null });
+      requestConfigConfirm({
+        title: `Resetezi numărul de grile (${selectedShortLabel}) la Auto?`,
+        description:
+          'Câmpul de grile este gol — numărul de grile va reveni la calculul automat.',
+        confirmLabel: 'Resetează la Auto',
+        tone: 'info',
+        patch: { preferredGridNum: null },
+      });
       return;
     }
     const parsed = Number(raw);
@@ -710,7 +763,15 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
       onNotify({ type: 'error', text: 'Numărul de grile trebuie să fie între 2 și 120.' });
       return;
     }
-    await handleUpdateConfig({ preferredGridNum: Math.round(parsed) });
+    const rounded = Math.round(parsed);
+    requestConfigConfirm({
+      title: `Setezi ${rounded} grile pentru ${selectedShortLabel}?`,
+      description:
+        'Modificarea numărului de grile recalculează pasul de grilă, profitul per ciclu și marja minimă necesară.',
+      confirmLabel: `Aplică ${rounded} grile`,
+      tone: 'info',
+      patch: { preferredGridNum: rounded },
+    });
   };
 
   const handleSendTelegramNow = async () => {
@@ -741,6 +802,18 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
     } finally {
       setIsSendingTelegram(false);
     }
+  };
+
+  const requestSendTelegramNow = () => {
+    const label = displayInstrumentFor(selectedAsset, effectiveSummary(selectedAsset), statusByAsset[selectedAsset]);
+    setPendingConfirm({
+      title: `Trimiți recomandarea ${selectedShortLabel} pe Telegram?`,
+      subtitle: label,
+      description: 'Va fi expediat un mesaj manual cu semnalul și parametrii curenți către canalul Telegram configurat.',
+      confirmLabel: 'Trimite pe Telegram',
+      tone: 'info',
+      onConfirm: handleSendTelegramNow,
+    });
   };
 
   const handleCopyManualParams = () => {
@@ -1732,7 +1805,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
             <button
               type="button"
               disabled={isSendingTelegram}
-              onClick={() => void handleSendTelegramNow()}
+              onClick={requestSendTelegramNow}
               className="px-3 py-2 rounded bg-zinc-900 hover:bg-zinc-800 disabled:opacity-50 border border-zinc-700 text-amber-300 font-bold text-xs flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
             >
               <Send className="w-3.5 h-3.5" />
@@ -1803,7 +1876,21 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                           key={cand.instId}
                           type="button"
                           disabled={isSavingConfig || isAnalyzingNow}
-                          onClick={() => void handleUpdateConfig({ topMoverSelection: mode })}
+                          onClick={() => {
+                            if (isSelected) return;
+                            requestConfigConfirm({
+                              title: `Comuți TOP MOVERS pe ${roleLabel}?`,
+                              subtitle: cand.instId,
+                              description:
+                                'Se schimbă candidatul activ pentru TOP MOVERS și se recalculează imediat semnalul și parametrii de deschidere.',
+                              details: [
+                                `Preț: $${cand.currentPrice.toFixed(candDec)} · 24h: ${cand.priceChange24hPct >= 0 ? '+' : ''}${cand.priceChange24hPct.toFixed(1)}%`,
+                              ],
+                              confirmLabel: `Activează ${cand.baseSymbol}`,
+                              tone: 'warning',
+                              patch: { topMoverSelection: mode },
+                            });
+                          }}
                           title={`${roleTitle}: ${cand.instId} · $${cand.currentPrice.toFixed(candDec)} · Vol 24h $${Math.round(cand.turnover24hUSDT).toLocaleString()}`}
                           className={`px-2 py-0.5 rounded text-[11px] font-mono font-bold cursor-pointer disabled:opacity-50 transition-colors whitespace-nowrap ${
                             isSelected
@@ -2798,7 +2885,17 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                         key={modeVal}
                         type="button"
                         disabled={isSavingConfig}
-                        onClick={() => void handleUpdateConfig({ preferredDirectionMode: modeVal })}
+                        onClick={() => {
+                          if (isActive) return;
+                          requestConfigConfirm({
+                            title: `Schimbi sensul (${selectedShortLabel}) pe ${label}?`,
+                            description:
+                              'Modifică direcția folosită de automatizare la calculul limitelor, Trailing și la lansarea LIVE.',
+                            confirmLabel: `Setează ${label}`,
+                            tone: 'warning',
+                            patch: { preferredDirectionMode: modeVal },
+                          });
+                        }}
                         className={`px-2 py-0.5 rounded text-[11px] font-bold cursor-pointer disabled:opacity-40 whitespace-nowrap ${
                           isActive
                             ? modeVal === 'LONG'
@@ -4559,55 +4656,66 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                 <button
                   type="button"
                   disabled={isSavingConfig}
-                  onClick={async () => {
+                  onClick={() => {
                     const nextEnabled = !(status?.telegramNotificationsEnabled ?? true);
-                    setIsSavingConfig(true);
-                    try {
-                      const res = await fetch('/api/bot/telegram/toggle', {
-                        method: 'POST',
-                        headers: {
-                          'Content-Type': 'application/json',
-                          'x-bot-token': controlToken,
-                        },
-                        body: JSON.stringify({ enabled: nextEnabled }),
-                      });
-                      const data = await res.json();
-                      if (res.ok && data?.success) {
-                        setStatusByAsset((prev) => {
-                          const updated: Partial<Record<XPerpAssetKey, BtcSignalsFullStatus>> = { ...prev };
-                          (Object.keys(updated) as XPerpAssetKey[]).forEach((k) => {
-                            if (updated[k]) {
-                              updated[k] = {
-                                ...updated[k]!,
-                                telegramNotificationsEnabled: Boolean(data.enabled),
-                              };
-                            }
+                    setPendingConfirm({
+                      title: nextEnabled ? 'Pornești mesajele Telegram?' : 'Oprești mesajele Telegram?',
+                      subtitle: 'Notificări globale TB5',
+                      description: nextEnabled
+                        ? 'Botul va relua trimiterea alertelor către canalul Telegram configurat.'
+                        : 'Toate notificările Telegram automate vor fi oprite până la reactivare.',
+                      confirmLabel: nextEnabled ? 'Pornește TG' : 'Oprește TG',
+                      tone: 'warning',
+                      onConfirm: async () => {
+                        setIsSavingConfig(true);
+                        try {
+                          const res = await fetch('/api/bot/telegram/toggle', {
+                            method: 'POST',
+                            headers: {
+                              'Content-Type': 'application/json',
+                              'x-bot-token': controlToken,
+                            },
+                            body: JSON.stringify({ enabled: nextEnabled }),
                           });
-                          return updated;
-                        });
-                        onNotify({
-                          type: 'success',
-                          text:
-                            data.message ||
-                            (data.enabled
-                              ? 'Mesajele Telegram au fost PORNITE (ON).'
-                              : 'Mesajele Telegram au fost OPRITE (OFF).'),
-                        });
-                        onRefreshParent?.();
-                      } else {
-                        onNotify({
-                          type: 'error',
-                          text: data?.error || 'Eroare la comutarea mesajelor Telegram.',
-                        });
-                      }
-                    } catch (err: any) {
-                      onNotify({
-                        type: 'error',
-                        text: err?.message || 'Eroare de rețea la comutarea mesajelor Telegram.',
-                      });
-                    } finally {
-                      setIsSavingConfig(false);
-                    }
+                          const data = await res.json();
+                          if (res.ok && data?.success) {
+                            setStatusByAsset((prev) => {
+                              const updated: Partial<Record<XPerpAssetKey, BtcSignalsFullStatus>> = { ...prev };
+                              (Object.keys(updated) as XPerpAssetKey[]).forEach((k) => {
+                                if (updated[k]) {
+                                  updated[k] = {
+                                    ...updated[k]!,
+                                    telegramNotificationsEnabled: Boolean(data.enabled),
+                                  };
+                                }
+                              });
+                              return updated;
+                            });
+                            onNotify({
+                              type: 'success',
+                              text:
+                                data.message ||
+                                (data.enabled
+                                  ? 'Mesajele Telegram au fost PORNITE (ON).'
+                                  : 'Mesajele Telegram au fost OPRITE (OFF).'),
+                            });
+                            onRefreshParent?.();
+                          } else {
+                            onNotify({
+                              type: 'error',
+                              text: data?.error || 'Eroare la comutarea mesajelor Telegram.',
+                            });
+                          }
+                        } catch (err: any) {
+                          onNotify({
+                            type: 'error',
+                            text: err?.message || 'Eroare de rețea la comutarea mesajelor Telegram.',
+                          });
+                        } finally {
+                          setIsSavingConfig(false);
+                        }
+                      },
+                    });
                   }}
                   className={`px-2.5 py-1 rounded text-[11px] font-bold flex items-center gap-1.5 cursor-pointer border transition-colors ${
                     status?.telegramNotificationsEnabled !== false
@@ -4659,11 +4767,16 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                       type="checkbox"
                       checked={checked}
                       disabled={isSavingConfig}
-                      onChange={(e) =>
-                        void handleUpdateConfig({
-                          telegramPreferences: { [key]: e.target.checked },
-                        })
-                      }
+                      onChange={(e) => {
+                        const nextVal = e.target.checked;
+                        requestConfigConfirm({
+                          title: `${nextVal ? 'Activezi' : 'Dezactivezi'} alerta Telegram?`,
+                          description: label,
+                          confirmLabel: nextVal ? 'Activează alerta' : 'Dezactivează alerta',
+                          tone: 'info',
+                          patch: { telegramPreferences: { [key]: nextVal } },
+                        });
+                      }}
                       className="accent-cyan-400 w-4 h-4 cursor-pointer"
                     />
                   </label>
@@ -4685,7 +4798,18 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                   <button
                     type="button"
                     disabled={isSavingConfig}
-                    onClick={() => void handleUpdateConfig({ enabled: !(cfg?.enabled ?? true) })}
+                    onClick={() => {
+                      const nextEnabled = !(cfg?.enabled ?? true);
+                      requestConfigConfirm({
+                        title: `${nextEnabled ? 'Pornești' : 'Oprești'} analiza continuă (${selectedShortLabel})?`,
+                        description: nextEnabled
+                          ? 'Monitorul va rula analize periodice automate conform intervalului selectat.'
+                          : 'Analiza periodică automată pentru acest contract va fi suspendată.',
+                        confirmLabel: nextEnabled ? 'Pornește analiza' : 'Oprește analiza',
+                        tone: 'warning',
+                        patch: { enabled: nextEnabled },
+                      });
+                    }}
                     className={`px-3 py-1.5 rounded text-xs font-bold flex items-center gap-1.5 cursor-pointer border whitespace-nowrap ${
                       cfg?.enabled ?? true
                         ? 'bg-emerald-500/20 hover:bg-emerald-500/30 border-emerald-500/50 text-emerald-300'
@@ -4700,9 +4824,16 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                     aria-label={`Interval analiză piață ${selectedAsset}`}
                     value={cfg?.analysisIntervalSec || 120}
                     disabled={isSavingConfig}
-                    onChange={(e) =>
-                      void handleUpdateConfig({ analysisIntervalSec: parseInt(e.target.value, 10) })
-                    }
+                    onChange={(e) => {
+                      const nextSec = parseInt(e.target.value, 10);
+                      requestConfigConfirm({
+                        title: `Schimbi intervalul de analiză (${selectedShortLabel}) la ${nextSec}s?`,
+                        description: 'Frecvența actualizării indicatorilor și semnalelor va fi modificată.',
+                        confirmLabel: `Setează ${nextSec}s`,
+                        tone: 'info',
+                        patch: { analysisIntervalSec: nextSec },
+                      });
+                    }}
                     className="bg-zinc-900 border border-zinc-700 rounded px-2 py-1.5 text-xs font-bold text-white tabular-nums cursor-pointer"
                   >
                     <option value={60}>60s</option>
@@ -4724,11 +4855,16 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                   aria-label={`Sens automatizare ${selectedAsset}`}
                   value={cfg?.preferredDirectionMode ?? 'AUTO'}
                   disabled={isSavingConfig}
-                  onChange={(e) =>
-                    void handleUpdateConfig({
-                      preferredDirectionMode: e.target.value as XPerpDirectionOverrideMode,
-                    })
-                  }
+                  onChange={(e) => {
+                    const nextMode = e.target.value as XPerpDirectionOverrideMode;
+                    requestConfigConfirm({
+                      title: `Schimbi sensul automatizării (${selectedShortLabel}) pe ${nextMode}?`,
+                      description: 'Direcția aplicată la scanare și la execuția LIVE va fi actualizată imediat.',
+                      confirmLabel: `Setează ${nextMode}`,
+                      tone: 'warning',
+                      patch: { preferredDirectionMode: nextMode },
+                    });
+                  }}
                   className="bg-zinc-900 border border-zinc-700 rounded px-2 py-1.5 text-xs font-bold text-white cursor-pointer"
                 >
                   <option value="AUTO">Auto (Semnal piață)</option>
@@ -4754,11 +4890,18 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                     type="checkbox"
                     checked={Boolean(cfg?.stopOnConfirmedCounterSignal)}
                     disabled={isSavingConfig}
-                    onChange={(e) =>
-                      void handleUpdateConfig({
-                        stopOnConfirmedCounterSignal: e.target.checked,
-                      })
-                    }
+                    onChange={(e) => {
+                      const nextVal = e.target.checked;
+                      requestConfigConfirm({
+                        title: `${nextVal ? 'Activezi' : 'Dezactivezi'} oprirea automată la contra-semnal?`,
+                        description: nextVal
+                          ? 'La schimbarea confirmată a direcției semnalului, boții pe sens opus vor fi opriți automat pe OKX.'
+                          : 'Boții nu vor mai fi opriți automat la apariția unui contra-semnal.',
+                        confirmLabel: nextVal ? 'Activează oprirea automată' : 'Dezactivează',
+                        tone: nextVal ? 'danger' : 'warning',
+                        patch: { stopOnConfirmedCounterSignal: nextVal },
+                      });
+                    }}
                     className="accent-rose-400 w-4 h-4 cursor-pointer shrink-0"
                   />
                 </label>
@@ -4772,7 +4915,16 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                         key={m}
                         type="button"
                         disabled={isSavingConfig}
-                        onClick={() => void handleUpdateConfig({ cooldownMinutes: m })}
+                        onClick={() => {
+                          if ((cfg?.cooldownMinutes ?? 240) === m) return;
+                          requestConfigConfirm({
+                            title: `Setezi cooldown contra-semnal la ${m} min?`,
+                            description: `Durata de așteptare după o oprire la contra-semnal pentru ${selectedShortLabel} va fi ${m} minute.`,
+                            confirmLabel: `Setează ${m}m`,
+                            tone: 'info',
+                            patch: { cooldownMinutes: m },
+                          });
+                        }}
                         className={`px-2 py-0.5 rounded border cursor-pointer disabled:opacity-40 ${
                           (cfg?.cooldownMinutes ?? 240) === m
                             ? 'bg-cyan-500/20 border-cyan-500/50 text-cyan-200 font-bold'
@@ -4793,7 +4945,13 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                       onBlur={(e) => {
                         const parsed = Math.max(1, Math.min(1440, Math.round(Number(e.target.value) || 240)));
                         if (parsed !== (cfg?.cooldownMinutes ?? 240)) {
-                          void handleUpdateConfig({ cooldownMinutes: parsed });
+                          requestConfigConfirm({
+                            title: `Setezi cooldown contra-semnal la ${parsed} min?`,
+                            description: `Durata de așteptare după oprirea la contra-semnal pentru ${selectedShortLabel} va fi ${parsed} minute.`,
+                            confirmLabel: `Salvează ${parsed}m`,
+                            tone: 'info',
+                            patch: { cooldownMinutes: parsed },
+                          });
                         }
                       }}
                       className="w-16 bg-zinc-900 border border-zinc-700 rounded px-1.5 py-0.5 text-right text-white"
@@ -4810,7 +4968,16 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                       type="checkbox"
                       checked={effRpiCfg.enabled}
                       disabled={isSavingConfig}
-                      onChange={(e) => void handleUpdateConfig({ rpi: { enabled: e.target.checked } })}
+                      onChange={(e) => {
+                        const nextVal = e.target.checked;
+                        requestConfigConfirm({
+                          title: `${nextVal ? 'Activezi' : 'Dezactivezi'} factorul RPI local?`,
+                          description: 'Modifică ajustarea scorului X-PERP pe baza adâncimii orderbook-ului.',
+                          confirmLabel: nextVal ? 'Activează RPI' : 'Dezactivează RPI',
+                          tone: 'warning',
+                          patch: { rpi: { enabled: nextVal } },
+                        });
+                      }}
                       className="accent-cyan-400 w-4 h-4 cursor-pointer"
                     />
                   </label>
@@ -4822,9 +4989,21 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                       type="checkbox"
                       checked={effRpiCfg.autoExecuteLive}
                       disabled={isSavingConfig}
-                      onChange={(e) =>
-                        void handleUpdateConfig({ rpi: { autoExecuteLive: e.target.checked } })
-                      }
+                      onChange={(e) => {
+                        const nextVal = e.target.checked;
+                        requestConfigConfirm({
+                          title: nextVal
+                            ? 'ACTIVEZI Auto-deschiderea LIVE #1 eligibil?'
+                            : 'Dezactivezi Auto-deschiderea LIVE?',
+                          subtitle: 'Execuție automată cu fonduri reale OKX',
+                          description: nextVal
+                            ? 'ATENȚIE: După fiecare rulare „Analizează Toate”, candidatul #1 eligibil va putea deschide automat un bot LIVE pe OKX.'
+                            : 'Execuția LIVE automată din clasamentul X-PERP va fi oprită.',
+                          confirmLabel: nextVal ? 'Activează Auto-LIVE' : 'Dezactivează Auto-LIVE',
+                          tone: nextVal ? 'danger' : 'warning',
+                          patch: { rpi: { autoExecuteLive: nextVal } },
+                        });
+                      }}
                       className="accent-amber-400 w-4 h-4 cursor-pointer"
                     />
                   </label>
@@ -4834,9 +5013,16 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                       <select
                         value={effRpiCfg.depthLevels}
                         disabled={isSavingConfig}
-                        onChange={(e) =>
-                          void handleUpdateConfig({ rpi: { depthLevels: parseInt(e.target.value, 10) } })
-                        }
+                        onChange={(e) => {
+                          const nextVal = parseInt(e.target.value, 10);
+                          requestConfigConfirm({
+                            title: `Schimbi adâncimea RPI la ${nextVal} niveluri?`,
+                            description: 'Ajustează numărul de niveluri din orderbook analizate pentru RPI.',
+                            confirmLabel: `Setează ${nextVal}`,
+                            tone: 'info',
+                            patch: { rpi: { depthLevels: nextVal } },
+                          });
+                        }}
                         className="bg-zinc-900 text-white rounded px-1.5 py-0.5"
                       >
                         <option value={20}>20</option>
@@ -4851,8 +5037,12 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                         disabled={isSavingConfig}
                         onChange={(e) => {
                           const [neg, pos] = e.target.value.split('/').map(Number);
-                          void handleUpdateConfig({
-                            rpi: { maxNegativeAdjustment: neg, maxPositiveAdjustment: pos },
+                          requestConfigConfirm({
+                            title: `Schimbi plaja RPI la ${neg} / +${pos}?`,
+                            description: 'Modifică intervalul maxim de ajustare a scorului din RPI.',
+                            confirmLabel: 'Aplică plaja RPI',
+                            tone: 'info',
+                            patch: { rpi: { maxNegativeAdjustment: neg, maxPositiveAdjustment: pos } },
                           });
                         }}
                         className="bg-zinc-900 text-white rounded px-1.5 py-0.5"
@@ -4894,17 +5084,29 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                   <button
                     type="button"
                     disabled={isSavingConfig}
-                    onClick={() =>
-                      void handleUpdateConfig({
-                        autoManagement: {
-                          autoAttachTrailingTp: !allEnabled,
-                          autoBreakEvenLock: !allEnabled,
-                          autoTightenSlOnRisk: !allEnabled,
-                          autoExitOnCriticalIpi: !allEnabled,
-                          autoAddMarginOnLiqRisk: !allEnabled,
+                    onClick={() => {
+                      const nextState = !allEnabled;
+                      requestConfigConfirm({
+                        title: nextState
+                          ? 'Activezi toate automatizările post-creare?'
+                          : 'Dezactivezi toate automatizările post-creare?',
+                        subtitle: 'Toate contractele _UM_XPERP',
+                        description: nextState
+                          ? 'Se vor activa simultan: Auto-Trailing TP, Break-Even & Profit-Lock, Strângere SL Adaptiv, Auto-Exit IA-ASG și Gardă Lichidare.'
+                          : 'Toate protecțiile automate post-creare vor fi dezactivate simultan.',
+                        confirmLabel: nextState ? 'Activează toate' : 'Dezactivează toate',
+                        tone: nextState ? 'warning' : 'danger',
+                        patch: {
+                          autoManagement: {
+                            autoAttachTrailingTp: nextState,
+                            autoBreakEvenLock: nextState,
+                            autoTightenSlOnRisk: nextState,
+                            autoExitOnCriticalIpi: nextState,
+                            autoAddMarginOnLiqRisk: nextState,
+                          },
                         },
-                      })
-                    }
+                      });
+                    }}
                     className={`px-3 py-1.5 rounded text-xs font-bold cursor-pointer ${
                       allEnabled
                         ? 'bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border border-zinc-600'
@@ -4928,11 +5130,16 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                         type="checkbox"
                         checked={Boolean(auto?.autoAttachTrailingTp)}
                         disabled={isSavingConfig}
-                        onChange={(e) =>
-                          void handleUpdateConfig({
-                            autoManagement: { autoAttachTrailingTp: e.target.checked },
-                          })
-                        }
+                        onChange={(e) => {
+                          const nextVal = e.target.checked;
+                          requestConfigConfirm({
+                            title: `${nextVal ? 'Activezi' : 'Dezactivezi'} Auto-Trailing TP pe bot nou?`,
+                            description: 'Controlează atașarea automată a protecției Trailing TP la boții noi.',
+                            confirmLabel: nextVal ? 'Activează' : 'Dezactivează',
+                            tone: 'warning',
+                            patch: { autoManagement: { autoAttachTrailingTp: nextVal } },
+                          });
+                        }}
                         className="accent-emerald-400 w-4 h-4 cursor-pointer"
                       />
                     </label>
@@ -4992,11 +5199,23 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                             onNotify({ type: 'error', text: `Rezerva OKX trebuie să fie cel puțin ${initTp + 0.5}% și max 200%.` });
                             return;
                           }
-                          void handleUpdateConfig({
-                            autoManagement: {
-                              defaultTrailingInitialTpPct: Number(initTp.toFixed(2)),
-                              defaultTrailingPullbackPp: Number(pp.toFixed(2)),
-                              defaultTrailingReserveTpPct: Number(resTp.toFixed(1)),
+                          const initRounded = Number(initTp.toFixed(2));
+                          const ppRounded = Number(pp.toFixed(2));
+                          const resRounded = Number(resTp.toFixed(1));
+                          requestConfigConfirm({
+                            title: 'Salvezi parametrii impliciți Trailing TP?',
+                            description: 'Noile praguri se vor aplica boților noi și celor gestionați automat.',
+                            details: [
+                              `Start: +${initRounded}% · Retragere: -${ppRounded} pp · Rezervă OKX: +${resRounded}%`,
+                            ],
+                            confirmLabel: 'Salvează Trailing TP',
+                            tone: 'info',
+                            patch: {
+                              autoManagement: {
+                                defaultTrailingInitialTpPct: initRounded,
+                                defaultTrailingPullbackPp: ppRounded,
+                                defaultTrailingReserveTpPct: resRounded,
+                              },
                             },
                           });
                         }}
@@ -5022,11 +5241,16 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                         type="checkbox"
                         checked={Boolean(auto?.autoBreakEvenLock)}
                         disabled={isSavingConfig}
-                        onChange={(e) =>
-                          void handleUpdateConfig({
-                            autoManagement: { autoBreakEvenLock: e.target.checked },
-                          })
-                        }
+                        onChange={(e) => {
+                          const nextVal = e.target.checked;
+                          requestConfigConfirm({
+                            title: `${nextVal ? 'Activezi' : 'Dezactivezi'} Auto Break-Even & Profit-Lock?`,
+                            description: 'Controlează armarea automată a pragului de Break-Even pe boții activi.',
+                            confirmLabel: nextVal ? 'Activează' : 'Dezactivează',
+                            tone: 'warning',
+                            patch: { autoManagement: { autoBreakEvenLock: nextVal } },
+                          });
+                        }}
                         className="accent-cyan-400 w-4 h-4 cursor-pointer"
                       />
                     </label>
@@ -5038,11 +5262,18 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                         type="checkbox"
                         checked={auto?.enableProgressiveProfitLock !== false}
                         disabled={isSavingConfig}
-                        onChange={(e) =>
-                          void handleUpdateConfig({
-                            autoManagement: { enableProgressiveProfitLock: e.target.checked },
-                          })
-                        }
+                        onChange={(e) => {
+                          const nextVal = e.target.checked;
+                          requestConfigConfirm({
+                            title: `${nextVal ? 'Activezi' : 'Dezactivezi'} Profit-Lock Progresiv?`,
+                            description: nextVal
+                              ? 'Pragul protejat va urca dinamic odată cu vârful de profit (Peak).'
+                              : 'Se păstrează exclusiv pragul fix Break-Even configurat.',
+                            confirmLabel: nextVal ? 'Activează Progresiv' : 'Treci pe BE fix',
+                            tone: 'warning',
+                            patch: { autoManagement: { enableProgressiveProfitLock: nextVal } },
+                          });
+                        }}
                         className="accent-emerald-400 w-3.5 h-3.5 cursor-pointer"
                       />
                     </label>
@@ -5071,12 +5302,25 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                           onNotify({ type: 'error', text: 'Numărul de confirmări trebuie să fie între 1 și 5.' });
                           return;
                         }
-                        void handleUpdateConfig({
-                          autoManagement: {
-                            breakEvenActivatePct: Number(act.toFixed(2)),
-                            breakEvenFloorPct: Number(flr.toFixed(2)),
-                            profitLockMinPullbackPp: Number(minPb.toFixed(2)),
-                            profitLockConfirmations: confs,
+                        const actRounded = Number(act.toFixed(2));
+                        const flrRounded = Number(flr.toFixed(2));
+                        const pbRounded = Number(minPb.toFixed(2));
+                        requestConfigConfirm({
+                          title: 'Salvezi parametrii Break-Even & Profit-Lock?',
+                          description: 'Se actualizează pragurile de armare și confirmare pentru închiderea pe protecție profit.',
+                          details: [
+                            `Armare: +${actRounded}% · Prag protejat: +${flrRounded}%`,
+                            `Retragere min: ${pbRounded} pp · Confirmări: ${confs}`,
+                          ],
+                          confirmLabel: 'Salvează Break-Even',
+                          tone: 'info',
+                          patch: {
+                            autoManagement: {
+                              breakEvenActivatePct: actRounded,
+                              breakEvenFloorPct: flrRounded,
+                              profitLockMinPullbackPp: pbRounded,
+                              profitLockConfirmations: confs,
+                            },
                           },
                         });
                       };
@@ -5161,16 +5405,25 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                                 type="button"
                                 disabled={isSavingConfig}
                                 onClick={() => {
-                                  setBeActivateInput(String(preset.act));
-                                  setBeFloorInput(String(preset.flr));
-                                  setBeMinPullbackInput(String(preset.minPb));
-                                  setBeConfirmationsInput(String(preset.confs));
-                                  void handleUpdateConfig({
-                                    autoManagement: {
-                                      breakEvenActivatePct: preset.act,
-                                      breakEvenFloorPct: preset.flr,
-                                      profitLockMinPullbackPp: preset.minPb,
-                                      profitLockConfirmations: preset.confs,
+                                  setPendingConfirm({
+                                    title: `Aplici presetul Break-Even ${preset.label}?`,
+                                    subtitle: 'Automatizări Post-Creare',
+                                    description: `Armare +${preset.act}% net -> prag protejat +${preset.flr}%, retragere min ${preset.minPb} pp, ${preset.confs} confirmări.`,
+                                    confirmLabel: `Aplică ${preset.label}`,
+                                    tone: 'info',
+                                    onConfirm: async () => {
+                                      setBeActivateInput(String(preset.act));
+                                      setBeFloorInput(String(preset.flr));
+                                      setBeMinPullbackInput(String(preset.minPb));
+                                      setBeConfirmationsInput(String(preset.confs));
+                                      await handleUpdateConfig({
+                                        autoManagement: {
+                                          breakEvenActivatePct: preset.act,
+                                          breakEvenFloorPct: preset.flr,
+                                          profitLockMinPullbackPp: preset.minPb,
+                                          profitLockConfirmations: preset.confs,
+                                        },
+                                      });
                                     },
                                   });
                                 }}
@@ -5203,11 +5456,16 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                         type="checkbox"
                         checked={Boolean(auto?.autoTightenSlOnRisk)}
                         disabled={isSavingConfig}
-                        onChange={(e) =>
-                          void handleUpdateConfig({
-                            autoManagement: { autoTightenSlOnRisk: e.target.checked },
-                          })
-                        }
+                        onChange={(e) => {
+                          const nextVal = e.target.checked;
+                          requestConfigConfirm({
+                            title: `${nextVal ? 'Activezi' : 'Dezactivezi'} Strângerea SL Adaptiv pe OKX?`,
+                            description: 'La avertisment IA-ASG Recentraj/Critic, SL-ul pe OKX este strâns automat la valoarea setată.',
+                            confirmLabel: nextVal ? 'Activează' : 'Dezactivează',
+                            tone: 'warning',
+                            patch: { autoManagement: { autoTightenSlOnRisk: nextVal } },
+                          });
+                        }}
                         className="accent-amber-400 w-4 h-4 cursor-pointer"
                       />
                     </label>
@@ -5233,9 +5491,16 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                             onNotify({ type: 'error', text: 'SL Adaptiv trebuie să fie între 0.5% și 25%.' });
                             return;
                           }
-                          void handleUpdateConfig({
-                            autoManagement: {
-                              adaptiveTightSlPct: Number(slVal.toFixed(2)),
+                          const slRounded = Number(slVal.toFixed(2));
+                          requestConfigConfirm({
+                            title: `Salvezi SL Adaptiv la -${slRounded}%?`,
+                            description: 'Acest procent va fi folosit când IA-ASG declanșează strângerea automată a SL-ului.',
+                            confirmLabel: `Salvează -${slRounded}%`,
+                            tone: 'info',
+                            patch: {
+                              autoManagement: {
+                                adaptiveTightSlPct: slRounded,
+                              },
                             },
                           });
                         }}
@@ -5257,11 +5522,18 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                       type="checkbox"
                       checked={Boolean(auto?.autoExitOnCriticalIpi)}
                       disabled={isSavingConfig}
-                      onChange={(e) =>
-                        void handleUpdateConfig({
-                          autoManagement: { autoExitOnCriticalIpi: e.target.checked },
-                        })
-                      }
+                      onChange={(e) => {
+                        const nextVal = e.target.checked;
+                        requestConfigConfirm({
+                          title: `${nextVal ? 'Activezi' : 'Dezactivezi'} Auto-Exit Urgență IA-ASG?`,
+                          description: nextVal
+                            ? 'Boții în stare CRITICAL persistentă sub pragul de pierdere vor fi opriți automat pe OKX.'
+                            : 'Oprirea automată de urgență pe baza scorului IPI critic va fi dezactivată.',
+                          confirmLabel: nextVal ? 'Activează Auto-Exit' : 'Dezactivează Auto-Exit',
+                          tone: 'danger',
+                          patch: { autoManagement: { autoExitOnCriticalIpi: nextVal } },
+                        });
+                      }}
                       className="accent-rose-400 w-4 h-4 cursor-pointer"
                     />
                   </label>
@@ -5277,11 +5549,18 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                       type="checkbox"
                       checked={Boolean(auto?.autoAddMarginOnLiqRisk)}
                       disabled={isSavingConfig}
-                      onChange={(e) =>
-                        void handleUpdateConfig({
-                          autoManagement: { autoAddMarginOnLiqRisk: e.target.checked },
-                        })
-                      }
+                      onChange={(e) => {
+                        const nextVal = e.target.checked;
+                        requestConfigConfirm({
+                          title: `${nextVal ? 'Activezi' : 'Dezactivezi'} Garda de Lichidare (Auto-Marjă)?`,
+                          description: nextVal
+                            ? 'Când distanța de lichidare scade sub prag, sistemul va suplimenta automat marja din disponibilul OKX.'
+                            : 'Suplimentarea automată a marjei la risc de lichidare va fi oprită.',
+                          confirmLabel: nextVal ? 'Activează Auto-Marjă' : 'Dezactivează Auto-Marjă',
+                          tone: 'warning',
+                          patch: { autoManagement: { autoAddMarginOnLiqRisk: nextVal } },
+                        });
+                      }}
                       className="accent-emerald-400 w-4 h-4 cursor-pointer"
                     />
                   </label>
@@ -5298,11 +5577,18 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                         type="checkbox"
                         checked={auto?.manualStopProtectionEnabled !== false}
                         disabled={isSavingConfig}
-                        onChange={(e) =>
-                          void handleUpdateConfig({
-                            autoManagement: { manualStopProtectionEnabled: e.target.checked },
-                          })
-                        }
+                        onChange={(e) => {
+                          const nextVal = e.target.checked;
+                          requestConfigConfirm({
+                            title: `${nextVal ? 'Activezi' : 'DEZACTIVEZI'} Protecția Unitară de Închidere?`,
+                            description: nextVal
+                              ? 'Închiderile vor fi blocate dacă PnL-ul estimat net după slippage și comisioane coboară sub pragul maxim.'
+                              : 'ATENȚIE: Fără TB5 Close Guard, opririle nu vor mai verifica slippage-ul și pierderea netă maximă înainte de execuție.',
+                            confirmLabel: nextVal ? 'Activează Close Guard' : 'Dezactivează Close Guard',
+                            tone: nextVal ? 'info' : 'danger',
+                            patch: { autoManagement: { manualStopProtectionEnabled: nextVal } },
+                          });
+                        }}
                         className="accent-rose-400 w-4 h-4 cursor-pointer"
                       />
                     </label>
@@ -5314,11 +5600,18 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                         type="checkbox"
                         checked={auto?.allowForceStop !== false}
                         disabled={isSavingConfig}
-                        onChange={(e) =>
-                          void handleUpdateConfig({
-                            autoManagement: { allowForceStop: e.target.checked },
-                          })
-                        }
+                        onChange={(e) => {
+                          const nextVal = e.target.checked;
+                          requestConfigConfirm({
+                            title: `${nextVal ? 'Permiți' : 'Blochezi'} FORCE STOP?`,
+                            description: nextVal
+                              ? 'Permite ocolirea protecției TB5 Close Guard printr-o confirmare explicită FORCE STOP.'
+                              : 'Butonul FORCE STOP nu va mai fi permis când protecția Close Guard blochează închiderea.',
+                            confirmLabel: nextVal ? 'Permite FORCE STOP' : 'Blochează FORCE STOP',
+                            tone: nextVal ? 'danger' : 'info',
+                            patch: { autoManagement: { allowForceStop: nextVal } },
+                          });
+                        }}
                         className="accent-amber-400 w-3.5 h-3.5 cursor-pointer"
                       />
                     </label>
@@ -5393,11 +5686,24 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                             });
                             return;
                           }
-                          void handleUpdateConfig({
-                            autoManagement: {
-                              maxManualStopLossPct: Number(maxLoss.toFixed(2)),
-                              executionTolerancePct: Number(tolPct.toFixed(2)),
-                              executionToleranceMaxWaitMs: Math.round(waitSec * 1000),
+                          const maxLossR = Number(maxLoss.toFixed(2));
+                          const tolPctR = Number(tolPct.toFixed(2));
+                          const waitSecR = Math.round(waitSec);
+                          requestConfigConfirm({
+                            title: 'Salvezi parametrii Close Guard & Toleranță?',
+                            description: 'Noile limite pentru blocarea închiderilor și reevaluarea în două etape se aplică imediat.',
+                            details: [
+                              `Prag pierdere max: -${maxLossR}%`,
+                              `Toleranță execuție: ${tolPctR}% · Așteptare max: ${waitSecR}s`,
+                            ],
+                            confirmLabel: 'Salvează Close Guard',
+                            tone: 'warning',
+                            patch: {
+                              autoManagement: {
+                                maxManualStopLossPct: maxLossR,
+                                executionTolerancePct: tolPctR,
+                                executionToleranceMaxWaitMs: waitSecR * 1000,
+                              },
                             },
                           });
                         }}
@@ -5911,6 +6217,10 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
           </div>
         </div>
       )}
+      <ConfirmActionModal
+        pending={pendingConfirm}
+        onClose={() => setPendingConfirm(null)}
+      />
     </div>
   );
 };

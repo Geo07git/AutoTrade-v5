@@ -20,6 +20,7 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { LiveCandleChartPanel, LiveChartTarget } from './LiveCandleChartPanel';
+import { ConfirmActionModal, PendingConfirmAction } from './ConfirmActionModal';
 import {
   computeAdaptiveGridDecimals,
   computeAdaptivePriceDecimals,
@@ -124,6 +125,7 @@ export const XPerpActiveBotsSupervisionPanel: React.FC<XPerpActiveBotsSupervisio
   } | null>(null);
   const [reversingAlgoId, setReversingAlgoId] = useState<string | null>(null);
   const [chartTarget, setChartTarget] = useState<LiveChartTarget | null>(null);
+  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmAction | null>(null);
 
   const status = statusByAsset[selectedAsset] || null;
   const effectiveSelectedSum =
@@ -682,11 +684,25 @@ export const XPerpActiveBotsSupervisionPanel: React.FC<XPerpActiveBotsSupervisio
             <button
               type="button"
               disabled={isSavingConfig}
-              onClick={() =>
-                void handleUpdateAutoManagementOrTracked({
-                  autoManagement: { autoBreakEvenLock: !Boolean(cfg?.autoManagement?.autoBreakEvenLock) },
-                })
-              }
+              onClick={() => {
+                const nextVal = !Boolean(cfg?.autoManagement?.autoBreakEvenLock);
+                setPendingConfirm({
+                  title: `${nextVal ? 'Activează' : 'Dezactivează'} Break-Even (BE) Global`,
+                  description: nextVal
+                    ? 'Protecția globală Auto Break-Even va monitoriza toți boții activi pentru mutarea automată a pragului de protecție.'
+                    : 'Dezactivarea BE Global oprește protecția automată Break-Even pentru boții fără override individual.',
+                  details: [
+                    `Stare curentă: ${cfg?.autoManagement?.autoBreakEvenLock ? 'ON' : 'OFF'}`,
+                    `Stare nouă: ${nextVal ? 'ON' : 'OFF'}`,
+                  ],
+                  confirmLabel: nextVal ? 'Activează BE Global' : 'Dezactivează BE Global',
+                  tone: nextVal ? 'info' : 'warning',
+                  onConfirm: () =>
+                    handleUpdateAutoManagementOrTracked({
+                      autoManagement: { autoBreakEvenLock: nextVal },
+                    }),
+                });
+              }}
               title="Activează sau dezactivează global protecția Auto Break-Even (BE)"
               className={`px-2.5 py-1 rounded border text-[11px] font-bold cursor-pointer whitespace-nowrap disabled:opacity-40 ${
                 cfg?.autoManagement?.autoBreakEvenLock
@@ -700,13 +716,25 @@ export const XPerpActiveBotsSupervisionPanel: React.FC<XPerpActiveBotsSupervisio
             <button
               type="button"
               disabled={isSavingConfig}
-              onClick={() =>
-                void handleUpdateAutoManagementOrTracked({
-                  autoManagement: {
-                    enableProgressiveProfitLock: cfg?.autoManagement?.enableProgressiveProfitLock === false,
-                  },
-                })
-              }
+              onClick={() => {
+                const nextVal = cfg?.autoManagement?.enableProgressiveProfitLock === false;
+                setPendingConfirm({
+                  title: `${nextVal ? 'Activează' : 'Dezactivează'} Profit-Lock Progresiv`,
+                  description: nextVal
+                    ? 'Pragul Profit-Lock va urca progresiv pe măsură ce profitul atinge maxime noi.'
+                    : 'Rămâne activ doar pragul fix de Break-Even (BE), fără urcare progresivă a protecției.',
+                  details: [
+                    `Stare curentă: ${cfg?.autoManagement?.enableProgressiveProfitLock !== false ? 'ON' : 'OFF'}`,
+                    `Stare nouă: ${nextVal ? 'ON' : 'OFF'}`,
+                  ],
+                  confirmLabel: nextVal ? 'Activează Profit-Lock' : 'Dezactivează Profit-Lock',
+                  tone: nextVal ? 'info' : 'warning',
+                  onConfirm: () =>
+                    handleUpdateAutoManagementOrTracked({
+                      autoManagement: { enableProgressiveProfitLock: nextVal },
+                    }),
+                });
+              }}
               title="Activează sau dezactivează urcarea progresivă a pragului (Profit-Lock). Când e OFF, rămâne doar pragul fix de Break-Even (BE)."
               className={`px-2.5 py-1 rounded border text-[11px] font-bold cursor-pointer whitespace-nowrap disabled:opacity-40 ${
                 cfg?.autoManagement?.enableProgressiveProfitLock !== false
@@ -788,8 +816,17 @@ export const XPerpActiveBotsSupervisionPanel: React.FC<XPerpActiveBotsSupervisio
                   <span>#{tid}</span>
                   <button
                     type="button"
-                    onClick={() => void handleRemoveTrackedAlgoId(tid)}
-                    className="text-zinc-400 hover:text-rose-400 font-bold cursor-pointer"
+                    onClick={() =>
+                      setPendingConfirm({
+                        title: `Elimină Bot ID #${tid} din urmărire`,
+                        description: `Scoți botul #${tid} din lista de urmărire manuală pentru ${selectedShortLabel}?`,
+                        details: [`Instrument / Asset: ${selectedShortLabel}`, `Bot ID: #${tid}`],
+                        confirmLabel: 'Elimină ID',
+                        tone: 'warning',
+                        onConfirm: () => handleRemoveTrackedAlgoId(tid),
+                      })
+                    }
+                    className="text-zinc-400 hover:text-rose-400 font-bold cursor-pointer px-1"
                     title="Elimină din urmărirea manuală"
                   >
                     ×
@@ -1268,7 +1305,20 @@ export const XPerpActiveBotsSupervisionPanel: React.FC<XPerpActiveBotsSupervisio
                     <button
                       type="button"
                       disabled={isSavingThisTrailing || bot.state !== 'running'}
-                      onClick={() => void handleConfigureTrailingTp(bot, !isTrailingEnabled)}
+                      onClick={() => {
+                        const nextEnabled = !isTrailingEnabled;
+                        setPendingConfirm({
+                          title: `${nextEnabled ? 'Activează' : 'Dezactivează'} Trailing TP (TB5)`,
+                          description: `${nextEnabled ? 'Activezi' : 'Dezactivezi'} protecția Trailing TP (TB5) pe botul ${botShortLabel} #${bot.algoId}?`,
+                          details: [
+                            `Bot: ${botShortLabel} (${bot.instId}) #${bot.algoId}`,
+                            `TP inițial: +${tpInputVal}% · Retragere (pullback): ${pullbackInputVal} pp`,
+                          ],
+                          confirmLabel: nextEnabled ? 'Activează Trailing TP' : 'Dezactivează Trailing TP',
+                          tone: nextEnabled ? 'info' : 'warning',
+                          onConfirm: () => handleConfigureTrailingTp(bot, nextEnabled),
+                        });
+                      }}
                       className={`px-2 py-0.5 rounded font-bold cursor-pointer disabled:opacity-40 whitespace-nowrap ${
                         isTrailingEnabled
                           ? 'bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border border-zinc-600'
@@ -1323,7 +1373,19 @@ export const XPerpActiveBotsSupervisionPanel: React.FC<XPerpActiveBotsSupervisio
                         <button
                           type="button"
                           disabled={isSavingThisTrailing}
-                          onClick={() => void handleConfigureTrailingTp(bot, true)}
+                          onClick={() =>
+                            setPendingConfirm({
+                              title: `Actualizează Parametrii Trailing TP`,
+                              description: `Aplici noile praguri Trailing TP pentru ${botShortLabel} #${bot.algoId}?`,
+                              details: [
+                                `TP inițial: +${tpInputVal}%`,
+                                `Retragere (pullback): ${pullbackInputVal} pp`,
+                              ],
+                              confirmLabel: 'Salvează Trailing TP',
+                              tone: 'warning',
+                              onConfirm: () => handleConfigureTrailingTp(bot, true),
+                            })
+                          }
                           className="px-1.5 py-0.5 rounded bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 text-cyan-300 font-bold cursor-pointer"
                           title="Salvează TP inițial și retragerea"
                         >
@@ -1655,7 +1717,20 @@ export const XPerpActiveBotsSupervisionPanel: React.FC<XPerpActiveBotsSupervisio
                                         <button
                                           type="button"
                                           disabled={savingProfitLockAlgoId === bot.algoId}
-                                          onClick={() => void handleConfigureProfitLock(bot, !beEnabled)}
+                                          onClick={() => {
+                                            const nextBe = !beEnabled;
+                                            setPendingConfirm({
+                                              title: `${nextBe ? 'Activează' : 'Dezactivează'} BE / Profit-Lock`,
+                                              description: `${nextBe ? 'Activezi' : 'Dezactivezi'} protecția Break-Even / Profit-Lock pentru botul ${botShortLabel} #${bot.algoId}?`,
+                                              details: [
+                                                `Instrument: ${bot.instId}`,
+                                                `Stare nouă: ${nextBe ? 'ACTIV' : 'OPRIT pe acest bot'}`,
+                                              ],
+                                              confirmLabel: nextBe ? 'Activează BE/Lock' : 'Dezactivează BE/Lock',
+                                              tone: nextBe ? 'info' : 'warning',
+                                              onConfirm: () => handleConfigureProfitLock(bot, nextBe),
+                                            });
+                                          }}
                                           className={`px-1.5 py-0.5 rounded border font-bold cursor-pointer disabled:opacity-40 whitespace-nowrap ${
                                             beEnabled
                                               ? 'bg-zinc-900 hover:bg-zinc-800 border-amber-500/40 text-amber-300'
@@ -1908,7 +1983,25 @@ export const XPerpActiveBotsSupervisionPanel: React.FC<XPerpActiveBotsSupervisio
                                       <button
                                         type="button"
                                         disabled={isBusyCtrl}
-                                        onClick={() => void handleControlActiveBot(bot, 'amend_tp_sl')}
+                                        onClick={() =>
+                                          setPendingConfirm({
+                                            title: `Modifică TP / SL direct pe OKX`,
+                                            description: `Trimiți amend TP/SL către OKX pentru botul ${botShortLabel} #${bot.algoId}?`,
+                                            details: [
+                                              `Take Profit: +${tpVal}% din marjă`,
+                                              slMode === 'risk'
+                                                ? `Stop Loss din risc: pierdere maximă ${maxLossVal}% din marjă${
+                                                    liveRiskPreview?.ok
+                                                      ? ` (SL calc ${liveRiskPreview.suggestedSlMarginPct.toFixed(2)}% / -$${liveRiskPreview.lossAtSlUSD.toFixed(2)})`
+                                                      : ''
+                                                  }`
+                                                : `Stop Loss manual: -${slVal}% din marjă`,
+                                            ],
+                                            confirmLabel: 'Aplică TP/SL pe OKX',
+                                            tone: 'warning',
+                                            onConfirm: () => handleControlActiveBot(bot, 'amend_tp_sl'),
+                                          })
+                                        }
                                         className="px-2 py-0.5 rounded bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 text-cyan-200 font-bold cursor-pointer disabled:opacity-40 whitespace-nowrap"
                                       >
                                         Aplică TP/SL OKX
@@ -1980,7 +2073,20 @@ export const XPerpActiveBotsSupervisionPanel: React.FC<XPerpActiveBotsSupervisio
                                       <button
                                         type="button"
                                         disabled={isBusyCtrl || reversingAlgoId === bot.algoId}
-                                        onClick={() => void handleControlActiveBot(bot, 'add_margin')}
+                                        onClick={() =>
+                                          setPendingConfirm({
+                                            title: `Suplimentează Marja pe OKX`,
+                                            description: `Adaugi +$${addMgnVal} USDC marjă suplimentară în botul ${botShortLabel} #${bot.algoId}?`,
+                                            details: [
+                                              `Instrument: ${bot.instId}`,
+                                              `Marjă curentă: $${bot.investedMarginUSD.toFixed(2)} ${bot.investmentCcy || 'USDC'}`,
+                                              `Sumă adăugată: +$${addMgnVal} USDC`,
+                                            ],
+                                            confirmLabel: `Adaugă +$${addMgnVal}`,
+                                            tone: 'danger',
+                                            onConfirm: () => handleControlActiveBot(bot, 'add_margin'),
+                                          })
+                                        }
                                         className="px-2 py-0.5 rounded bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-200 font-bold cursor-pointer disabled:opacity-40 whitespace-nowrap"
                                       >
                                         Adaugă Marjă
@@ -3280,6 +3386,16 @@ export const XPerpActiveBotsSupervisionPanel: React.FC<XPerpActiveBotsSupervisio
           })}
         </div>
       )}
+      <ConfirmActionModal
+        action={pendingConfirm}
+        isBusy={
+          isSavingConfig ||
+          savingTrailingAlgoId !== null ||
+          savingProfitLockAlgoId !== null ||
+          savingBotControlAlgoId !== null
+        }
+        onClose={() => setPendingConfirm(null)}
+      />
     </section>
   );
 };
