@@ -1,12 +1,19 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   BtcSignalsFullStatus,
   BtcSignalsStatusSummary,
+  Kline,
   XPerpActiveBotEntry,
   XPerpAssetKey,
   XPerpAutoManagementConfig,
   XPerpManualStopEvaluation,
 } from '../shared/types';
+import {
+  BotSuperTrendAdvisory,
+  BotSuperTrendSeverity,
+  computeSuperTrend,
+  evaluateBotSuperTrendRisk,
+} from '../shared/supertrend';
 import {
   Activity,
   AlertTriangle,
@@ -126,6 +133,15 @@ export const XPerpActiveBotsSupervisionPanel: React.FC<XPerpActiveBotsSupervisio
   const [reversingAlgoId, setReversingAlgoId] = useState<string | null>(null);
   const [chartTarget, setChartTarget] = useState<LiveChartTarget | null>(null);
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmAction | null>(null);
+  const [candlesByInstId, setCandlesByInstId] = useState<Record<string, Kline[]>>({});
+  const lastCandleFetchRef = useRef<Record<string, number>>({});
+
+  const superTrendBadgeClass = (severity: BotSuperTrendSeverity): string => {
+    if (severity === 'RISK') return 'bg-rose-500/20 border-rose-500/60 text-rose-200';
+    if (severity === 'WATCH') return 'bg-amber-500/15 border-amber-500/45 text-amber-200';
+    if (severity === 'FAVORABLE') return 'bg-emerald-500/15 border-emerald-500/45 text-emerald-200';
+    return 'bg-zinc-900 border-zinc-700 text-zinc-300';
+  };
 
   const status = statusByAsset[selectedAsset] || null;
   const effectiveSelectedSum =
@@ -588,6 +604,54 @@ export const XPerpActiveBotsSupervisionPanel: React.FC<XPerpActiveBotsSupervisio
       ? unifiedActiveBots
       : unifiedActiveBots.filter((b) => b.asset === selectedAsset);
 
+  const activeInstIdsKey = Array.from(
+    new Set(unifiedActiveBots.map((b) => b.instId).filter(Boolean))
+  )
+    .sort()
+    .join('|');
+
+  useEffect(() => {
+    if (!activeInstIdsKey) return;
+    const instIds = activeInstIdsKey.split('|').filter(Boolean);
+    let cancelled = false;
+
+    const refreshAllInstCandles = async (force = false) => {
+      const now = Date.now();
+      const due = instIds.filter(
+        (id) => force || now - (lastCandleFetchRef.current[id] || 0) >= 12_000
+      );
+      if (due.length === 0) return;
+
+      await Promise.all(
+        due.map(async (instId) => {
+          lastCandleFetchRef.current[instId] = now;
+          try {
+            const params = new URLSearchParams({ instId, bar: '1m', limit: '140' });
+            const res = await fetch(`/api/bot/okx/candles?${params.toString()}`);
+            const data = await res.json();
+            if (!cancelled && data?.success && Array.isArray(data.candles)) {
+              setCandlesByInstId((prev) => ({ ...prev, [instId]: data.candles }));
+            }
+          } catch {
+            // ignore transient candle fetch errors for background advisory
+          }
+        })
+      );
+    };
+
+    void refreshAllInstCandles(false);
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void refreshAllInstCandles(false);
+      }
+    }, 15_000);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [activeInstIdsKey]);
+
   const activeChartBot =
     chartTarget?.algoId
       ? unifiedActiveBots.find((b) => b.algoId === chartTarget.algoId) || null
@@ -1012,6 +1076,34 @@ export const XPerpActiveBotsSupervisionPanel: React.FC<XPerpActiveBotsSupervisio
                 ? 'Închis'
                 : 'Eroare';
 
+            const rawInstCandles = candlesByInstId[bot.instId];
+            let stAdvisory: BotSuperTrendAdvisory | null = null;
+            if (rawInstCandles && rawInstCandles.length >= 10) {
+              const patchedCandles = rawInstCandles.slice();
+              if (bot.currentPx > 0) {
+                const lastC = patchedCandles[patchedCandles.length - 1];
+                patchedCandles[patchedCandles.length - 1] = {
+                  ...lastC,
+                  close: bot.currentPx,
+                  high: Math.max(lastC.high, bot.currentPx),
+                  low: Math.min(lastC.low, bot.currentPx),
+                };
+              }
+              const stPoints = computeSuperTrend(patchedCandles, 10, 3);
+              stAdvisory = evaluateBotSuperTrendRisk({
+                direction: bot.direction,
+                currentPx: bot.currentPx,
+                minPx: bot.minPx,
+                maxPx: bot.maxPx,
+                bandPositionPct: bot.bandPositionPct,
+                limitStatus: bot.limitStatus,
+                floatProfitUSD: bot.floatProfitUSD,
+                ipi: bot.inventoryAdvisory?.ipi ?? null,
+                superTrendPoints: stPoints,
+                alternationLookbackBars: 75,
+              });
+            }
+
             return (
               <div
                 key={rowKey}
@@ -1291,6 +1383,23 @@ export const XPerpActiveBotsSupervisionPanel: React.FC<XPerpActiveBotsSupervisio
                           <span>{bot.monitoringTelemetry.economicRecovery.recoveryTrend}</span>
                         </span>
                       </>
+                    )}
+
+                    {stAdvisory && (
+                      <span
+                        className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border font-bold whitespace-nowrap ${superTrendBadgeClass(
+                          stAdvisory.severity
+                        )}`}
+                        title={`${stAdvisory.detail} | ST(10,3): ${formatPlainNumber(
+                          stAdvisory.stValue,
+                          botPriceDecimals
+                        )} (${stAdvisory.stTrend === 'UP' ? 'Verde / UP' : 'Roșu / DOWN'})`}
+                      >
+                        {stAdvisory.severity === 'RISK' && (
+                          <AlertTriangle className="w-3 h-3 shrink-0 text-rose-400" />
+                        )}
+                        <span>{stAdvisory.shortLabel}</span>
+                      </span>
                     )}
                   </div>
                 </div>

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Kline, XPerpActiveBotEntry, XPerpAssetKey } from '../shared/types';
 import { computeAdaptivePriceDecimals } from '../shared/xPerpFormat';
+import { computeSuperTrend, SuperTrendPoint } from '../shared/supertrend';
 import { Maximize2, Minimize2, RefreshCw, X } from 'lucide-react';
 import { directionTextClass, formatPlainNumber, formatRoTime } from './xPerpUiHelpers';
 
@@ -35,6 +36,7 @@ export const LiveCandleChartPanel: React.FC<LiveCandleChartPanelProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [includeLiqInScale, setIncludeLiqInScale] = useState<boolean>(false);
   const [includeGridScale, setIncludeGridScale] = useState<boolean>(false);
+  const [showSuperTrend, setShowSuperTrend] = useState<boolean>(true);
   const [isFocusModal, setIsFocusModal] = useState<boolean>(false);
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
   const [hoverPos, setHoverPos] = useState<{ x: number; y: number } | null>(null);
@@ -61,10 +63,12 @@ export const LiveCandleChartPanel: React.FC<LiveCandleChartPanelProps> = ({
       if (!target.instId) return;
       if (!silent) setIsRefreshing(true);
       try {
+        // Fetch 50 extra warmup candles (up to backend max 200) so SuperTrend ATR(10,3) is stabilized on all visible bars
+        const fetchLimit = Math.min(200, limit + 50);
         const params = new URLSearchParams({
           instId: target.instId,
           bar,
-          limit: String(limit),
+          limit: String(fetchLimit),
         });
         const res = await fetch(`/api/bot/okx/candles?${params.toString()}`);
         const data = await res.json();
@@ -155,13 +159,38 @@ export const LiveCandleChartPanel: React.FC<LiveCandleChartPanelProps> = ({
     return next;
   }, [candles, tickerPrice, bot?.currentPx]);
 
-  const activeCandle = useMemo(() => {
-    if (effectiveCandles.length === 0) return null;
-    if (hoveredIdx !== null && hoveredIdx >= 0 && hoveredIdx < effectiveCandles.length) {
-      return effectiveCandles[hoveredIdx];
+  const superTrendAll = useMemo<SuperTrendPoint[]>(() => {
+    if (!showSuperTrend || effectiveCandles.length === 0) return [];
+    return computeSuperTrend(effectiveCandles, 10, 3);
+  }, [effectiveCandles, showSuperTrend]);
+
+  const visibleCandles = useMemo(() => {
+    if (effectiveCandles.length <= limit) return effectiveCandles;
+    return effectiveCandles.slice(-limit);
+  }, [effectiveCandles, limit]);
+
+  const visibleSuperTrend = useMemo<SuperTrendPoint[]>(() => {
+    if (!showSuperTrend || superTrendAll.length === 0) return [];
+    return superTrendAll.slice(-visibleCandles.length);
+  }, [showSuperTrend, superTrendAll, visibleCandles.length]);
+
+  const activeIndex = useMemo(() => {
+    if (visibleCandles.length === 0) return null;
+    if (hoveredIdx !== null && hoveredIdx >= 0 && hoveredIdx < visibleCandles.length) {
+      return hoveredIdx;
     }
-    return effectiveCandles[effectiveCandles.length - 1];
-  }, [effectiveCandles, hoveredIdx]);
+    return visibleCandles.length - 1;
+  }, [visibleCandles.length, hoveredIdx]);
+
+  const activeCandle = useMemo(() => {
+    if (activeIndex === null) return null;
+    return visibleCandles[activeIndex] ?? null;
+  }, [visibleCandles, activeIndex]);
+
+  const activeSuperTrend = useMemo(() => {
+    if (!showSuperTrend || activeIndex === null) return null;
+    return visibleSuperTrend[activeIndex] ?? null;
+  }, [showSuperTrend, visibleSuperTrend, activeIndex]);
 
   const chartGeometry = useMemo(() => {
     const padLeft = 10;
@@ -177,10 +206,19 @@ export const LiveCandleChartPanel: React.FC<LiveCandleChartPanelProps> = ({
     let maxVal = -Infinity;
     let maxVol = 0;
 
-    for (const c of effectiveCandles) {
+    for (const c of visibleCandles) {
       if (c.low < minVal) minVal = c.low;
       if (c.high > maxVal) maxVal = c.high;
       if (c.volume > maxVol) maxVol = c.volume;
+    }
+
+    if (showSuperTrend) {
+      for (const st of visibleSuperTrend) {
+        if (st.value !== null && Number.isFinite(st.value)) {
+          if (st.value < minVal) minVal = st.value;
+          if (st.value > maxVal) maxVal = st.value;
+        }
+      }
     }
 
     if (bot) {
@@ -222,7 +260,7 @@ export const LiveCandleChartPanel: React.FC<LiveCandleChartPanelProps> = ({
       yMax,
       maxVol: maxVol > 0 ? maxVol : 1,
     };
-  }, [effectiveCandles, bot, includeLiqInScale, includeGridScale, canvasSize]);
+  }, [visibleCandles, visibleSuperTrend, showSuperTrend, bot, includeLiqInScale, includeGridScale, canvasSize]);
 
   // Draw live OKX candlesticks + bot grid overlays on HiDPI canvas
   useEffect(() => {
@@ -331,8 +369,8 @@ export const LiveCandleChartPanel: React.FC<LiveCandleChartPanelProps> = ({
       }
     }
 
-    // Candles & volume bars
-    const n = effectiveCandles.length;
+    // Candles, SuperTrend(10,3) overlay & volume bars
+    const n = visibleCandles.length;
     if (n > 0) {
       const slotW = plotW / n;
       const bodyW = Math.max(2, Math.min(11, slotW * 0.68));
@@ -351,14 +389,60 @@ export const LiveCandleChartPanel: React.FC<LiveCandleChartPanelProps> = ({
         ctx.lineTo(cx, padTop + priceH + volH + 6);
         ctx.stroke();
 
-        const dt = new Date(effectiveCandles[i].timestamp);
+        const dt = new Date(visibleCandles[i].timestamp);
         const hh = String(dt.getHours()).padStart(2, '0');
         const mm = String(dt.getMinutes()).padStart(2, '0');
         ctx.fillText(`${hh}:${mm}`, cx, padTop + priceH + volH + 10);
       }
 
+      // SuperTrend translucent trend ribbon (drawn behind candlesticks)
+      if (showSuperTrend && visibleSuperTrend.length === n) {
+        let segStart = 0;
+        while (segStart < n) {
+          const stStart = visibleSuperTrend[segStart];
+          if (!stStart || stStart.value === null || !stStart.trend) {
+            segStart++;
+            continue;
+          }
+          const segTrend = stStart.trend;
+          let segEnd = segStart;
+          while (
+            segEnd + 1 < n &&
+            visibleSuperTrend[segEnd + 1]?.value !== null &&
+            visibleSuperTrend[segEnd + 1]?.trend === segTrend
+          ) {
+            segEnd++;
+          }
+
+          if (segEnd > segStart) {
+            ctx.save();
+            ctx.beginPath();
+            for (let i = segStart; i <= segEnd; i++) {
+              const cx = padLeft + (i + 0.5) * slotW;
+              const ySt = priceToY(visibleSuperTrend[i].value as number);
+              if (i === segStart) ctx.moveTo(cx, ySt);
+              else ctx.lineTo(cx, ySt);
+            }
+            for (let i = segEnd; i >= segStart; i--) {
+              const cx = padLeft + (i + 0.5) * slotW;
+              const mid = (visibleCandles[i].open + visibleCandles[i].close) / 2;
+              ctx.lineTo(cx, priceToY(mid));
+            }
+            ctx.closePath();
+            ctx.fillStyle =
+              segTrend === 'UP'
+                ? 'rgba(16, 185, 129, 0.09)'
+                : 'rgba(244, 63, 94, 0.09)';
+            ctx.fill();
+            ctx.restore();
+          }
+
+          segStart = segEnd + 1;
+        }
+      }
+
       for (let i = 0; i < n; i++) {
-        const c = effectiveCandles[i];
+        const c = visibleCandles[i];
         const cx = padLeft + (i + 0.5) * slotW;
         const isBull = c.close >= c.open;
         const bullColor = '#10b981';
@@ -390,9 +474,74 @@ export const LiveCandleChartPanel: React.FC<LiveCandleChartPanelProps> = ({
         ctx.fillRect(cx - bodyW / 2, volTop + (volH - vh), bodyW, vh);
       }
 
+      // SuperTrend(10,3) crisp trailing lines & reversal flip markers
+      if (showSuperTrend && visibleSuperTrend.length === n) {
+        let segStart = 0;
+        while (segStart < n) {
+          const stStart = visibleSuperTrend[segStart];
+          if (!stStart || stStart.value === null || !stStart.trend) {
+            segStart++;
+            continue;
+          }
+          const segTrend = stStart.trend;
+          let segEnd = segStart;
+          while (
+            segEnd + 1 < n &&
+            visibleSuperTrend[segEnd + 1]?.value !== null &&
+            visibleSuperTrend[segEnd + 1]?.trend === segTrend
+          ) {
+            segEnd++;
+          }
+
+          const lineColor = segTrend === 'UP' ? '#22c55e' : '#f43f5e';
+          ctx.save();
+          ctx.strokeStyle = lineColor;
+          ctx.lineWidth = 1.9;
+          ctx.lineJoin = 'round';
+          ctx.lineCap = 'round';
+          ctx.beginPath();
+          for (let i = segStart; i <= segEnd; i++) {
+            const cx = padLeft + (i + 0.5) * slotW;
+            const ySt = priceToY(visibleSuperTrend[i].value as number);
+            if (i === segStart) {
+              ctx.moveTo(cx, ySt);
+            } else {
+              ctx.lineTo(cx, ySt);
+            }
+          }
+          ctx.stroke();
+
+          // Flip marker dot + directional arrow at trend switch
+          if (stStart.flip) {
+            const fx = padLeft + (segStart + 0.5) * slotW;
+            const fy = priceToY(stStart.value);
+            ctx.fillStyle = lineColor;
+            ctx.beginPath();
+            ctx.arc(fx, fy, 3.2, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.strokeStyle = '#050608';
+            ctx.lineWidth = 1;
+            ctx.stroke();
+
+            ctx.font = 'bold 9px ui-monospace, SFMono-Regular, Menlo, monospace';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = stStart.flip === 'TO_UP' ? 'top' : 'bottom';
+            ctx.fillStyle = lineColor;
+            ctx.fillText(
+              stStart.flip === 'TO_UP' ? '▲' : '▼',
+              fx,
+              stStart.flip === 'TO_UP' ? fy + 5 : fy - 5
+            );
+          }
+
+          ctx.restore();
+          segStart = segEnd + 1;
+        }
+      }
+
       // Live current price line & right axis pill
-      const lastClose = effectiveCandles[n - 1].close;
-      const prevOpen = effectiveCandles[n - 1].open;
+      const lastClose = visibleCandles[n - 1].close;
+      const prevOpen = visibleCandles[n - 1].open;
       const liveBull = lastClose >= prevOpen;
       const liveY = Math.max(padTop, Math.min(padTop + priceH, priceToY(lastClose)));
       const liveColor = liveBull ? '#10b981' : '#f43f5e';
@@ -407,6 +556,35 @@ export const LiveCandleChartPanel: React.FC<LiveCandleChartPanelProps> = ({
       ctx.stroke();
       ctx.setLineDash([]);
 
+      // Right-axis SuperTrend(10,3) value pill (drawn if it doesn't collide with live price pill)
+      if (showSuperTrend && visibleSuperTrend.length === n) {
+        const lastSt = visibleSuperTrend[n - 1];
+        if (lastSt?.value !== null && lastSt.trend) {
+          const stColor = lastSt.trend === 'UP' ? '#22c55e' : '#f43f5e';
+          const stY = Math.max(padTop, Math.min(padTop + priceH, priceToY(lastSt.value)));
+          const lastCx = padLeft + (n - 0.5) * slotW;
+
+          // Endpoint dot on latest candle
+          ctx.fillStyle = stColor;
+          ctx.beginPath();
+          ctx.arc(lastCx, stY, 3, 0, Math.PI * 2);
+          ctx.fill();
+
+          if (Math.abs(stY - liveY) >= 18) {
+            ctx.fillStyle = 'rgba(9, 9, 11, 0.92)';
+            ctx.fillRect(padLeft + plotW + 2, stY - 8, 72, 16);
+            ctx.strokeStyle = stColor;
+            ctx.lineWidth = 1;
+            ctx.strokeRect(padLeft + plotW + 2, stY - 8, 72, 16);
+            ctx.fillStyle = stColor;
+            ctx.font = 'bold 9px ui-monospace, SFMono-Regular, Menlo, monospace';
+            ctx.textAlign = 'left';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(formatPlainNumber(lastSt.value, decimals), padLeft + plotW + 6, stY);
+          }
+        }
+      }
+
       ctx.fillStyle = liveColor;
       ctx.fillRect(padLeft + plotW + 2, liveY - 9, 72, 18);
       ctx.fillStyle = '#050608';
@@ -418,8 +596,8 @@ export const LiveCandleChartPanel: React.FC<LiveCandleChartPanelProps> = ({
     }
 
     // Crosshair overlay on hover
-    if (hoverPos && hoveredIdx !== null && effectiveCandles[hoveredIdx]) {
-      const cx = padLeft + ((hoveredIdx + 0.5) * plotW) / Math.max(1, effectiveCandles.length);
+    if (hoverPos && hoveredIdx !== null && visibleCandles[hoveredIdx]) {
+      const cx = padLeft + ((hoveredIdx + 0.5) * plotW) / Math.max(1, visibleCandles.length);
       const cy = Math.max(padTop, Math.min(padTop + priceH, hoverPos.y));
 
       ctx.save();
@@ -455,11 +633,11 @@ export const LiveCandleChartPanel: React.FC<LiveCandleChartPanelProps> = ({
     ctx.moveTo(padLeft + plotW, padTop);
     ctx.lineTo(padLeft + plotW, padTop + priceH + volH + 6);
     ctx.stroke();
-  }, [effectiveCandles, bot, chartGeometry, canvasSize, decimals, hoveredIdx, hoverPos]);
+  }, [visibleCandles, visibleSuperTrend, showSuperTrend, bot, chartGeometry, canvasSize, decimals, hoveredIdx, hoverPos]);
 
   const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
-    if (!canvas || effectiveCandles.length === 0) return;
+    if (!canvas || visibleCandles.length === 0) return;
     const rect = canvas.getBoundingClientRect();
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
@@ -472,8 +650,8 @@ export const LiveCandleChartPanel: React.FC<LiveCandleChartPanelProps> = ({
     const idx = Math.max(
       0,
       Math.min(
-        effectiveCandles.length - 1,
-        Math.floor(((x - padLeft) / plotW) * effectiveCandles.length)
+        visibleCandles.length - 1,
+        Math.floor(((x - padLeft) / plotW) * visibleCandles.length)
       )
     );
     setHoveredIdx(idx);
@@ -544,6 +722,19 @@ export const LiveCandleChartPanel: React.FC<LiveCandleChartPanelProps> = ({
               </button>
             ))}
           </div>
+
+          <button
+            type="button"
+            onClick={() => setShowSuperTrend((p) => !p)}
+            className={`px-2 py-1 rounded border text-[10px] font-mono font-bold cursor-pointer whitespace-nowrap ${
+              showSuperTrend
+                ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-200'
+                : 'bg-zinc-900 border-zinc-700 text-zinc-400 hover:text-white'
+            }`}
+            title="Afișează / ascunde indicatorul SuperTrend (ATR Length=10, Multiplier=3)"
+          >
+            ST(10,3)
+          </button>
 
           {bot?.liqPx ? (
             <button
@@ -638,6 +829,19 @@ export const LiveCandleChartPanel: React.FC<LiveCandleChartPanelProps> = ({
                 </span>
               )}
               <span className="text-zinc-400">Vol:{activeCandle.volume.toFixed(1)}</span>
+              {showSuperTrend && activeSuperTrend?.value !== null && activeSuperTrend?.trend && (
+                <span
+                  className={
+                    activeSuperTrend.trend === 'UP' ? 'text-emerald-400' : 'text-rose-400'
+                  }
+                >
+                  ST(10,3):
+                  <strong className="ml-1">
+                    {activeSuperTrend.trend === 'UP' ? '▲ BULL' : '▼ BEAR'}{' '}
+                    {formatPlainNumber(activeSuperTrend.value, decimals)}
+                  </strong>
+                </span>
+              )}
             </>
           ) : (
             <span className="text-zinc-500">Se încarcă datele live OKX...</span>
@@ -685,12 +889,12 @@ export const LiveCandleChartPanel: React.FC<LiveCandleChartPanelProps> = ({
           }}
           className="w-full h-full block cursor-crosshair"
         />
-        {isLoading && effectiveCandles.length === 0 && (
+        {isLoading && visibleCandles.length === 0 && (
           <div className="absolute inset-0 flex items-center justify-center bg-black/60 text-xs font-mono text-cyan-300">
             Se încarcă lumânările live {bar} din OKX ({target.instId})...
           </div>
         )}
-        {errorMsg && effectiveCandles.length === 0 && !isLoading && (
+        {errorMsg && visibleCandles.length === 0 && !isLoading && (
           <div className="absolute inset-0 flex items-center justify-center bg-black/75 text-xs font-mono text-rose-300 px-4 text-center">
             {errorMsg}
           </div>
