@@ -719,6 +719,8 @@ export const DEFAULT_BTC_SIGNALS_CONFIG: BtcSignalsConfig = {
   minProbabilityEdgePct: 54,
   signalValidityMinutes: 30,
   preferredGridNum: null,
+  preferredMinPx: null,
+  preferredMaxPx: null,
   preferredDirectionMode: 'AUTO',
   topMoverSelection: 'PRIMARY',
   selectedTopMoverInstId: null,
@@ -1736,9 +1738,21 @@ export function computeDynamicGridRangeForAsset(params: {
   nearestSupport: BtcSupportResistanceLevel | null;
   nearestResistance: BtcSupportResistanceLevel | null;
   preferredGridNum?: number | null;
+  preferredMinPx?: number | null;
+  preferredMaxPx?: number | null;
 }): { minPx: number; maxPx: number; rangeSpanUSD: number; gridStepUSD: number; gridNum: number } {
-  const { asset, currentPrice, direction, botType, atr1hUSD, nearestSupport, nearestResistance } = params;
+  const { asset, currentPrice, direction, botType, atr1hUSD, nearestSupport, nearestResistance, preferredMinPx, preferredMaxPx } = params;
   const preferred = sanitizePreferredGridNum(params.preferredGridNum);
+
+  if (preferredMinPx != null && preferredMaxPx != null && Number.isFinite(preferredMinPx) && Number.isFinite(preferredMaxPx) && preferredMinPx > 0 && preferredMaxPx > preferredMinPx) {
+    const minPx = preferredMinPx;
+    const maxPx = preferredMaxPx;
+    const rangeSpanUSD = maxPx - minPx;
+    const gridNum = preferred ?? 10;
+    const stepDec = computeAdaptiveStepDecimals(Math.max(1e-12, currentPrice), asset);
+    const gridStepUSD = Math.max(Math.pow(10, -stepDec), parseFloat((rangeSpanUSD / gridNum).toFixed(stepDec)));
+    return { minPx, maxPx, rangeSpanUSD, gridStepUSD, gridNum };
+  }
 
   if (asset === 'BTC') {
     const { minPx, maxPx } = computeDynamicBtcGridRange({
@@ -2951,8 +2965,15 @@ export class BtcXPerpSignalMonitor {
     }
     this.stateFile = path.join(dataDir, this.assetSpec.stateFileName);
     this.state = this.loadState();
-    this.reconcileCachedTelemetryOnRead(Date.now());
+    const hasCustomBounds =
+      this.state.config.preferredMinPx != null &&
+      this.state.config.preferredMaxPx != null &&
+      Number.isFinite(this.state.config.preferredMinPx) &&
+      Number.isFinite(this.state.config.preferredMaxPx) &&
+      this.state.config.preferredMaxPx > this.state.config.preferredMinPx;
+
     if (
+      !hasCustomBounds &&
       this.assetSpec.asset === 'TOP_MOVER' &&
       this.state.activeRecommendation &&
       this.state.activeRecommendation.currentPrice > 0 &&
@@ -3404,6 +3425,8 @@ export class BtcXPerpSignalMonitor {
     return {
       ...this.state.config,
       preferredGridNum: sanitizePreferredGridNum(this.state.config.preferredGridNum),
+      preferredMinPx: this.state.config.preferredMinPx != null && Number.isFinite(this.state.config.preferredMinPx) ? this.state.config.preferredMinPx : null,
+      preferredMaxPx: this.state.config.preferredMaxPx != null && Number.isFinite(this.state.config.preferredMaxPx) ? this.state.config.preferredMaxPx : null,
       preferredDirectionMode: sanitizePreferredDirectionMode(this.state.config.preferredDirectionMode),
       topMoverSelection: sanitizeTopMoverSelection(this.state.config.topMoverSelection),
       selectedTopMoverInstId:
@@ -3481,12 +3504,22 @@ export class BtcXPerpSignalMonitor {
     let nextGridNum: number;
     let nextGridStepUSD: number;
 
+    const preferredMinPx = this.state.config.preferredMinPx;
+    const preferredMaxPx = this.state.config.preferredMaxPx;
+    const hasCustomBounds =
+      preferredMinPx != null &&
+      preferredMaxPx != null &&
+      Number.isFinite(preferredMinPx) &&
+      Number.isFinite(preferredMaxPx) &&
+      preferredMaxPx > preferredMinPx;
+
     const abnormalPersistedSpan =
+      !hasCustomBounds &&
       this.assetSpec.asset === 'TOP_MOVER' &&
       safePrice > 0 &&
       (rec.rangeSpanUSD > safePrice * 0.45 || rec.rangeSpanUSD <= 0);
 
-    if (directionOrTypeChanged || abnormalPersistedSpan) {
+    if (directionOrTypeChanged || abnormalPersistedSpan || hasCustomBounds) {
       const nextGeom = computeDynamicGridRangeForAsset({
         asset: this.assetSpec.asset,
         currentPrice: safePrice,
@@ -3496,6 +3529,8 @@ export class BtcXPerpSignalMonitor {
         nearestSupport,
         nearestResistance,
         preferredGridNum,
+        preferredMinPx,
+        preferredMaxPx,
       });
       nextMinPx = nextGeom.minPx;
       nextMaxPx = nextGeom.maxPx;
@@ -3737,6 +3772,8 @@ export class BtcXPerpSignalMonitor {
         nearestSupport,
         nearestResistance,
         preferredGridNum,
+        preferredMinPx,
+        preferredMaxPx,
       });
       const invOpenPosEval = evaluateOpenPositionOnCreation({
         botType: invBotType,
@@ -3844,6 +3881,14 @@ export class BtcXPerpSignalMonitor {
         updates.preferredGridNum !== undefined
           ? sanitizePreferredGridNum(updates.preferredGridNum)
           : sanitizePreferredGridNum(this.state.config.preferredGridNum),
+      preferredMinPx:
+        updates.preferredMinPx !== undefined
+          ? (updates.preferredMinPx === null ? null : Number(updates.preferredMinPx))
+          : this.state.config.preferredMinPx,
+      preferredMaxPx:
+        updates.preferredMaxPx !== undefined
+          ? (updates.preferredMaxPx === null ? null : Number(updates.preferredMaxPx))
+          : this.state.config.preferredMaxPx,
       preferredDirectionMode:
         updates.preferredDirectionMode !== undefined
           ? sanitizePreferredDirectionMode(updates.preferredDirectionMode)
@@ -3959,6 +4004,8 @@ export class BtcXPerpSignalMonitor {
     }
     if (
       (updates.preferredGridNum !== undefined ||
+        updates.preferredMinPx !== undefined ||
+        updates.preferredMaxPx !== undefined ||
         updates.preferredDirectionMode !== undefined ||
         updates.rpi !== undefined) &&
       this.state.activeRecommendation
@@ -10227,6 +10274,8 @@ export class BtcXPerpSignalMonitor {
         nearestSupport,
         nearestResistance,
         preferredGridNum,
+        preferredMinPx: this.state.config.preferredMinPx,
+        preferredMaxPx: this.state.config.preferredMaxPx,
       });
 
       const rpiEval = evaluateRpiFactor({
@@ -10447,6 +10496,8 @@ export class BtcXPerpSignalMonitor {
               nearestSupport,
               nearestResistance,
               preferredGridNum,
+              preferredMinPx: this.state.config.preferredMinPx,
+              preferredMaxPx: this.state.config.preferredMaxPx,
             });
 
         const invOpenPosEval = evaluateOpenPositionOnCreation({

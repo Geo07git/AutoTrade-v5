@@ -2143,6 +2143,28 @@ async function startServer() {
           patch.selectedTopMoverInstId = instClean;
         }
       }
+      if (body.preferredMinPx !== undefined) {
+        if (body.preferredMinPx === null || body.preferredMinPx === '') {
+          patch.preferredMinPx = null;
+        } else {
+          const val = Number(body.preferredMinPx);
+          if (!Number.isFinite(val) || val <= 0) {
+            return res.status(400).json({ success: false, error: 'Prețul minim preferat trebuie să fie > 0.' });
+          }
+          patch.preferredMinPx = val;
+        }
+      }
+      if (body.preferredMaxPx !== undefined) {
+        if (body.preferredMaxPx === null || body.preferredMaxPx === '') {
+          patch.preferredMaxPx = null;
+        } else {
+          const val = Number(body.preferredMaxPx);
+          if (!Number.isFinite(val) || val <= 0) {
+            return res.status(400).json({ success: false, error: 'Prețul maxim preferat trebuie să fie > 0.' });
+          }
+          patch.preferredMaxPx = val;
+        }
+      }
       if (body.trackedAlgoIds !== undefined) {
         if (!Array.isArray(body.trackedAlgoIds)) {
           return res.status(400).json({

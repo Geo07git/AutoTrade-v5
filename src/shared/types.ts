@@ -3158,6 +3158,8 @@ export interface BtcSignalsConfig {
   minProbabilityEdgePct: number;
   signalValidityMinutes: number;
   preferredGridNum?: number | null;
+  preferredMinPx?: number | null;
+  preferredMaxPx?: number | null;
   preferredDirectionMode?: XPerpDirectionOverrideMode;
   topMoverSelection?: XPerpTopMoverSelectionMode;
   selectedTopMoverInstId?: string | null;

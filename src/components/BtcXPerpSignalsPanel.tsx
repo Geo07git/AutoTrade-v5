@@ -588,6 +588,8 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
       enabled?: boolean;
       analysisIntervalSec?: number;
       preferredGridNum?: number | null;
+      preferredMinPx?: number | null;
+      preferredMaxPx?: number | null;
       preferredDirectionMode?: XPerpDirectionOverrideMode;
       topMoverSelection?: XPerpTopMoverSelectionMode;
       selectedTopMoverInstId?: string | null;
@@ -839,7 +841,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
           'Numărul de grile va fi calculat din nou automat pe baza ATR și a intervalului recomandat.',
         confirmLabel: 'Resetează la Auto',
         tone: 'info',
-        patch: { preferredGridNum: null },
+        patch: { preferredGridNum: null, preferredMinPx: null, preferredMaxPx: null },
       });
       return;
     }
@@ -851,7 +853,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
           'Câmpul de grile este gol — numărul de grile va reveni la calculul automat.',
         confirmLabel: 'Resetează la Auto',
         tone: 'info',
-        patch: { preferredGridNum: null },
+        patch: { preferredGridNum: null, preferredMinPx: null, preferredMaxPx: null },
       });
       return;
     }

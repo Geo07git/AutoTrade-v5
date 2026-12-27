@@ -4628,6 +4628,9 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
                     asset: 'TOP_MOVER',
                     topMoverSelection: 'SCANNER',
                     selectedTopMoverInstId: params.instId,
+                    preferredGridNum: params.gridNum,
+                    preferredMinPx: params.minPx,
+                    preferredMaxPx: params.maxPx,
                   }),
                 });
                 void fetch('/api/bot/btc-signals/analyze', {
