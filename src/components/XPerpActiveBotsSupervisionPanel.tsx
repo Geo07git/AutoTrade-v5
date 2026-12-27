@@ -1244,18 +1244,39 @@ export const XPerpActiveBotsSupervisionPanel: React.FC<XPerpActiveBotsSupervisio
                 </div>
 
                 {/* RÂND 2: PnL Total / Grid / Unpaired · Progres TP/SL · IPI / CEM / Integritate / Rec pe o singură linie */}
-                <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 pt-1 border-t border-zinc-900/90 text-[11px] font-mono tabular-nums">
-                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                    <span className={`font-black whitespace-nowrap ${bot.totalPnlUSD >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                      PnL: {bot.totalPnlUSD >= 0 ? '+' : ''}
-                      {bot.totalPnlUSD.toFixed(4)} ({bot.totalPnlPct >= 0 ? '+' : ''}
-                      {bot.totalPnlPct.toFixed(2)}%)
-                    </span>
+                <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 pt-1.5 border-t border-zinc-900/90 font-mono tabular-nums">
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+                    {/* PnL Total evidențiat proeminent */}
+                    <div
+                      className={`inline-flex items-center px-2 py-0.5 rounded border text-xs sm:text-sm font-black whitespace-nowrap shadow-md ${
+                        (bot.totalPnlUSD ?? 0) >= 0
+                          ? 'bg-emerald-950/70 border-emerald-400/80 text-emerald-300 shadow-emerald-950/50 ring-1 ring-emerald-400/30'
+                          : 'bg-rose-950/70 border-rose-400/80 text-rose-300 shadow-rose-950/50 ring-1 ring-rose-400/30'
+                      }`}
+                    >
+                      <span className="text-[10px] uppercase tracking-wider font-extrabold text-zinc-300 mr-1.5">
+                        PnL:
+                      </span>
+                      <span className="font-mono font-black text-sm sm:text-base">
+                        {(bot.totalPnlUSD ?? 0) >= 0 ? '+' : ''}
+                        {(bot.totalPnlUSD ?? 0).toFixed(4)}
+                      </span>
+                      <span
+                        className={`ml-1.5 px-1.5 py-0.5 rounded text-[11px] sm:text-xs font-black border ${
+                          (bot.totalPnlUSD ?? 0) >= 0
+                            ? 'bg-emerald-500/25 text-emerald-200 border-emerald-400/50'
+                            : 'bg-rose-500/25 text-rose-200 border-rose-400/50'
+                        }`}
+                      >
+                        {(bot.totalPnlPct ?? 0) >= 0 ? '+' : ''}
+                        {(bot.totalPnlPct ?? 0).toFixed(2)}%
+                      </span>
+                    </div>
 
-                    <span className="px-1.5 py-0.5 rounded bg-amber-300/15 border border-amber-400/35 text-amber-200 font-bold whitespace-nowrap">
-                      G:{bot.gridProfitUSD >= 0 ? '+' : ''}
-                      {bot.gridProfitUSD.toFixed(4)} · U:{bot.floatProfitUSD >= 0 ? '+' : ''}
-                      {bot.floatProfitUSD.toFixed(4)} · {bot.arbitrageNum}arb
+                    <span className="px-1.5 py-0.5 rounded bg-amber-300/15 border border-amber-400/35 text-amber-200 font-bold whitespace-nowrap text-[11px]">
+                      G:{(bot.gridProfitUSD ?? 0) >= 0 ? '+' : ''}
+                      {(bot.gridProfitUSD ?? 0).toFixed(4)} · U:{(bot.floatProfitUSD ?? 0) >= 0 ? '+' : ''}
+                      {(bot.floatProfitUSD ?? 0).toFixed(4)} · {bot.arbitrageNum ?? 0}arb
                     </span>
 
                     {/* Progres compact TP / SL */}
