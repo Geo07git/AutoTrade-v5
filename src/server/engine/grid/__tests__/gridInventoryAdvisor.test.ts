@@ -740,6 +740,654 @@ test('evaluates LONG, SHORT, and NEUTRAL directions cleanly under valid telemetr
   }
 });
 
+// ---------------------------------------------------------------------------
+// 8 Required Scenarios: SuperTrend(10,3) x Exact OKX Inventory x Unpaired PnL
+// ---------------------------------------------------------------------------
+function makeSuperTrendTestCandles(
+  mode: 'UP' | 'DOWN' | 'CHOPPY',
+  endTs: number,
+  bars: number = 80
+): Kline[] {
+  const out: Kline[] = [];
+  const startTs = endTs - (bars - 1) * 60_000;
+  let px = mode === 'UP' ? 92000 : mode === 'DOWN' ? 98000 : 95000;
+  for (let i = 0; i < bars; i++) {
+    const open = px;
+    if (mode === 'UP') {
+      px = 92000 + i * 85 + Math.sin(i * 0.4) * 18;
+    } else if (mode === 'DOWN') {
+      px = 98000 - i * 85 + Math.sin(i * 0.4) * 18;
+    } else {
+      // Strong oscillating swings every 6 bars so SuperTrend(10,3) flips repeatedly
+      const leg = Math.floor(i / 6) % 2;
+      px = px + (leg === 0 ? 480 : -480);
+    }
+    const wick = mode === 'CHOPPY' ? 140 : 25;
+    out.push({
+      timestamp: startTs + i * 60_000,
+      open: parseFloat(open.toFixed(2)),
+      high: parseFloat((Math.max(open, px) + wick).toFixed(2)),
+      low: parseFloat((Math.min(open, px) - wick).toFixed(2)),
+      close: parseFloat(px.toFixed(2)),
+      volume: 1000,
+    });
+  }
+  return out;
+}
+
+test('1) NEUTRAL bot: LONG increasing + ST BEAR triggers early COUNTER_TREND_ACCUMULATION', () => {
+  const t0 = 1_700_000_000_000;
+  const candlesDown = makeSuperTrendTestCandles('DOWN', t0 + 4 * 60_000);
+  const currentPx = candlesDown[candlesDown.length - 1].close;
+
+  // T0: initial exact OKX position = +1.0 LONG ($95 notional on 100 margin x 5x)
+  const ev0 = evaluateNativeBotInventoryAdvisory({
+    bot: makeBot({
+      algoId: 'NEUTRAL_LONG_INC',
+      direction: 'neutral',
+      currentPx,
+      openPx: currentPx + 250,
+      minPx: currentPx - 1200,
+      maxPx: currentPx + 1200,
+      investedMarginUSD: 100,
+      lever: 5,
+      actualLever: 0.95,
+      exactPosContracts: 1.0,
+      exactNotionalUSD: 95,
+      floatProfitUSD: -0.2,
+      totalPnlPct: -0.2,
+    }),
+    market: { candles: candlesDown, candlesTimeframe: '1m', adx1h: 16, liveDirectionalBias: -0.2 },
+    nowMs: t0,
+  });
+  eq(
+    ev0.advisory.superTrendCorrelation?.state,
+    'DATA_UNAVAILABLE',
+    'requires >=60s window before trajectory state is claimed'
+  );
+  eq(ev0.nextState.samples[0].exactPosContracts, 1.0, 'records exactPosContracts in sample history');
+  eq(ev0.nextState.samples[0].exactNotionalUSD, 95, 'records exactNotionalUSD in sample history');
+  eq(ev0.nextState.samples[0].inferredInventorySide, 'LONG', 'records inferredInventorySide in sample history');
+
+  // T0 + 4m: LONG increases from +1.0 -> +2.4 (+140% increase) while Unpaired PnL loss is still modest (-0.6%)
+  const ev1 = evaluateNativeBotInventoryAdvisory({
+    bot: makeBot({
+      algoId: 'NEUTRAL_LONG_INC',
+      direction: 'neutral',
+      currentPx,
+      openPx: currentPx + 250,
+      minPx: currentPx - 1200,
+      maxPx: currentPx + 1200,
+      investedMarginUSD: 100,
+      lever: 5,
+      actualLever: 2.28,
+      exactPosContracts: 2.4,
+      exactNotionalUSD: 228,
+      floatProfitUSD: -0.6,
+      gridProfitUSD: 0.1,
+      totalPnlUSD: -0.5,
+      totalPnlPct: -0.5,
+    }),
+    market: { candles: candlesDown, candlesTimeframe: '1m', adx1h: 16, liveDirectionalBias: -0.2 },
+    prevState: ev0.nextState,
+    nowMs: t0 + 4 * 60_000,
+  });
+
+  // Baseline without ST correlation (no candles) for comparison of early detection
+  const evNoCandles = evaluateNativeBotInventoryAdvisory({
+    bot: makeBot({
+      algoId: 'NEUTRAL_LONG_INC_NOCANDLE',
+      direction: 'neutral',
+      currentPx,
+      openPx: currentPx + 250,
+      minPx: currentPx - 1200,
+      maxPx: currentPx + 1200,
+      investedMarginUSD: 100,
+      lever: 5,
+      actualLever: 2.28,
+      exactPosContracts: 2.4,
+      exactNotionalUSD: 228,
+      floatProfitUSD: -0.6,
+      gridProfitUSD: 0.1,
+      totalPnlUSD: -0.5,
+      totalPnlPct: -0.5,
+    }),
+    market: { candles: null, candlesTimeframe: '1m', adx1h: 16, liveDirectionalBias: -0.2 },
+    prevState: ev0.nextState,
+    nowMs: t0 + 4 * 60_000,
+  });
+
+  const corr = ev1.advisory.superTrendCorrelation!;
+  eq(corr.state, 'COUNTER_TREND_ACCUMULATION', 'ST BEAR + LONG increasing -> COUNTER_TREND_ACCUMULATION');
+  eq(corr.stDirection, 'DOWN', 'detects ST BEAR (DOWN)');
+  eq(corr.inventorySide, 'LONG', 'detects LONG inventory');
+  eq(corr.inventoryTrajectory, 'LONG_INCREASING', 'detects LONG_INCREASING');
+  ok((corr.deltaContracts ?? 0) > 1.3, 'computes exact deltaContracts (+1.4)');
+  ok((corr.contractsRatePerHour ?? 0) > 15, 'computes positive contracts accumulation speed');
+  eq(ev1.advisory.isCounterTrendAccumulation, true, 'flags isCounterTrendAccumulation');
+  ok(
+    ev1.advisory.ipi > evNoCandles.advisory.ipi + 10,
+    `early IPI boost with ST BEAR (${ev1.advisory.ipi}) > baseline (${evNoCandles.advisory.ipi})`
+  );
+  ok(ev1.advisory.ipi >= 32, `early detection reaches WATCH INVENTORY threshold (got ${ev1.advisory.ipi})`);
+  ok(
+    ev1.advisory.reason.includes('BEAR') && ev1.advisory.reason.includes('LONG'),
+    'concrete warning reason cites BEAR and LONG'
+  );
+});
+
+test('2) NEUTRAL bot: LONG decreasing + ST BEAR classifies RISK_REDUCTION without inflating IPI', () => {
+  const t0 = 1_700_000_000_000;
+  const candlesDown = makeSuperTrendTestCandles('DOWN', t0 + 5 * 60_000);
+  const currentPx = candlesDown[candlesDown.length - 1].close;
+
+  const ev0 = evaluateNativeBotInventoryAdvisory({
+    bot: makeBot({
+      algoId: 'NEUTRAL_LONG_DEC',
+      direction: 'neutral',
+      currentPx,
+      investedMarginUSD: 100,
+      lever: 5,
+      actualLever: 2.5,
+      exactPosContracts: 2.6,
+      exactNotionalUSD: 250,
+      floatProfitUSD: -0.9,
+      totalPnlPct: -0.8,
+    }),
+    market: { candles: candlesDown, candlesTimeframe: '1m', adx1h: 22, liveDirectionalBias: -1.5 },
+    nowMs: t0,
+  });
+
+  // Unwinding LONG from +2.6 -> +0.8 contracts while Unpaired PnL improves slightly (-0.9 -> -0.7)
+  const ev1 = evaluateNativeBotInventoryAdvisory({
+    bot: makeBot({
+      algoId: 'NEUTRAL_LONG_DEC',
+      direction: 'neutral',
+      currentPx,
+      investedMarginUSD: 100,
+      lever: 5,
+      actualLever: 0.76,
+      exactPosContracts: 0.8,
+      exactNotionalUSD: 76,
+      floatProfitUSD: -0.7,
+      gridProfitUSD: 0.4,
+      totalPnlUSD: -0.3,
+      totalPnlPct: -0.3,
+    }),
+    market: { candles: candlesDown, candlesTimeframe: '1m', adx1h: 22, liveDirectionalBias: -1.5 },
+    prevState: ev0.nextState,
+    nowMs: t0 + 5 * 60_000,
+  });
+
+  const corr = ev1.advisory.superTrendCorrelation!;
+  eq(corr.state, 'RISK_REDUCTION', 'ST BEAR + LONG decreasing -> RISK_REDUCTION');
+  eq(corr.inventoryTrajectory, 'LONG_DECREASING', 'trajectory LONG_DECREASING');
+  ok((corr.deltaContracts ?? 0) < 0, 'negative deltaContracts');
+  ok((corr.contractsRatePerHour ?? 0) < 0, 'negative unloading velocity');
+  eq(ev1.advisory.isCounterTrendAccumulation, false, 'unloading is NOT counter-trend accumulation');
+  ok(
+    ev1.advisory.ipi < ev0.advisory.ipi && ev1.advisory.ipi < 24,
+    `RISK_REDUCTION lowers IPI cleanly below deadband (ev0=${ev0.advisory.ipi} -> ev1=${ev1.advisory.ipi})`
+  );
+
+  // Confirm de-escalation hysteresis reaches KEEP RUNNING after 3 consecutive low-IPI confirmations
+  let stDeesc = ev1.nextState;
+  for (let c = 1; c <= 2; c++) {
+    const stepEv = evaluateNativeBotInventoryAdvisory({
+      bot: makeBot({
+        algoId: 'NEUTRAL_LONG_DEC',
+        direction: 'neutral',
+        currentPx,
+        investedMarginUSD: 100,
+        lever: 5,
+        actualLever: 0.76,
+        exactPosContracts: 0.8,
+        exactNotionalUSD: 76,
+        floatProfitUSD: -0.65,
+        gridProfitUSD: 0.45,
+        totalPnlUSD: -0.2,
+        totalPnlPct: -0.2,
+      }),
+      market: { candles: candlesDown, candlesTimeframe: '1m', adx1h: 22, liveDirectionalBias: -1.5 },
+      prevState: stDeesc,
+      nowMs: t0 + (5 + c) * 60_000,
+    });
+    stDeesc = stepEv.nextState;
+    if (c === 2) {
+      eq(stepEv.advisory.action, 'KEEP RUNNING', 'RISK_REDUCTION de-escalates to KEEP RUNNING after hysteresis');
+    }
+  }
+});
+
+test('3) NEUTRAL bot: SHORT increasing + ST BULL triggers early COUNTER_TREND_ACCUMULATION', () => {
+  const t0 = 1_700_000_000_000;
+  const candlesUp = makeSuperTrendTestCandles('UP', t0 + 4 * 60_000);
+  const currentPx = candlesUp[candlesUp.length - 1].close;
+
+  const ev0 = evaluateNativeBotInventoryAdvisory({
+    bot: makeBot({
+      algoId: 'NEUTRAL_SHORT_INC',
+      direction: 'neutral',
+      currentPx,
+      openPx: currentPx - 250,
+      investedMarginUSD: 100,
+      lever: 5,
+      actualLever: 0.8,
+      exactPosContracts: -0.8,
+      exactNotionalUSD: 80,
+      floatProfitUSD: -0.2,
+      totalPnlPct: -0.2,
+    }),
+    market: { candles: candlesUp, candlesTimeframe: '1m', adx1h: 17, liveDirectionalBias: 0.3 },
+    nowMs: t0,
+  });
+
+  const ev1 = evaluateNativeBotInventoryAdvisory({
+    bot: makeBot({
+      algoId: 'NEUTRAL_SHORT_INC',
+      direction: 'neutral',
+      currentPx,
+      openPx: currentPx - 250,
+      investedMarginUSD: 100,
+      lever: 5,
+      actualLever: 2.3,
+      exactPosContracts: -2.3,
+      exactNotionalUSD: 230,
+      floatProfitUSD: -0.7,
+      gridProfitUSD: 0.1,
+      totalPnlUSD: -0.6,
+      totalPnlPct: -0.6,
+    }),
+    market: { candles: candlesUp, candlesTimeframe: '1m', adx1h: 17, liveDirectionalBias: 0.3 },
+    prevState: ev0.nextState,
+    nowMs: t0 + 4 * 60_000,
+  });
+
+  const corr = ev1.advisory.superTrendCorrelation!;
+  eq(corr.state, 'COUNTER_TREND_ACCUMULATION', 'ST BULL + SHORT increasing -> COUNTER_TREND_ACCUMULATION');
+  eq(corr.stDirection, 'UP', 'detects ST BULL (UP)');
+  eq(corr.inventorySide, 'SHORT', 'detects SHORT inventory');
+  eq(corr.inventoryTrajectory, 'SHORT_INCREASING', 'detects SHORT_INCREASING');
+  eq(ev1.advisory.isCounterTrendAccumulation, true, 'flags counter-trend accumulation');
+  ok(ev1.advisory.ipi >= 32, `early IPI watches SHORT counter-trend accumulation (got ${ev1.advisory.ipi})`);
+  ok(
+    ev1.advisory.reason.includes('BULL') && ev1.advisory.reason.includes('SHORT'),
+    'concrete reason cites BULL and SHORT'
+  );
+});
+
+test('4) NEUTRAL bot: SHORT decreasing + ST BULL classifies RISK_REDUCTION cleanly', () => {
+  const t0 = 1_700_000_000_000;
+  const candlesUp = makeSuperTrendTestCandles('UP', t0 + 5 * 60_000);
+  const currentPx = candlesUp[candlesUp.length - 1].close;
+
+  const ev0 = evaluateNativeBotInventoryAdvisory({
+    bot: makeBot({
+      algoId: 'NEUTRAL_SHORT_DEC',
+      direction: 'neutral',
+      currentPx,
+      investedMarginUSD: 100,
+      lever: 5,
+      actualLever: 2.6,
+      exactPosContracts: -2.6,
+      exactNotionalUSD: 260,
+      floatProfitUSD: -0.8,
+      totalPnlPct: -0.7,
+    }),
+    market: { candles: candlesUp, candlesTimeframe: '1m', adx1h: 22, liveDirectionalBias: 1.5 },
+    nowMs: t0,
+  });
+
+  const ev1 = evaluateNativeBotInventoryAdvisory({
+    bot: makeBot({
+      algoId: 'NEUTRAL_SHORT_DEC',
+      direction: 'neutral',
+      currentPx,
+      investedMarginUSD: 100,
+      lever: 5,
+      actualLever: 0.7,
+      exactPosContracts: -0.7,
+      exactNotionalUSD: 70,
+      floatProfitUSD: -0.6,
+      gridProfitUSD: 0.3,
+      totalPnlUSD: -0.3,
+      totalPnlPct: -0.3,
+    }),
+    market: { candles: candlesUp, candlesTimeframe: '1m', adx1h: 22, liveDirectionalBias: 1.5 },
+    prevState: ev0.nextState,
+    nowMs: t0 + 5 * 60_000,
+  });
+
+  const corr = ev1.advisory.superTrendCorrelation!;
+  eq(corr.state, 'RISK_REDUCTION', 'ST BULL + SHORT decreasing -> RISK_REDUCTION');
+  eq(corr.inventoryTrajectory, 'SHORT_DECREASING', 'trajectory SHORT_DECREASING');
+  eq(ev1.advisory.isCounterTrendAccumulation, false, 'unloading SHORT is not counter-trend accumulation');
+  ok(ev1.advisory.ipi < 32, `RISK_REDUCTION keeps IPI low (<32, got ${ev1.advisory.ipi})`);
+});
+
+test('5) NEUTRAL bot: lateral choppy market with frequent SuperTrend flips damps penalty', () => {
+  const t0 = 1_700_000_000_000;
+  const candlesChoppy = makeSuperTrendTestCandles('CHOPPY', t0 + 4 * 60_000, 90);
+  const currentPx = candlesChoppy[candlesChoppy.length - 1].close;
+
+  // Test starting from exact position aligned opposite whatever current last choppy ST flip is
+  const ev0 = evaluateNativeBotInventoryAdvisory({
+    bot: makeBot({
+      algoId: 'NEUTRAL_CHOPPY',
+      direction: 'neutral',
+      currentPx,
+      investedMarginUSD: 100,
+      lever: 5,
+      actualLever: 0.6,
+      exactPosContracts: 0.6,
+      exactNotionalUSD: 60,
+      floatProfitUSD: -0.1,
+    }),
+    market: { candles: candlesChoppy, candlesTimeframe: '1m', adx1h: 14, liveDirectionalBias: 0 },
+    nowMs: t0,
+  });
+  // Probe both +LONG and -SHORT growth if needed based on final choppy ST bar direction
+  const stDirProbe = ev0.advisory.superTrendCorrelation?.stDirection;
+  const adverseSign = stDirProbe === 'DOWN' ? 1 : -1;
+  const ev0Matched = evaluateNativeBotInventoryAdvisory({
+    bot: makeBot({
+      algoId: 'NEUTRAL_CHOPPY',
+      direction: 'neutral',
+      currentPx,
+      investedMarginUSD: 100,
+      lever: 5,
+      actualLever: 0.6,
+      exactPosContracts: adverseSign * 0.6,
+      exactNotionalUSD: 60,
+      floatProfitUSD: -0.1,
+    }),
+    market: { candles: candlesChoppy, candlesTimeframe: '1m', adx1h: 14, liveDirectionalBias: 0 },
+    nowMs: t0,
+  });
+
+  const ev1 = evaluateNativeBotInventoryAdvisory({
+    bot: makeBot({
+      algoId: 'NEUTRAL_CHOPPY',
+      direction: 'neutral',
+      currentPx,
+      investedMarginUSD: 100,
+      lever: 5,
+      actualLever: 1.6,
+      exactPosContracts: adverseSign * 1.6,
+      exactNotionalUSD: 160,
+      floatProfitUSD: -0.35,
+      gridProfitUSD: 0.5,
+      totalPnlUSD: 0.15,
+      totalPnlPct: 0.15,
+    }),
+    market: { candles: candlesChoppy, candlesTimeframe: '1m', adx1h: 14, liveDirectionalBias: 0 },
+    prevState: ev0Matched.nextState,
+    nowMs: t0 + 4 * 60_000,
+  });
+
+  const corr = ev1.advisory.superTrendCorrelation!;
+  eq(corr.isChoppyLateral, true, 'choppy series triggers isChoppyLateral=true');
+  ok((corr.stFlipCountRecent ?? 0) >= 3, `detects frequent flips (got ${corr.stFlipCountRecent})`);
+  ok(
+    corr.correlationPressure <= 0.45,
+    `choppy market damps correlationPressure <= 0.45 (got ${corr.correlationPressure})`
+  );
+  eq(ev1.advisory.isCounterTrendAccumulation, false, 'lateral flip market avoids aggressive counter-trend flag');
+  ok(ev1.advisory.action === 'KEEP RUNNING', `lateral market does not aggressively escalate (got ${ev1.advisory.action})`);
+});
+
+test('6) Data integrity: missing/stale OKX position or stale/missing candles yield DATA_UNAVAILABLE & ignore legacy gaps', () => {
+  const t0 = 1_700_000_000_000;
+  const freshCandles = makeSuperTrendTestCandles('DOWN', t0 + 5 * 60_000);
+  const staleCandles = makeSuperTrendTestCandles('DOWN', t0 - 10 * 60_000); // > 180s stale
+
+  // 6a) Legacy historical telemetry sample without exactPosContracts is preserved & safely ignored for trajectory
+  const legacyPrevState: XPerpInventoryAdvisoryState = {
+    samples: [
+      {
+        ts: t0,
+        px: 94000,
+        gridProfitUSD: 0.1,
+        floatProfitUSD: -0.2,
+        feeUSD: 0,
+        fundingFeeUSD: 0,
+      },
+    ],
+    currentAction: 'KEEP RUNNING',
+    pendingCount: 0,
+  };
+  const evLegacy = evaluateNativeBotInventoryAdvisory({
+    bot: makeBot({
+      algoId: 'NEUTRAL_LEGACY',
+      direction: 'neutral',
+      currentPx: freshCandles[freshCandles.length - 1].close,
+      exactPosContracts: 1.5,
+      exactNotionalUSD: 145,
+    }),
+    market: { candles: freshCandles, candlesTimeframe: '1m' },
+    prevState: legacyPrevState,
+    nowMs: t0 + 5 * 60_000,
+  });
+  eq(
+    evLegacy.advisory.superTrendCorrelation?.state,
+    'DATA_UNAVAILABLE',
+    'legacy sample without exactPosContracts does not fabricate inventory delta from 0'
+  );
+  eq(evLegacy.nextState.samples.length, 2, 'appends exact sample while retaining legacy telemetry compatibility');
+
+  // 6b) Missing exactPosContracts with exactNotionalUSD undefined -> DATA_UNAVAILABLE (never treated as 0 FLAT)
+  const evMissingPos = evaluateNativeBotInventoryAdvisory({
+    bot: makeBot({
+      algoId: 'NEUTRAL_MISSING_POS',
+      direction: 'neutral',
+      exactPosContracts: undefined,
+      exactNotionalUSD: undefined,
+      actualLever: 1.5,
+    }),
+    market: { candles: freshCandles, candlesTimeframe: '1m' },
+    nowMs: t0 + 5 * 60_000,
+  });
+  eq(
+    evMissingPos.advisory.superTrendCorrelation?.state,
+    'DATA_UNAVAILABLE',
+    'missing OKX exactPosContracts marks correlation DATA_UNAVAILABLE'
+  );
+  eq(
+    evMissingPos.advisory.superTrendCorrelation?.inventorySide,
+    'DATA_UNAVAILABLE',
+    'missing OKX exactPosContracts is not treated as FLAT 0'
+  );
+
+  // 6c) Stale candles -> DATA_UNAVAILABLE even when exact OKX trajectory exists
+  const ev0 = evaluateNativeBotInventoryAdvisory({
+    bot: makeBot({
+      algoId: 'NEUTRAL_STALE_CANDLE',
+      direction: 'neutral',
+      exactPosContracts: 1.0,
+      exactNotionalUSD: 95,
+    }),
+    market: { candles: freshCandles, candlesTimeframe: '1m' },
+    nowMs: t0,
+  });
+  const evStaleCandles = evaluateNativeBotInventoryAdvisory({
+    bot: makeBot({
+      algoId: 'NEUTRAL_STALE_CANDLE',
+      direction: 'neutral',
+      exactPosContracts: 2.0,
+      exactNotionalUSD: 190,
+    }),
+    market: { candles: staleCandles, candlesTimeframe: '1m' },
+    prevState: ev0.nextState,
+    nowMs: t0 + 5 * 60_000,
+  });
+  eq(
+    evStaleCandles.advisory.superTrendCorrelation?.state,
+    'DATA_UNAVAILABLE',
+    'stale candles trigger DATA_UNAVAILABLE'
+  );
+
+  // 6d) Stale telemetry poll (isFreshTelemetry: false) -> DATA_UNAVAILABLE and does NOT append stale sample
+  const evStalePoll = evaluateNativeBotInventoryAdvisory({
+    bot: makeBot({
+      algoId: 'NEUTRAL_STALE_CANDLE',
+      direction: 'neutral',
+      exactPosContracts: 3.0,
+      exactNotionalUSD: 285,
+    }),
+    market: { candles: freshCandles, candlesTimeframe: '1m' },
+    prevState: ev0.nextState,
+    isFreshTelemetry: false,
+    nowMs: t0 + 6 * 60_000,
+  });
+  eq(evStalePoll.advisory.superTrendCorrelation?.state, 'DATA_UNAVAILABLE', 'stale telemetry -> DATA_UNAVAILABLE');
+  eq(evStalePoll.nextState.samples.length, ev0.nextState.samples.length, 'stale poll does not pollute sample history');
+});
+
+test('7) NEUTRAL bot: handles LONG <-> SHORT direction flips cleanly', () => {
+  const t0 = 1_700_000_000_000;
+  const candlesUp = makeSuperTrendTestCandles('UP', t0 + 4 * 60_000);
+  const candlesDown = makeSuperTrendTestCandles('DOWN', t0 + 4 * 60_000);
+
+  // LONG -> SHORT while ST is UP (BULL) -> FLIPPED_LONG_TO_SHORT + COUNTER_TREND_ACCUMULATION
+  const evL0 = evaluateNativeBotInventoryAdvisory({
+    bot: makeBot({
+      algoId: 'FLIP_L_S',
+      direction: 'neutral',
+      currentPx: candlesUp[candlesUp.length - 1].close,
+      exactPosContracts: 1.5,
+      exactNotionalUSD: 145,
+      actualLever: 1.45,
+    }),
+    market: { candles: candlesUp, candlesTimeframe: '1m' },
+    nowMs: t0,
+  });
+  const evLToS = evaluateNativeBotInventoryAdvisory({
+    bot: makeBot({
+      algoId: 'FLIP_L_S',
+      direction: 'neutral',
+      currentPx: candlesUp[candlesUp.length - 1].close,
+      exactPosContracts: -1.8,
+      exactNotionalUSD: 175,
+      actualLever: 1.75,
+      floatProfitUSD: -0.4,
+    }),
+    market: { candles: candlesUp, candlesTimeframe: '1m' },
+    prevState: evL0.nextState,
+    nowMs: t0 + 4 * 60_000,
+  });
+  eq(evLToS.advisory.superTrendCorrelation?.inventoryTrajectory, 'FLIPPED_LONG_TO_SHORT', 'detects LONG -> SHORT flip');
+  eq(
+    evLToS.advisory.superTrendCorrelation?.state,
+    'COUNTER_TREND_ACCUMULATION',
+    'LONG -> SHORT against ST BULL triggers COUNTER_TREND_ACCUMULATION'
+  );
+
+  // SHORT -> LONG while ST is DOWN (BEAR) -> FLIPPED_SHORT_TO_LONG + COUNTER_TREND_ACCUMULATION
+  const evS0 = evaluateNativeBotInventoryAdvisory({
+    bot: makeBot({
+      algoId: 'FLIP_S_L',
+      direction: 'neutral',
+      currentPx: candlesDown[candlesDown.length - 1].close,
+      exactPosContracts: -1.5,
+      exactNotionalUSD: 145,
+      actualLever: 1.45,
+    }),
+    market: { candles: candlesDown, candlesTimeframe: '1m' },
+    nowMs: t0,
+  });
+  const evSToL = evaluateNativeBotInventoryAdvisory({
+    bot: makeBot({
+      algoId: 'FLIP_S_L',
+      direction: 'neutral',
+      currentPx: candlesDown[candlesDown.length - 1].close,
+      exactPosContracts: 1.8,
+      exactNotionalUSD: 175,
+      actualLever: 1.75,
+      floatProfitUSD: -0.4,
+    }),
+    market: { candles: candlesDown, candlesTimeframe: '1m' },
+    prevState: evS0.nextState,
+    nowMs: t0 + 4 * 60_000,
+  });
+  eq(evSToL.advisory.superTrendCorrelation?.inventoryTrajectory, 'FLIPPED_SHORT_TO_LONG', 'detects SHORT -> LONG flip');
+  eq(
+    evSToL.advisory.superTrendCorrelation?.state,
+    'COUNTER_TREND_ACCUMULATION',
+    'SHORT -> LONG against ST BEAR triggers COUNTER_TREND_ACCUMULATION'
+  );
+});
+
+test('8) Regression: LONG and SHORT bots remain completely unaffected & SL/Liq overrides remain intact', () => {
+  const t0 = 1_700_000_000_000;
+  const candlesDown = makeSuperTrendTestCandles('DOWN', t0 + 5 * 60_000);
+  const candlesUp = makeSuperTrendTestCandles('UP', t0 + 5 * 60_000);
+
+  for (const dir of ['long', 'short'] as const) {
+    const bot0 = makeBot({
+      algoId: `REG_${dir}`,
+      direction: dir,
+      exactPosContracts: dir === 'long' ? 1.5 : -1.5,
+      exactNotionalUSD: 150,
+      actualLever: 1.5,
+      floatProfitUSD: -0.5,
+    });
+    const bot1 = makeBot({
+      algoId: `REG_${dir}`,
+      direction: dir,
+      exactPosContracts: dir === 'long' ? 2.8 : -2.8,
+      exactNotionalUSD: 280,
+      actualLever: 2.8,
+      floatProfitUSD: -1.1,
+      totalPnlPct: -1.0,
+    });
+    const baseMarket = { adx1h: 22, liveDirectionalBias: dir === 'long' ? -1.4 : 1.4 };
+
+    const bPrev = evaluateNativeBotInventoryAdvisory({ bot: bot0, market: baseMarket, nowMs: t0 }).nextState;
+    const withoutSt = evaluateNativeBotInventoryAdvisory({
+      bot: bot1,
+      market: baseMarket,
+      prevState: bPrev,
+      nowMs: t0 + 5 * 60_000,
+    });
+    const withStDown = evaluateNativeBotInventoryAdvisory({
+      bot: bot1,
+      market: { ...baseMarket, candles: candlesDown, candlesTimeframe: '1m' },
+      prevState: bPrev,
+      nowMs: t0 + 5 * 60_000,
+    });
+    const withStUp = evaluateNativeBotInventoryAdvisory({
+      bot: bot1,
+      market: { ...baseMarket, candles: candlesUp, candlesTimeframe: '1m' },
+      prevState: bPrev,
+      nowMs: t0 + 5 * 60_000,
+    });
+
+    eq(withoutSt.advisory.superTrendCorrelation, undefined, `${dir}: superTrendCorrelation omitted`);
+    eq(withStDown.advisory.ipi, withoutSt.advisory.ipi, `${dir}: IPI identical regardless of ST DOWN candles`);
+    eq(withStUp.advisory.ipi, withoutSt.advisory.ipi, `${dir}: IPI identical regardless of ST UP candles`);
+    eq(withStDown.advisory.action, withoutSt.advisory.action, `${dir}: action identical`);
+  }
+
+  // Verify nearLiq / nearSlTrigger >= 85 IPI override remains intact even during NEUTRAL RISK_REDUCTION
+  const nearLiqNeutral = evaluateNativeBotInventoryAdvisory({
+    bot: makeBot({
+      algoId: 'NEUTRAL_LIQ_OVERRIDE',
+      direction: 'neutral',
+      currentPx: 95000,
+      liqPx: 90000, // ~5.26% < 8%
+      exactPosContracts: 1.0,
+      exactNotionalUSD: 100,
+      slMarginPct: 5,
+      totalPnlPct: -4.2, // >= 80% of 5% SL -> nearSlTrigger
+      floatProfitUSD: -4.2,
+    }),
+    market: { candles: candlesDown, candlesTimeframe: '1m' },
+    nowMs: t0 + 5 * 60_000,
+  });
+  ok(nearLiqNeutral.advisory.ipi >= 85, `nearLiq + nearSlTrigger keeps >=85 IPI override (got ${nearLiqNeutral.advisory.ipi})`);
+  eq(nearLiqNeutral.advisory.action, 'CRITICAL — REVIEW EXIT', 'nearLiq triggers CRITICAL — REVIEW EXIT');
+});
+
 const run = async (): Promise<void> => {
   let failed = 0;
   for (const t of tests) {

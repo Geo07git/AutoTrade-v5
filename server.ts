@@ -3145,7 +3145,8 @@ async function startServer() {
 
   // Vite middleware for development — initialize concurrently so port 3000 binds immediately
   // while incoming non-API requests seamlessly wait for Vite readiness.
-  if (process.env.NODE_ENV !== 'production') {
+  const hasDist = fs.existsSync(path.join(process.cwd(), 'dist', 'index.html'));
+  if (process.env.NODE_ENV !== 'production' && process.env.FORCE_VITE_DEV === 'true' && !hasDist) {
     const enableHmr = process.env.ENABLE_HMR === 'true' && process.env.DISABLE_HMR !== 'true';
     const viteReadyPromise = (async () => {
       const { createServer: createViteServer } = await import('vite');

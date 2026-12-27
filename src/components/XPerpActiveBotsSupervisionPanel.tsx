@@ -49,9 +49,12 @@ import {
   formatUsd,
   integrityBadgeClass,
   inventoryActionBadgeClass,
+  inventoryTrajectoryLabel,
   recoveryTrendBadgeClass,
   shortAssetLabelFor,
   shortInventoryActionLabel,
+  superTrendCorrelationBadgeClass,
+  superTrendCorrelationStateLabel,
 } from './xPerpUiHelpers';
 
 export interface XPerpActiveBotsSupervisionPanelProps {
@@ -1103,6 +1106,9 @@ export const XPerpActiveBotsSupervisionPanel: React.FC<XPerpActiveBotsSupervisio
                 alternationLookbackBars: 75,
               });
             }
+            const neutralStCorr =
+              bot.direction === 'neutral' ? bot.inventoryAdvisory?.superTrendCorrelation : undefined;
+            const neutralStState = neutralStCorr?.state ?? 'DATA_UNAVAILABLE';
 
             return (
               <div
@@ -1401,8 +1407,140 @@ export const XPerpActiveBotsSupervisionPanel: React.FC<XPerpActiveBotsSupervisio
                         <span>{stAdvisory.shortLabel}</span>
                       </span>
                     )}
+
+                    {bot.direction === 'neutral' && (
+                      <span
+                        className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border font-bold whitespace-nowrap ${superTrendCorrelationBadgeClass(
+                          neutralStState
+                        )}`}
+                        title={
+                          neutralStCorr?.reason ||
+                          'DATA_UNAVAILABLE: Corelarea SuperTrend(10,3) × Inventar OKX așteaptă observații complete.'
+                        }
+                      >
+                        {neutralStState === 'COUNTER_TREND_ACCUMULATION' && (
+                          <AlertTriangle className="w-3 h-3 shrink-0 text-rose-400" />
+                        )}
+                        <span>ST×Inv: {superTrendCorrelationStateLabel(neutralStState)}</span>
+                      </span>
+                    )}
                   </div>
                 </div>
+
+                {/* Corelare SuperTrend(10,3) × Inventar OKX × Unpaired PnL (exclusiv boți NEUTRAL) */}
+                {bot.direction === 'neutral' && (
+                  <div
+                    className={`rounded border px-2 py-1 text-[10px] font-mono tabular-nums space-y-0.5 ${
+                      neutralStState === 'COUNTER_TREND_ACCUMULATION'
+                        ? 'bg-rose-950/25 border-rose-500/40 text-zinc-200'
+                        : neutralStState === 'RISK_REDUCTION'
+                        ? 'bg-cyan-950/20 border-cyan-500/35 text-zinc-200'
+                        : neutralStState === 'FAVORABLE'
+                        ? 'bg-emerald-950/15 border-emerald-500/30 text-zinc-200'
+                        : 'bg-black/40 border-zinc-800/80 text-zinc-300'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5">
+                      <span>
+                        ST({neutralStCorr?.timeframe || '1m'},10,3):{' '}
+                        <strong
+                          className={
+                            neutralStCorr?.stDirection === 'UP'
+                              ? 'text-emerald-300'
+                              : neutralStCorr?.stDirection === 'DOWN'
+                              ? 'text-rose-300'
+                              : 'text-zinc-400'
+                          }
+                        >
+                          {neutralStCorr?.stDirection === 'UP'
+                            ? 'BULL (Verde)'
+                            : neutralStCorr?.stDirection === 'DOWN'
+                            ? 'BEAR (Roșu)'
+                            : 'DATA_UNAVAILABLE'}
+                        </strong>
+                        {neutralStCorr?.isChoppyLateral && neutralStCorr.stFlipCountRecent !== null && (
+                          <span className="text-amber-300 ml-1">
+                            (Lateral · {neutralStCorr.stFlipCountRecent} flip-uri)
+                          </span>
+                        )}
+                      </span>
+
+                      <span>
+                        Inventar:{' '}
+                        <strong className={directionTextClass(neutralStCorr?.inventorySide)}>
+                          {neutralStCorr?.inventorySide || 'DATA_UNAVAILABLE'}
+                        </strong>
+                        {neutralStCorr?.exactPosContracts !== null &&
+                          neutralStCorr?.exactPosContracts !== undefined && (
+                            <span className="text-zinc-400 ml-1">
+                              ({neutralStCorr.exactPosContracts >= 0 ? '+' : ''}
+                              {neutralStCorr.exactPosContracts} ctr)
+                            </span>
+                          )}
+                      </span>
+
+                      <span>
+                        Variație:{' '}
+                        <strong className="text-zinc-100">
+                          {inventoryTrajectoryLabel(neutralStCorr?.inventoryTrajectory)}
+                        </strong>
+                        {neutralStCorr?.deltaContracts !== null &&
+                          neutralStCorr?.deltaContracts !== undefined && (
+                            <span className="text-zinc-400 ml-1">
+                              ({neutralStCorr.deltaContracts >= 0 ? '+' : ''}
+                              {neutralStCorr.deltaContracts} ctr
+                              {neutralStCorr.deltaNotionalUSD !== null
+                                ? ` / ${neutralStCorr.deltaNotionalUSD >= 0 ? '+' : ''}$${neutralStCorr.deltaNotionalUSD.toFixed(2)}`
+                                : ''}
+                              )
+                            </span>
+                          )}
+                      </span>
+
+                      <span>
+                        Viteză:{' '}
+                        <strong className="text-zinc-100">
+                          {neutralStCorr?.contractsRatePerHour !== null &&
+                          neutralStCorr?.contractsRatePerHour !== undefined
+                            ? `${neutralStCorr.contractsRatePerHour >= 0 ? '+' : ''}${neutralStCorr.contractsRatePerHour.toFixed(1)} ctr/h`
+                            : 'DATA_UNAVAILABLE'}
+                        </strong>
+                        {neutralStCorr?.notionalRatePerHourUSD !== null &&
+                          neutralStCorr?.notionalRatePerHourUSD !== undefined && (
+                            <span className="text-zinc-400 ml-1">
+                              ({neutralStCorr.notionalRatePerHourUSD >= 0 ? '+' : ''}$
+                              {neutralStCorr.notionalRatePerHourUSD.toFixed(2)}/h)
+                            </span>
+                          )}
+                      </span>
+
+                      <span>
+                        Stare:{' '}
+                        <strong
+                          className={
+                            neutralStState === 'COUNTER_TREND_ACCUMULATION'
+                              ? 'text-rose-300'
+                              : neutralStState === 'RISK_REDUCTION'
+                              ? 'text-cyan-300'
+                              : neutralStState === 'FAVORABLE'
+                              ? 'text-emerald-300'
+                              : 'text-zinc-400'
+                          }
+                        >
+                          {superTrendCorrelationStateLabel(neutralStState)}
+                        </strong>
+                      </span>
+                    </div>
+
+                    <div className="text-[10px] leading-snug text-zinc-300">
+                      <span className="text-zinc-500 font-semibold">Motiv: </span>
+                      <span>
+                        {neutralStCorr?.reason ||
+                          'DATA_UNAVAILABLE: Poziția exactă OKX sau lumânările 1m pentru SuperTrend(10,3) sunt indisponibile.'}
+                      </span>
+                    </div>
+                  </div>
+                )}
 
                 {/* RÂND 3: Trailing TP (TB5) pe o singură linie orizontală */}
                 <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 pt-1 border-t border-zinc-900/90 text-[10px] tabular-nums">
@@ -3094,6 +3232,57 @@ export const XPerpActiveBotsSupervisionPanel: React.FC<XPerpActiveBotsSupervisio
                                   </>
                                 )}
                               </div>
+
+                              {bot.direction === 'neutral' && bot.inventoryAdvisory?.superTrendCorrelation && (
+                                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[10px] bg-black/40 border border-zinc-800/70 rounded px-2 py-1">
+                                  <span>
+                                    Corelare ST(10,3):{' '}
+                                    <strong className="text-zinc-100">
+                                      {superTrendCorrelationStateLabel(
+                                        bot.inventoryAdvisory.superTrendCorrelation.state
+                                      )}
+                                    </strong>
+                                  </span>
+                                  <span>
+                                    Direcție ST:{' '}
+                                    <strong
+                                      className={
+                                        bot.inventoryAdvisory.superTrendCorrelation.stDirection === 'UP'
+                                          ? 'text-emerald-300'
+                                          : bot.inventoryAdvisory.superTrendCorrelation.stDirection === 'DOWN'
+                                          ? 'text-rose-300'
+                                          : 'text-zinc-400'
+                                      }
+                                    >
+                                      {bot.inventoryAdvisory.superTrendCorrelation.stDirection || 'DATA_UNAVAILABLE'}
+                                    </strong>
+                                  </span>
+                                  <span>
+                                    Traiectorie inventar:{' '}
+                                    <strong className="text-zinc-100">
+                                      {inventoryTrajectoryLabel(
+                                        bot.inventoryAdvisory.superTrendCorrelation.inventoryTrajectory
+                                      )}
+                                    </strong>
+                                  </span>
+                                  <span>
+                                    Fereastră:{' '}
+                                    <strong className="text-zinc-200">
+                                      {bot.inventoryAdvisory.superTrendCorrelation.observationWindowMs !== null
+                                        ? `${Math.max(
+                                            1,
+                                            Math.round(
+                                              bot.inventoryAdvisory.superTrendCorrelation.observationWindowMs / 60_000
+                                            )
+                                          )}m (${bot.inventoryAdvisory.superTrendCorrelation.observationSamplesCount} obs.)`
+                                        : 'DATA_UNAVAILABLE'}
+                                    </strong>
+                                  </span>
+                                  <span className="text-zinc-300">
+                                    {bot.inventoryAdvisory.superTrendCorrelation.reason}
+                                  </span>
+                                </div>
+                              )}
 
                               {/* Inventory & Band Geometry Summary */}
                               {(bot.maxInventoryUSD !== undefined || bot.riskGeometryUnavailableReason) && (

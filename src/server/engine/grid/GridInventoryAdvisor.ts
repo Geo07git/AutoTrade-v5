@@ -15,14 +15,19 @@
 
 import {
   BtcMonitoredBot,
+  Kline,
   XPerpBotTelemetrySample,
   XPerpInventoryAction,
   XPerpInventoryAdvisory,
   XPerpInventoryAdvisoryState,
   XPerpInventoryRiskDriver,
+  XPerpInventorySide,
+  XPerpInventoryTrajectory,
   XPerpMarketRegime,
+  XPerpSuperTrendInventoryCorrelation,
   XPerpVolatilityRegime,
 } from '../../../shared/types';
+import { summarizeSuperTrendContext } from '../../../shared/supertrend';
 
 export interface InventoryMarketContext {
   contextInstId?: string | null;
@@ -38,6 +43,8 @@ export interface InventoryMarketContext {
   rapidRpiWithdrawal?: boolean;
   marketRegime?: XPerpMarketRegime;
   volatilityRegime?: XPerpVolatilityRegime;
+  candles?: ReadonlyArray<Kline> | null;
+  candlesTimeframe?: string;
 }
 
 export const IA_ASG_THRESHOLDS = {
@@ -76,6 +83,10 @@ function round2(v: number): number {
   return parseFloat(v.toFixed(2));
 }
 
+function round4(v: number): number {
+  return parseFloat(v.toFixed(4));
+}
+
 function findReferenceSample(
   samples: XPerpBotTelemetrySample[],
   targetTs: number,
@@ -93,6 +104,190 @@ function findReferenceSample(
     }
   }
   return candidate;
+}
+
+function hasExactSamplePosition(s: XPerpBotTelemetrySample | undefined | null): boolean {
+  return Boolean(
+    s &&
+      typeof s.exactPosContracts === 'number' &&
+      Number.isFinite(s.exactPosContracts) &&
+      typeof s.exactNotionalUSD === 'number' &&
+      Number.isFinite(s.exactNotionalUSD) &&
+      s.exactNotionalUSD >= 0
+  );
+}
+
+/**
+ * Computes exact OKX position trajectory exclusively from verified OKX position samples
+ * (`exactPosContracts` & `exactNotionalUSD`). Never infers inventory delta from price/orders.
+ */
+export function computeExactInventoryTrajectory(params: {
+  bot: BtcMonitoredBot;
+  samples: XPerpBotTelemetrySample[];
+  hasExactPositions: boolean;
+  isFreshTelemetry: boolean;
+  marginUSD: number;
+  nowMs: number;
+}): {
+  inventorySide: XPerpInventorySide | 'DATA_UNAVAILABLE';
+  inventoryTrajectory: XPerpInventoryTrajectory;
+  exactPosContracts: number | null;
+  deltaContracts: number | null;
+  deltaNotionalUSD: number | null;
+  contractsRatePerHour: number | null;
+  notionalRatePerHourUSD: number | null;
+  saturationDeltaPct: number | null;
+  observationWindowMs: number | null;
+  observationSamplesCount: number;
+  unavailableReason?: string;
+} {
+  const { bot, samples, hasExactPositions, isFreshTelemetry, marginUSD, nowMs } = params;
+  const exactSamples = samples.filter(hasExactSamplePosition);
+
+  if (!isFreshTelemetry) {
+    return {
+      inventorySide: hasExactPositions
+        ? (bot.exactPosContracts as number) > 1e-8
+          ? 'LONG'
+          : (bot.exactPosContracts as number) < -1e-8
+          ? 'SHORT'
+          : 'FLAT'
+        : 'DATA_UNAVAILABLE',
+      inventoryTrajectory: 'DATA_UNAVAILABLE',
+      exactPosContracts: hasExactPositions ? round4(bot.exactPosContracts as number) : null,
+      deltaContracts: null,
+      deltaNotionalUSD: null,
+      contractsRatePerHour: null,
+      notionalRatePerHourUSD: null,
+      saturationDeltaPct: null,
+      observationWindowMs: null,
+      observationSamplesCount: exactSamples.length,
+      unavailableReason: 'Telemetrie expirată (STALE) — variația inventarului nu se calculează din date vechi',
+    };
+  }
+
+  if (!hasExactPositions) {
+    return {
+      inventorySide: 'DATA_UNAVAILABLE',
+      inventoryTrajectory: 'DATA_UNAVAILABLE',
+      exactPosContracts: null,
+      deltaContracts: null,
+      deltaNotionalUSD: null,
+      contractsRatePerHour: null,
+      notionalRatePerHourUSD: null,
+      saturationDeltaPct: null,
+      observationWindowMs: null,
+      observationSamplesCount: exactSamples.length,
+      unavailableReason: 'Poziția exactă OKX (exactPosContracts / exactNotionalUSD) este indisponibilă',
+    };
+  }
+
+  const currC = bot.exactPosContracts as number;
+  const currNotional = bot.exactNotionalUSD as number;
+  const inventorySide: XPerpInventorySide =
+    currC > 1e-8 ? 'LONG' : currC < -1e-8 ? 'SHORT' : 'FLAT';
+
+  const refSample = findReferenceSample(
+    exactSamples,
+    nowMs - IA_ASG_THRESHOLDS.velocityLookbackMs,
+    60_000,
+    nowMs
+  );
+
+  if (!refSample || nowMs - refSample.ts < 60_000) {
+    return {
+      inventorySide,
+      inventoryTrajectory: 'DATA_UNAVAILABLE',
+      exactPosContracts: round4(currC),
+      deltaContracts: null,
+      deltaNotionalUSD: null,
+      contractsRatePerHour: null,
+      notionalRatePerHourUSD: null,
+      saturationDeltaPct: null,
+      observationWindowMs:
+        exactSamples.length >= 2
+          ? Math.max(0, exactSamples[exactSamples.length - 1].ts - exactSamples[0].ts)
+          : 0,
+      observationSamplesCount: exactSamples.length,
+      unavailableReason: 'Necesită ≥60s observații exacte OKX pentru calculul variației inventarului',
+    };
+  }
+
+  const prevC = refSample.exactPosContracts as number;
+  const prevNotional = refSample.exactNotionalUSD as number;
+  const windowMs = Math.max(60_000, nowMs - refSample.ts);
+  const dtHours = windowMs / 3_600_000;
+  const windowSamples = exactSamples.filter((s) => s.ts >= refSample.ts && s.ts <= nowMs);
+
+  const deltaContracts = round4(currC - prevC);
+  const deltaNotionalUSD = round2(currNotional - prevNotional);
+  const contractsRatePerHour = round2(deltaContracts / dtHours);
+  const notionalRatePerHourUSD = round2(deltaNotionalUSD / dtHours);
+  const maxCapUSD = Math.max(1, marginUSD * Math.max(1, bot.lever || 1));
+  const saturationDeltaPct = round2((deltaNotionalUSD / maxCapUSD) * 100);
+
+  // Deadband avoids mark-to-market price jitter when contracts did not change or changed by negligible dust
+  const meaningfulNotionalChange = Math.abs(deltaNotionalUSD) >= Math.max(0.1, 0.005 * marginUSD);
+  const eps = 1e-8;
+
+  // Check intermediate opposite-side sample if refSample started at 0 before flipping
+  let priorOppositeSign = false;
+  if (Math.abs(prevC) <= eps && Math.abs(currC) > eps) {
+    for (let i = windowSamples.length - 2; i >= 0; i--) {
+      const cVal = windowSamples[i].exactPosContracts as number;
+      if (Math.abs(cVal) > eps) {
+        if (cVal * currC < -1e-12) priorOppositeSign = true;
+        break;
+      }
+    }
+  }
+
+  let inventoryTrajectory: XPerpInventoryTrajectory;
+  if ((prevC > eps && currC < -eps) || (priorOppositeSign && currC < -eps)) {
+    inventoryTrajectory = 'FLIPPED_LONG_TO_SHORT';
+  } else if ((prevC < -eps && currC > eps) || (priorOppositeSign && currC > eps)) {
+    inventoryTrajectory = 'FLIPPED_SHORT_TO_LONG';
+  } else if (Math.abs(currC) <= eps && Math.abs(prevC) <= eps) {
+    inventoryTrajectory = 'FLAT';
+  } else if (Math.abs(currC) <= eps && prevC > eps) {
+    inventoryTrajectory = 'LONG_DECREASING';
+  } else if (Math.abs(currC) <= eps && prevC < -eps) {
+    inventoryTrajectory = 'SHORT_DECREASING';
+  } else if (currC > eps) {
+    if (prevC <= eps) {
+      inventoryTrajectory = 'LONG_INCREASING';
+    } else if (currC - prevC > eps && meaningfulNotionalChange) {
+      inventoryTrajectory = 'LONG_INCREASING';
+    } else if (prevC - currC > eps && meaningfulNotionalChange) {
+      inventoryTrajectory = 'LONG_DECREASING';
+    } else {
+      inventoryTrajectory = 'LONG_STABLE';
+    }
+  } else {
+    // currC < -eps
+    if (prevC >= -eps) {
+      inventoryTrajectory = 'SHORT_INCREASING';
+    } else if (Math.abs(currC) - Math.abs(prevC) > eps && meaningfulNotionalChange) {
+      inventoryTrajectory = 'SHORT_INCREASING';
+    } else if (Math.abs(prevC) - Math.abs(currC) > eps && meaningfulNotionalChange) {
+      inventoryTrajectory = 'SHORT_DECREASING';
+    } else {
+      inventoryTrajectory = 'SHORT_STABLE';
+    }
+  }
+
+  return {
+    inventorySide,
+    inventoryTrajectory,
+    exactPosContracts: round4(currC),
+    deltaContracts,
+    deltaNotionalUSD,
+    contractsRatePerHour,
+    notionalRatePerHourUSD,
+    saturationDeltaPct,
+    observationWindowMs: windowMs,
+    observationSamplesCount: windowSamples.length,
+  };
 }
 
 /**
@@ -142,6 +337,211 @@ export function inferBotInventorySide(
   return 'FLAT';
 }
 
+export function evaluateSuperTrendInventoryCorrelation(params: {
+  bot: BtcMonitoredBot;
+  market: InventoryMarketContext;
+  trajectory: ReturnType<typeof computeExactInventoryTrajectory>;
+  unpairedVelocityPctPerHour: number;
+  isFreshTelemetry: boolean;
+  marginUSD: number;
+  nowMs: number;
+}): XPerpSuperTrendInventoryCorrelation {
+  const { bot, market, trajectory, unpairedVelocityPctPerHour, isFreshTelemetry, marginUSD, nowMs } = params;
+  const timeframe = market.candlesTimeframe || '1m';
+  const stContext = summarizeSuperTrendContext({
+    candles: market.candles,
+    currentPx: bot.currentPx,
+    timeframe,
+    nowMs,
+  });
+
+  if (!isFreshTelemetry || trajectory.inventoryTrajectory === 'DATA_UNAVAILABLE' || stContext.status !== 'OK' || !stContext.direction) {
+    const unavailableReason =
+      !isFreshTelemetry
+        ? 'Telemetrie expirată (STALE) — corelarea SuperTrend × Inventar este suspendată'
+        : trajectory.unavailableReason || stContext.unavailableReason || 'Date insuficiente pentru corelare';
+    return {
+      state: 'DATA_UNAVAILABLE',
+      stDirection: stContext.direction,
+      stValue: stContext.stValue,
+      stFlipCountRecent: stContext.flipCountRecent,
+      isChoppyLateral: stContext.isChoppyLateral,
+      timeframe: stContext.timeframe,
+      candleObservedAt: stContext.candleObservedAt,
+      inventorySide: trajectory.inventorySide,
+      inventoryTrajectory: trajectory.inventoryTrajectory,
+      exactPosContracts: trajectory.exactPosContracts,
+      deltaContracts: trajectory.deltaContracts,
+      deltaNotionalUSD: trajectory.deltaNotionalUSD,
+      contractsRatePerHour: trajectory.contractsRatePerHour,
+      notionalRatePerHourUSD: trajectory.notionalRatePerHourUSD,
+      saturationDeltaPct: trajectory.saturationDeltaPct,
+      observationWindowMs: trajectory.observationWindowMs,
+      observationSamplesCount: trajectory.observationSamplesCount,
+      unpairedVelocityPctPerHour,
+      correlationPressure: 0,
+      dataUnavailableReason: unavailableReason,
+      reason: `DATA_UNAVAILABLE: ${unavailableReason}`,
+    };
+  }
+
+  const stDir = stContext.direction;
+  const stLabel = stDir === 'DOWN' ? 'BEAR (Roșu)' : 'BULL (Verde)';
+  const traj = trajectory.inventoryTrajectory;
+  const maxCapUSD = Math.max(1, marginUSD * Math.max(1, bot.lever || 1));
+  const flips = stContext.flipCountRecent ?? 0;
+  const chopDamping = flips >= 5 ? 0.25 : stContext.isChoppyLateral ? 0.45 : 1.0;
+
+  const winMin = trajectory.observationWindowMs !== null ? Math.max(1, Math.round(trajectory.observationWindowMs / 60_000)) : 0;
+  const deltaStr =
+    trajectory.deltaContracts !== null && trajectory.deltaNotionalUSD !== null
+      ? `${trajectory.deltaContracts >= 0 ? '+' : ''}${trajectory.deltaContracts} ctr (${trajectory.deltaNotionalUSD >= 0 ? '+' : ''}$${trajectory.deltaNotionalUSD.toFixed(2)}) în ${winMin}m`
+      : '—';
+  const rateStr =
+    trajectory.contractsRatePerHour !== null && trajectory.notionalRatePerHourUSD !== null
+      ? `${trajectory.contractsRatePerHour >= 0 ? '+' : ''}${trajectory.contractsRatePerHour.toFixed(1)} ctr/h (${trajectory.notionalRatePerHourUSD >= 0 ? '+' : ''}$${trajectory.notionalRatePerHourUSD.toFixed(2)}/h)`
+      : '—';
+
+  const isCounterTrend =
+    (stDir === 'DOWN' && (traj === 'LONG_INCREASING' || traj === 'FLIPPED_SHORT_TO_LONG')) ||
+    (stDir === 'UP' && (traj === 'SHORT_INCREASING' || traj === 'FLIPPED_LONG_TO_SHORT'));
+
+  if (isCounterTrend) {
+    const absNotionalNowPct = ((bot.exactNotionalUSD ?? 0) / maxCapUSD) * 100;
+    const isFlip = traj === 'FLIPPED_SHORT_TO_LONG' || traj === 'FLIPPED_LONG_TO_SHORT';
+    const satDeltaAbs = isFlip
+      ? Math.max(Math.abs(trajectory.saturationDeltaPct ?? 0), absNotionalNowPct)
+      : Math.max(0, Math.abs(trajectory.saturationDeltaPct ?? 0));
+    const satRatePerHour =
+      trajectory.notionalRatePerHourUSD !== null
+        ? (Math.abs(trajectory.notionalRatePerHourUSD) / maxCapUSD) * 100
+        : 0;
+    const accIntensity = clamp(Math.max(satDeltaAbs / 15, satRatePerHour / 35), 0.3, 1.0);
+    const correlationPressure = round2(clamp(accIntensity * chopDamping, 0, 1));
+    const sideWord = stDir === 'DOWN' ? 'LONG' : 'SHORT';
+    const lateralNote = stContext.isChoppyLateral
+      ? ` (piață laterală cu ${flips} flip-uri ST — penalizare atenuată)`
+      : '';
+
+    return {
+      state: 'COUNTER_TREND_ACCUMULATION',
+      stDirection: stDir,
+      stValue: stContext.stValue,
+      stFlipCountRecent: flips,
+      isChoppyLateral: stContext.isChoppyLateral,
+      timeframe: stContext.timeframe,
+      candleObservedAt: stContext.candleObservedAt,
+      inventorySide: trajectory.inventorySide,
+      inventoryTrajectory: traj,
+      exactPosContracts: trajectory.exactPosContracts,
+      deltaContracts: trajectory.deltaContracts,
+      deltaNotionalUSD: trajectory.deltaNotionalUSD,
+      contractsRatePerHour: trajectory.contractsRatePerHour,
+      notionalRatePerHourUSD: trajectory.notionalRatePerHourUSD,
+      saturationDeltaPct: trajectory.saturationDeltaPct,
+      observationWindowMs: trajectory.observationWindowMs,
+      observationSamplesCount: trajectory.observationSamplesCount,
+      unpairedVelocityPctPerHour,
+      correlationPressure,
+      reason: `ST ${stLabel} + inventar ${sideWord} în creștere (${deltaStr}, viteză ${rateStr}, Unpaired ${unpairedVelocityPctPerHour >= 0 ? '+' : ''}${unpairedVelocityPctPerHour.toFixed(1)}%/h)${lateralNote} — acumulare contra trendului.`,
+    };
+  }
+
+  const isRiskReduction =
+    (stDir === 'DOWN' && traj === 'LONG_DECREASING') ||
+    (stDir === 'UP' && traj === 'SHORT_DECREASING');
+
+  if (isRiskReduction) {
+    const sideWord = stDir === 'DOWN' ? 'LONG' : 'SHORT';
+    return {
+      state: 'RISK_REDUCTION',
+      stDirection: stDir,
+      stValue: stContext.stValue,
+      stFlipCountRecent: flips,
+      isChoppyLateral: stContext.isChoppyLateral,
+      timeframe: stContext.timeframe,
+      candleObservedAt: stContext.candleObservedAt,
+      inventorySide: trajectory.inventorySide,
+      inventoryTrajectory: traj,
+      exactPosContracts: trajectory.exactPosContracts,
+      deltaContracts: trajectory.deltaContracts,
+      deltaNotionalUSD: trajectory.deltaNotionalUSD,
+      contractsRatePerHour: trajectory.contractsRatePerHour,
+      notionalRatePerHourUSD: trajectory.notionalRatePerHourUSD,
+      saturationDeltaPct: trajectory.saturationDeltaPct,
+      observationWindowMs: trajectory.observationWindowMs,
+      observationSamplesCount: trajectory.observationSamplesCount,
+      unpairedVelocityPctPerHour,
+      correlationPressure: 0,
+      reason: `ST ${stLabel} + inventar ${sideWord} în scădere (${deltaStr}, viteză ${rateStr}) — reducere activă de risc.`,
+    };
+  }
+
+  const isAligned =
+    traj === 'FLAT' ||
+    (stDir === 'UP' &&
+      (traj === 'LONG_INCREASING' || traj === 'LONG_STABLE' || traj === 'FLIPPED_SHORT_TO_LONG') &&
+      unpairedVelocityPctPerHour >= -0.5) ||
+    (stDir === 'DOWN' &&
+      (traj === 'SHORT_INCREASING' || traj === 'SHORT_STABLE' || traj === 'FLIPPED_LONG_TO_SHORT') &&
+      unpairedVelocityPctPerHour >= -0.5) ||
+    (stContext.isChoppyLateral && (traj === 'LONG_STABLE' || traj === 'SHORT_STABLE'));
+
+  if (isAligned) {
+    const reasonText =
+      traj === 'FLAT'
+        ? `ST ${stLabel} fără poziție neîmperecheată (${flips} flip-uri recente) — inventar neutru.`
+        : stContext.isChoppyLateral && (traj === 'LONG_STABLE' || traj === 'SHORT_STABLE')
+        ? `Piață laterală (${flips} flip-uri ST/${stContext.timeframe}) cu inventar ${trajectory.inventorySide} stabil (${deltaStr}) — condiții favorabile de grilă.`
+        : `ST ${stLabel} aliniat cu expunerea ${trajectory.inventorySide} (${deltaStr}, Unpaired ${unpairedVelocityPctPerHour >= 0 ? '+' : ''}${unpairedVelocityPctPerHour.toFixed(1)}%/h) — condiții favorabile.`;
+    return {
+      state: 'FAVORABLE',
+      stDirection: stDir,
+      stValue: stContext.stValue,
+      stFlipCountRecent: flips,
+      isChoppyLateral: stContext.isChoppyLateral,
+      timeframe: stContext.timeframe,
+      candleObservedAt: stContext.candleObservedAt,
+      inventorySide: trajectory.inventorySide,
+      inventoryTrajectory: traj,
+      exactPosContracts: trajectory.exactPosContracts,
+      deltaContracts: trajectory.deltaContracts,
+      deltaNotionalUSD: trajectory.deltaNotionalUSD,
+      contractsRatePerHour: trajectory.contractsRatePerHour,
+      notionalRatePerHourUSD: trajectory.notionalRatePerHourUSD,
+      saturationDeltaPct: trajectory.saturationDeltaPct,
+      observationWindowMs: trajectory.observationWindowMs,
+      observationSamplesCount: trajectory.observationSamplesCount,
+      unpairedVelocityPctPerHour,
+      correlationPressure: 0,
+      reason: reasonText,
+    };
+  }
+
+  return {
+    state: 'NEUTRAL',
+    stDirection: stDir,
+    stValue: stContext.stValue,
+    stFlipCountRecent: flips,
+    isChoppyLateral: stContext.isChoppyLateral,
+    timeframe: stContext.timeframe,
+    candleObservedAt: stContext.candleObservedAt,
+    inventorySide: trajectory.inventorySide,
+    inventoryTrajectory: traj,
+    exactPosContracts: trajectory.exactPosContracts,
+    deltaContracts: trajectory.deltaContracts,
+    deltaNotionalUSD: trajectory.deltaNotionalUSD,
+    contractsRatePerHour: trajectory.contractsRatePerHour,
+    notionalRatePerHourUSD: trajectory.notionalRatePerHourUSD,
+    saturationDeltaPct: trajectory.saturationDeltaPct,
+    observationWindowMs: trajectory.observationWindowMs,
+    observationSamplesCount: trajectory.observationSamplesCount,
+    unpairedVelocityPctPerHour,
+    correlationPressure: 0,
+    reason: `ST ${stLabel} cu inventar ${trajectory.inventorySide} fără creștere adversă activă (${deltaStr}).`,
+  };
+}
+
 export function computeAdvisorySeverity(action: XPerpInventoryAction): number {
   return ACTION_SEVERITY[action];
 }
@@ -182,6 +582,7 @@ export function evaluateNativeBotInventoryAdvisory(params: {
   bot: BtcMonitoredBot;
   market?: InventoryMarketContext;
   prevState?: XPerpInventoryAdvisoryState;
+  isFreshTelemetry?: boolean;
   nowMs?: number;
 }): {
   advisory: XPerpInventoryAdvisory;
@@ -197,50 +598,64 @@ export function evaluateNativeBotInventoryAdvisory(params: {
     dataIncomplete: boolean;
   };
 } {
-  const { bot, market = {}, prevState, nowMs = Date.now() } = params;
+  const { bot, market = {}, prevState, isFreshTelemetry = true, nowMs = Date.now() } = params;
   const marginUSD = Math.max(1, bot.investedMarginUSD || 0);
   const feeUSD = bot.feeUSD ?? 0;
   const fundingFeeUSD = bot.fundingFeeUSD ?? 0;
 
-  // 1. Update ring buffer of bot telemetry samples
-  const prevSamples = Array.isArray(prevState?.samples) ? prevState.samples : [];
-  const lastSample = prevSamples[prevSamples.length - 1];
-  const samples = [...prevSamples];
-  if (!lastSample || nowMs - lastSample.ts >= IA_ASG_THRESHOLDS.sampleMinIntervalMs) {
-    samples.push({
-      ts: nowMs,
-      px: bot.currentPx || 0,
-      gridProfitUSD: bot.gridProfitUSD || 0,
-      floatProfitUSD: bot.floatProfitUSD || 0,
-      feeUSD,
-      fundingFeeUSD,
-      actualLever: bot.actualLever,
-      ordFrozenUSD: bot.ordFrozenUSD,
-      availEqUSD: bot.availEqUSD,
-    });
-  } else {
-    samples[samples.length - 1] = {
-      ...lastSample,
-      ts: nowMs,
-      px: bot.currentPx || lastSample.px,
-      gridProfitUSD: bot.gridProfitUSD || 0,
-      floatProfitUSD: bot.floatProfitUSD || 0,
-      feeUSD,
-      fundingFeeUSD,
-      actualLever: bot.actualLever,
-      ordFrozenUSD: bot.ordFrozenUSD,
-      availEqUSD: bot.availEqUSD,
-    };
-  }
-  const trimmedSamples = samples.slice(-IA_ASG_THRESHOLDS.maxHistorySamples);
-
-  // 2. Inventory Saturation rho (never fabricate heuristic or unverified saturation)
   const hasExactPositions =
+    bot.exactPosContracts !== undefined &&
+    Number.isFinite(bot.exactPosContracts) &&
     bot.exactNotionalUSD !== undefined &&
     Number.isFinite(bot.exactNotionalUSD) &&
     bot.exactNotionalUSD >= 0 &&
     bot.investedMarginUSD > 0 &&
     bot.lever > 0;
+
+  const verifiedSampleSide: XPerpInventorySide | undefined = hasExactPositions
+    ? (bot.exactPosContracts as number) > 1e-8
+      ? 'LONG'
+      : (bot.exactPosContracts as number) < -1e-8
+      ? 'SHORT'
+      : 'FLAT'
+    : bot.direction === 'long'
+    ? 'LONG'
+    : bot.direction === 'short'
+    ? 'SHORT'
+    : undefined;
+
+  // 1. Update ring buffer of bot telemetry samples strictly when telemetry is fresh
+  const prevSamples = Array.isArray(prevState?.samples) ? prevState.samples : [];
+  const lastSample = prevSamples[prevSamples.length - 1];
+  const samples = [...prevSamples];
+  if (isFreshTelemetry) {
+    const nextSample: XPerpBotTelemetrySample = {
+      ts: nowMs,
+      px: bot.currentPx || lastSample?.px || 0,
+      gridProfitUSD: bot.gridProfitUSD || 0,
+      floatProfitUSD: bot.floatProfitUSD || 0,
+      feeUSD,
+      fundingFeeUSD,
+      actualLever: bot.actualLever,
+      ordFrozenUSD: bot.ordFrozenUSD,
+      availEqUSD: bot.availEqUSD,
+      exactPosContracts: hasExactPositions ? bot.exactPosContracts : undefined,
+      exactNotionalUSD: hasExactPositions ? bot.exactNotionalUSD : undefined,
+      inferredInventorySide: verifiedSampleSide,
+    };
+    if (!lastSample || nowMs - lastSample.ts >= IA_ASG_THRESHOLDS.sampleMinIntervalMs) {
+      samples.push(nextSample);
+    } else {
+      samples[samples.length - 1] = {
+        ...lastSample,
+        ...nextSample,
+        px: bot.currentPx || lastSample.px,
+      };
+    }
+  }
+  const trimmedSamples = samples.slice(-IA_ASG_THRESHOLDS.maxHistorySamples);
+
+  // 2. Inventory Saturation rho (never fabricate heuristic or unverified saturation)
   const hasActualLev =
     bot.actualLever !== undefined &&
     Number.isFinite(bot.actualLever) &&
@@ -259,7 +674,12 @@ export function evaluateNativeBotInventoryAdvisory(params: {
 
   let rho: number | null;
   let estimationMode: XPerpInventoryAdvisory['estimationMode'];
-  if (hasExactPositions) {
+  if (!isFreshTelemetry) {
+    rho = hasExactPositions
+      ? clamp((bot.exactNotionalUSD as number) / (bot.investedMarginUSD * Math.max(1, bot.lever)), 0, 1.5)
+      : null;
+    estimationMode = 'DATA_UNAVAILABLE';
+  } else if (hasExactPositions) {
     rho = clamp((bot.exactNotionalUSD as number) / (bot.investedMarginUSD * Math.max(1, bot.lever)), 0, 1.5);
     estimationMode = 'EXACT_OKX_POSITIONS';
   } else if (rhoLev !== null && rhoEq !== null) {
@@ -273,28 +693,53 @@ export function evaluateNativeBotInventoryAdvisory(params: {
     estimationMode = 'DATA_UNAVAILABLE';
   }
 
-  const dataIncomplete = estimationMode === 'DATA_UNAVAILABLE';
-  const inventorySaturationPct = rho !== null ? round1(rho * 100) : null;
-  const estimatedNotionalUSD = hasExactPositions
+  const dataIncomplete = !isFreshTelemetry || estimationMode === 'DATA_UNAVAILABLE';
+  const inventorySaturationPct = !dataIncomplete && rho !== null ? round1(rho * 100) : null;
+  const estimatedNotionalUSD = dataIncomplete
+    ? null
+    : hasExactPositions
     ? round2(bot.exactNotionalUSD as number)
     : rhoLev !== null && bot.actualLever !== undefined && bot.investedMarginUSD > 0
     ? round2(bot.actualLever * bot.investedMarginUSD)
     : null;
 
-  // 3. Unpaired PnL Velocity (% margin / hour) with minimum 10-min smoothing denominator
-  const velRef = findReferenceSample(
-    trimmedSamples,
-    nowMs - IA_ASG_THRESHOLDS.velocityLookbackMs,
-    60_000,
-    nowMs
-  );
+  // 3. Unpaired PnL Velocity (% margin / hour) — never compute from stale polls
+  const velRef = isFreshTelemetry
+    ? findReferenceSample(
+        trimmedSamples,
+        nowMs - IA_ASG_THRESHOLDS.velocityLookbackMs,
+        60_000,
+        nowMs
+      )
+    : null;
   let unpairedVelocityPctPerHour = 0;
-  if (velRef && nowMs - velRef.ts >= 60_000) {
+  if (isFreshTelemetry && velRef && nowMs - velRef.ts >= 60_000) {
     const dtHours = Math.max(10 / 60, (nowMs - velRef.ts) / 3_600_000);
     unpairedVelocityPctPerHour = round2(
       (((bot.floatProfitUSD || 0) - velRef.floatProfitUSD) / marginUSD / dtHours) * 100
     );
   }
+
+  // 3b. Exact OKX Inventory Trajectory & SuperTrend(10,3) Correlation (for NEUTRAL bots)
+  const superTrendCorrelation =
+    bot.direction === 'neutral'
+      ? evaluateSuperTrendInventoryCorrelation({
+          bot,
+          market,
+          trajectory: computeExactInventoryTrajectory({
+            bot,
+            samples: trimmedSamples,
+            hasExactPositions,
+            isFreshTelemetry,
+            marginUSD,
+            nowMs,
+          }),
+          unpairedVelocityPctPerHour,
+          isFreshTelemetry,
+          marginUSD,
+          nowMs,
+        })
+      : undefined;
 
   // 4. Net Grid Efficiency (eta_net)
   const effRef = findReferenceSample(
@@ -355,26 +800,23 @@ export function evaluateNativeBotInventoryAdvisory(params: {
       : 0;
 
   const trendStrengthFactor = adx1h !== null && adx1h >= 22 ? 1.0 : adx1h !== null && adx1h >= 18 ? 0.7 : 0.45;
-  const trendComponent = opposingBias >= 0.8 ? clamp(opposingBias / 3.0, 0, 1) * 0.45 * trendStrengthFactor : 0;
+  const baseTrendComponent = opposingBias >= 0.8 ? clamp(opposingBias / 3.0, 0, 1) * 0.45 * trendStrengthFactor : 0;
   const obComponent = opposingObImb >= 0.12 ? clamp((opposingObImb - 0.1) / 0.35, 0, 1) * 0.20 : 0;
   const rpiComponent = market.rapidRpiWithdrawal ? 0.20 : 0;
 
-  const atAdverseBandEdge =
-    (bot.limitStatus === 'OUT_LOW' && (inferredInventorySide !== 'SHORT' || bot.floatProfitUSD < 0)) ||
-    (bot.limitStatus === 'OUT_HIGH' && (inferredInventorySide !== 'LONG' || bot.floatProfitUSD < 0)) ||
-    (bot.bandPositionPct !== null &&
-      ((inferredInventorySide === 'LONG' && bot.bandPositionPct <= 15 && unpairedVelocityPctPerHour < 0) ||
-        (inferredInventorySide === 'SHORT' && bot.bandPositionPct >= 85 && unpairedVelocityPctPerHour < 0)));
-  const structuralComponent = bot.isCounterTrendShift || atAdverseBandEdge ? 0.15 : 0;
+  const isNeutralRiskReduction =
+    bot.direction === 'neutral' && superTrendCorrelation?.state === 'RISK_REDUCTION';
+  const isNeutralCounterTrendAccum =
+    bot.direction === 'neutral' && superTrendCorrelation?.state === 'COUNTER_TREND_ACCUMULATION';
 
-  const aAdv = clamp(trendComponent + obComponent + rpiComponent + structuralComponent, 0, 1);
-  const adverseDirectionalPressure = round1(aAdv * 100);
-  const isCounterTrendAccumulation =
-    Boolean(bot.isCounterTrendShift) ||
-    (!dataIncomplete &&
-      opposingBias >= 1.2 &&
-      (adx1h ?? 0) >= 20 &&
-      ((rho !== null && rho >= 0.45) || unpairedVelocityPctPerHour <= -1.0));
+  const atAdverseBandEdge =
+    !isNeutralRiskReduction &&
+    ((bot.limitStatus === 'OUT_LOW' && (inferredInventorySide !== 'SHORT' || bot.floatProfitUSD < 0)) ||
+      (bot.limitStatus === 'OUT_HIGH' && (inferredInventorySide !== 'LONG' || bot.floatProfitUSD < 0)) ||
+      (bot.bandPositionPct !== null &&
+        ((inferredInventorySide === 'LONG' && bot.bandPositionPct <= 15 && unpairedVelocityPctPerHour < 0) ||
+          (inferredInventorySide === 'SHORT' && bot.bandPositionPct >= 85 && unpairedVelocityPctPerHour < 0))));
+  const structuralComponent = bot.isCounterTrendShift || atAdverseBandEdge ? 0.15 : 0;
 
   // 6. Liquidation Distance, Funding Drag, ATR Volatility Risk
   const liqDistancePct =
@@ -404,13 +846,49 @@ export function evaluateNativeBotInventoryAdvisory(params: {
   const floatLossDepthRatio =
     bot.floatProfitUSD < 0 ? clamp(Math.abs(bot.floatProfitUSD) / (0.015 * marginUSD), 0.25, 1.0) : 0.25;
   const vDecay = clamp((-unpairedVelocityPctPerHour / 4.0) * floatLossDepthRatio, 0, 1);
+
   let eErosion = 0;
   if (bot.floatProfitUSD < 0 || unpairedVelocityPctPerHour < 0) {
     const marginalErosion = clamp(1 - netGridEfficiency, 0, 1);
     const cumulWeight =
       cumulUncoveredRatio < 0.7 && unpairedVelocityPctPerHour > -1.0 ? 0.45 : 1.0;
     eErosion = clamp(marginalErosion * cumulWeight, 0, 1);
+    if (isNeutralRiskReduction && unpairedVelocityPctPerHour >= -0.25) {
+      // Risk is actively unwinding: avoid inflating erosion score while inventory is closing cleanly
+      eErosion = round4(eErosion * 0.5);
+    }
   }
+
+  // Integrate SuperTrend(10,3) x Inventory trajectory strictly for NEUTRAL bots without double-penalizing vDecay or 1H trend
+  let effectiveTrendComponent = isNeutralRiskReduction && unpairedVelocityPctPerHour >= -0.25
+    ? baseTrendComponent * 0.5
+    : baseTrendComponent;
+  let stEarlyAccumComponent = 0;
+  if (isNeutralCounterTrendAccum && superTrendCorrelation) {
+    const stTrendComponent = clamp(superTrendCorrelation.correlationPressure * 0.45, 0, 0.45);
+    effectiveTrendComponent = Math.max(effectiveTrendComponent, stTrendComponent);
+    // Complementary early detection before Unpaired PnL drops sharply; fades to 0 as vDecay >= 0.50
+    const earlyOverlapFactor = clamp(1 - vDecay / 0.5, 0, 1);
+    stEarlyAccumComponent = round4(0.25 * superTrendCorrelation.correlationPressure * earlyOverlapFactor);
+  }
+
+  const aAdv = clamp(
+    effectiveTrendComponent + obComponent + rpiComponent + structuralComponent + stEarlyAccumComponent,
+    0,
+    1
+  );
+  const adverseDirectionalPressure = round1(aAdv * 100);
+
+  const isCounterTrendAccumulation =
+    Boolean(bot.isCounterTrendShift) ||
+    (!dataIncomplete &&
+      ((opposingBias >= 1.2 &&
+        (adx1h ?? 0) >= 20 &&
+        ((rho !== null && rho >= 0.45) || unpairedVelocityPctPerHour <= -1.0)) ||
+        (isNeutralCounterTrendAccum &&
+          superTrendCorrelation !== undefined &&
+          !superTrendCorrelation.isChoppyLateral &&
+          superTrendCorrelation.correlationPressure >= 0.45)));
 
   let rawIpi = dataIncomplete
     ? 0
@@ -429,7 +907,13 @@ export function evaluateNativeBotInventoryAdvisory(params: {
   const ipi = dataIncomplete ? prevState?.lastIpi ?? 0 : rawIpiRounded;
 
   // 8. Identify Dominant Risk Driver
-  const trendDriverScore = clamp(trendComponent / 0.45 + (bot.isCounterTrendShift ? 0.25 : 0), 0, 1);
+  const trendDriverScore = clamp(
+    effectiveTrendComponent / 0.45 +
+      (bot.isCounterTrendShift ? 0.25 : 0) +
+      (isNeutralCounterTrendAccum && superTrendCorrelation ? superTrendCorrelation.correlationPressure * 0.35 : 0),
+    0,
+    1
+  );
   const overexposureDriverScore = clamp(
     (rho !== null && rho >= 0.7 ? (rho - 0.4) / 0.6 : 0) + (nearLiq ? 0.5 : 0),
     0,
@@ -486,20 +970,25 @@ export function evaluateNativeBotInventoryAdvisory(params: {
   } else if (ipi >= IA_ASG_THRESHOLDS.criticalIpi || nearLiq || nearSlTrigger) {
     targetAction = 'CRITICAL — REVIEW EXIT';
   } else if (
+    !isNeutralRiskReduction &&
     hasRealAdverseStress &&
     ((ipi >= IA_ASG_THRESHOLDS.recenterIpi && netGridEfficiency < 0.75) ||
       ((bot.limitStatus === 'OUT_LOW' || bot.limitStatus === 'OUT_HIGH') && unpairedVelocityPctPerHour <= -1.5))
   ) {
     targetAction = 'PREPARE MANUAL RECENTERING';
   } else if (
-    (counterTrendTwoGridsActivated &&
+    !isNeutralRiskReduction &&
+    ((counterTrendTwoGridsActivated &&
       (ipi >= IA_ASG_THRESHOLDS.watchIpi || bot.floatProfitUSD <= -0.015 * marginUSD)) ||
-    (ipi >= IA_ASG_THRESHOLDS.stopTrailingIpi && (aAdv >= 0.45 || isCounterTrendAccumulation))
+      (ipi >= IA_ASG_THRESHOLDS.stopTrailingIpi && (aAdv >= 0.45 || isCounterTrendAccumulation)))
   ) {
     targetAction = 'STOP TRAILING / REVIEW';
   } else if (
     ipi >= IA_ASG_THRESHOLDS.watchIpi &&
-    (unpairedVelocityPctPerHour < -0.5 || netGridEfficiency < 1.0 || bot.floatProfitUSD < 0)
+    (unpairedVelocityPctPerHour < -0.5 ||
+      netGridEfficiency < 1.0 ||
+      bot.floatProfitUSD < 0 ||
+      (isNeutralCounterTrendAccum && superTrendCorrelation !== undefined && !superTrendCorrelation.isChoppyLateral))
   ) {
     targetAction = 'WATCH INVENTORY';
   }
@@ -584,6 +1073,13 @@ export function evaluateNativeBotInventoryAdvisory(params: {
 
   // 11. Human-readable concise reason in Romanian
   const satLabel = inventorySaturationPct !== null ? `${inventorySaturationPct}%` : 'indisponibilă';
+  const stCorrNote =
+    bot.direction === 'neutral' &&
+    superTrendCorrelation &&
+    superTrendCorrelation.state !== 'DATA_UNAVAILABLE' &&
+    superTrendCorrelation.state !== 'NEUTRAL'
+      ? ` · ${superTrendCorrelation.reason}`
+      : '';
   let reason: string;
   if (dataIncomplete) {
     reason =
@@ -597,11 +1093,15 @@ export function evaluateNativeBotInventoryAdvisory(params: {
   } else if (resolvedAction === 'STOP TRAILING / REVIEW') {
     reason = bot.isCounterTrendShift
       ? `Trailing contra-trend detectat cu inventar ${inferredInventorySide} (${satLabel} saturație) — dezactivează Trailing advers în OKX și revizuiește expunerea.`
+      : isNeutralCounterTrendAccum && superTrendCorrelation
+      ? `Acumulare contra trendului (${superTrendCorrelation.reason}) — evită creșterea expunerii împotriva SuperTrend.`
       : `Presiune direcțională adversă (${adverseDirectionalPressure}%, risc ${dominantRiskDriver}) — evită extinderea grilelor împotriva trendului.`;
   } else if (resolvedAction === 'WATCH INVENTORY') {
-    reason = `Inventar ${inferredInventorySide} în monitorizare (IPI ${ipi}, viteză ${unpairedVelocityPctPerHour.toFixed(1)}%/h, η=${netGridEfficiency.toFixed(2)}) — păstrează Grid Profit ca tampon de marjă.`;
+    reason = isNeutralCounterTrendAccum && superTrendCorrelation
+      ? `Inventar ${inferredInventorySide} în monitorizare timpurie (IPI ${ipi}): ${superTrendCorrelation.reason}`
+      : `Inventar ${inferredInventorySide} în monitorizare (IPI ${ipi}, viteză ${unpairedVelocityPctPerHour.toFixed(1)}%/h, η=${netGridEfficiency.toFixed(2)}) — păstrează Grid Profit ca tampon de marjă.`;
   } else {
-    reason = `Eficiență echilibrată (IPI ${ipi}, η=${netGridEfficiency.toFixed(2)}, saturație ${satLabel}) — botul operează normal.`;
+    reason = `Eficiență echilibrată (IPI ${ipi}, η=${netGridEfficiency.toFixed(2)}, saturație ${satLabel}) — botul operează normal${stCorrNote}.`;
   }
 
   const shouldAlertTelegram = dataIncomplete
@@ -634,6 +1134,7 @@ export function evaluateNativeBotInventoryAdvisory(params: {
       adverseRegime: round1(aAdv * 100),
       erosion: round1(eErosion * 100),
     },
+    superTrendCorrelation,
     updatedAt: nowMs,
   };
 

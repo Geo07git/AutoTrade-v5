@@ -141,6 +141,148 @@ export function computeSuperTrend(
   return out;
 }
 
+export interface SuperTrendContextSummary {
+  status: 'OK' | 'DATA_UNAVAILABLE';
+  direction: SuperTrendDirection | null;
+  stValue: number | null;
+  flipCountRecent: number | null;
+  isChoppyLateral: boolean;
+  candleObservedAt: number | null;
+  timeframe: string;
+  unavailableReason?: string;
+}
+
+export const SUPERTREND_DEFAULT_MIN_BARS = 15;
+export const SUPERTREND_DEFAULT_LOOKBACK_BARS = 75;
+export const SUPERTREND_DEFAULT_MAX_STALE_MS = 180_000;
+export const SUPERTREND_CHOPPY_FLIP_THRESHOLD = 3;
+
+/**
+ * Reuses `computeSuperTrend(candles, 10, 3)` with timestamp ordering, minimum warmup,
+ * and freshness validation so backend IA-ASG and UI share an identical SuperTrend(10,3) evaluation.
+ */
+export function summarizeSuperTrendContext(params: {
+  candles?: ReadonlyArray<Kline> | null;
+  currentPx?: number | null;
+  timeframe?: string;
+  nowMs?: number;
+  maxStaleMs?: number;
+  alternationLookbackBars?: number;
+  minBarsRequired?: number;
+  choppyFlipThreshold?: number;
+}): SuperTrendContextSummary {
+  const {
+    candles,
+    currentPx,
+    timeframe = '1m',
+    nowMs = Date.now(),
+    maxStaleMs = SUPERTREND_DEFAULT_MAX_STALE_MS,
+    alternationLookbackBars = SUPERTREND_DEFAULT_LOOKBACK_BARS,
+    minBarsRequired = SUPERTREND_DEFAULT_MIN_BARS,
+    choppyFlipThreshold = SUPERTREND_CHOPPY_FLIP_THRESHOLD,
+  } = params;
+
+  if (!Array.isArray(candles) || candles.length === 0) {
+    return {
+      status: 'DATA_UNAVAILABLE',
+      direction: null,
+      stValue: null,
+      flipCountRecent: null,
+      isChoppyLateral: false,
+      candleObservedAt: null,
+      timeframe,
+      unavailableReason: `Lumânări ${timeframe} indisponibile pentru SuperTrend(10,3)`,
+    };
+  }
+
+  const validCandles = candles
+    .filter(
+      (c) =>
+        c &&
+        Number.isFinite(c.timestamp) &&
+        c.timestamp > 0 &&
+        Number.isFinite(c.high) &&
+        Number.isFinite(c.low) &&
+        Number.isFinite(c.close) &&
+        c.high > 0 &&
+        c.low > 0 &&
+        c.close > 0 &&
+        c.high >= c.low
+    )
+    .slice()
+    .sort((a, b) => a.timestamp - b.timestamp);
+
+  if (validCandles.length < minBarsRequired) {
+    const lastTs = validCandles.length > 0 ? validCandles[validCandles.length - 1].timestamp : null;
+    return {
+      status: 'DATA_UNAVAILABLE',
+      direction: null,
+      stValue: null,
+      flipCountRecent: null,
+      isChoppyLateral: false,
+      candleObservedAt: lastTs,
+      timeframe,
+      unavailableReason: `Istoric insuficient pentru SuperTrend(10,3) (${validCandles.length}/${minBarsRequired} lumânări ${timeframe})`,
+    };
+  }
+
+  const lastCandle = validCandles[validCandles.length - 1];
+  const ageMs = nowMs - lastCandle.timestamp;
+  if (!Number.isFinite(ageMs) || ageMs > maxStaleMs) {
+    return {
+      status: 'DATA_UNAVAILABLE',
+      direction: null,
+      stValue: null,
+      flipCountRecent: null,
+      isChoppyLateral: false,
+      candleObservedAt: lastCandle.timestamp,
+      timeframe,
+      unavailableReason: `Lumânări ${timeframe} expirate (STALE, vechime ${Math.round(Math.max(0, ageMs) / 1000)}s > ${Math.round(maxStaleMs / 1000)}s)`,
+    };
+  }
+
+  const patchedCandles = validCandles.slice();
+  if (typeof currentPx === 'number' && Number.isFinite(currentPx) && currentPx > 0) {
+    patchedCandles[patchedCandles.length - 1] = {
+      ...lastCandle,
+      close: currentPx,
+      high: Math.max(lastCandle.high, currentPx),
+      low: Math.min(lastCandle.low, currentPx),
+    };
+  }
+
+  const stPoints = computeSuperTrend(patchedCandles, 10, 3);
+  const lastSt = stPoints[stPoints.length - 1];
+  if (!lastSt || lastSt.value === null || !lastSt.trend) {
+    return {
+      status: 'DATA_UNAVAILABLE',
+      direction: null,
+      stValue: null,
+      flipCountRecent: null,
+      isChoppyLateral: false,
+      candleObservedAt: lastCandle.timestamp,
+      timeframe,
+      unavailableReason: 'SuperTrend(10,3) nu a convergat pe seria curentă',
+    };
+  }
+
+  const recentWindow = stPoints.slice(-Math.max(10, alternationLookbackBars));
+  let flipCountRecent = 0;
+  for (const pt of recentWindow) {
+    if (pt.flip !== null) flipCountRecent++;
+  }
+
+  return {
+    status: 'OK',
+    direction: lastSt.trend,
+    stValue: lastSt.value,
+    flipCountRecent,
+    isChoppyLateral: flipCountRecent >= choppyFlipThreshold,
+    candleObservedAt: lastCandle.timestamp,
+    timeframe,
+  };
+}
+
 /**
  * Evaluates a live bot warning combining SuperTrend(10,3), OKX grid bounds,
  * and direction-specific inverse inventory accumulation risk (buy/sell/neutral).

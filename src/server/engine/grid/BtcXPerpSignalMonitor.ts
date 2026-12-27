@@ -2895,6 +2895,10 @@ export class BtcXPerpSignalMonitor {
     klines15m: Array<{ timestamp: number; close: number }>;
     klines1h: Array<{ timestamp: number; close: number }>;
   } = { klines15m: [], klines1h: [] };
+  private botSuperTrendCandlesCache: Map<
+    string,
+    { fetchedAt: number; candles: Kline[] | null }
+  > = new Map();
 
   constructor(
     okxPort: BtcReadOnlyOkxPort,
@@ -5143,6 +5147,26 @@ export class BtcXPerpSignalMonitor {
         }
       }
 
+      // Pre-fetch 1m OKX candles (cached 20s) for running NEUTRAL bots so ST(10,3) correlation uses fresh market bars
+      const neutralInstIdsToRefresh = Array.from(
+        new Set(
+          activeBots
+            .filter(
+              (b) =>
+                b.state === 'running' &&
+                b.direction === 'neutral' &&
+                freshTelemetryIds.has(b.algoId) &&
+                Boolean(b.instId)
+            )
+            .map((b) => b.instId)
+        )
+      );
+      if (neutralInstIdsToRefresh.length > 0) {
+        await Promise.all(
+          neutralInstIdsToRefresh.map((cInst) => this.fetchBotSuperTrendCandlesIfNeeded(cInst, false))
+        );
+      }
+
       const inventoryAlertsToSend: BtcMonitoredBot[] = [];
       for (const bot of activeBots) {
         const isFreshBot = freshTelemetryIds.has(bot.algoId);
@@ -5154,7 +5178,7 @@ export class BtcXPerpSignalMonitor {
         this.enrichBotEconomicsAndContext(bot);
         this.enrichBotRiskGeometry(bot);
         if (isFreshBot) {
-          if (this.evaluateInventoryAdvisoryForBot(bot)) {
+          if (this.evaluateInventoryAdvisoryForBot(bot, true)) {
             inventoryAlertsToSend.push(bot);
           }
         } else {
@@ -6256,7 +6280,35 @@ export class BtcXPerpSignalMonitor {
     }
   }
 
-  private buildInventoryMarketContext(botInstId?: string): InventoryMarketContext {
+  private async fetchBotSuperTrendCandlesIfNeeded(
+    instId: string,
+    force = false
+  ): Promise<Kline[] | null> {
+    const cleanInst = String(instId || '').trim();
+    if (!cleanInst || typeof this.okxPort.getKlines !== 'function') return null;
+    const now = Date.now();
+    const cached = this.botSuperTrendCandlesCache.get(cleanInst);
+    if (!force && cached && now - cached.fetchedAt < 20_000) {
+      return cached.candles;
+    }
+    try {
+      const klines = await this.okxPort.getKlines(cleanInst, '1m', 140);
+      const valid = Array.isArray(klines) && klines.length > 0 ? klines : null;
+      if (valid) {
+        this.botSuperTrendCandlesCache.set(cleanInst, { fetchedAt: Date.now(), candles: valid });
+        return valid;
+      }
+      // Do not fabricate fresh candles when OKX returns empty; keep cached timestamp so stale check triggers DATA_UNAVAILABLE
+      return cached?.candles ?? null;
+    } catch {
+      return cached?.candles ?? null;
+    }
+  }
+
+  private buildInventoryMarketContext(
+    botInstId?: string,
+    candles1m?: ReadonlyArray<Kline> | null
+  ): InventoryMarketContext {
     const normalizedBotInst = String(botInstId || '').trim();
     const rec = this.state.activeRecommendation;
     const recInst = String(rec?.instId || '').trim();
@@ -6302,21 +6354,32 @@ export class BtcXPerpSignalMonitor {
       rapidRpiWithdrawal,
       marketRegime: matchedRec?.marketRegime?.regime,
       volatilityRegime: matchedRec?.volatilityRegime?.regime,
+      candles: candles1m ?? null,
+      candlesTimeframe: '1m',
     };
   }
 
-  private evaluateInventoryAdvisoryForBot(bot: BtcMonitoredBot): boolean {
+  private evaluateInventoryAdvisoryForBot(
+    bot: BtcMonitoredBot,
+    isFreshTelemetry: boolean = true,
+    explicitCandles?: ReadonlyArray<Kline> | null
+  ): boolean {
     if (!this.state.inventoryAdvisoryStates || typeof this.state.inventoryAdvisoryStates !== 'object') {
       this.state.inventoryAdvisoryStates = {};
     }
     if (bot.state !== 'running') return false;
     const prevState = this.state.inventoryAdvisoryStates[bot.algoId];
-    const marketCtx = this.buildInventoryMarketContext(bot.instId);
+    const candles1m =
+      bot.direction === 'neutral'
+        ? explicitCandles ?? this.botSuperTrendCandlesCache.get(bot.instId)?.candles ?? null
+        : null;
+    const marketCtx = this.buildInventoryMarketContext(bot.instId, candles1m);
     const nowMs = Date.now();
     const evalResult = evaluateNativeBotInventoryAdvisory({
       bot,
       market: marketCtx,
       prevState,
+      isFreshTelemetry,
       nowMs,
     });
     bot.inventoryAdvisory = evalResult.advisory;
@@ -7222,7 +7285,11 @@ export class BtcXPerpSignalMonitor {
       }
       await this.enrichBotExactOkxPositionsAndOrders(bot);
       this.applyBotLimitAdvisory(bot);
-      this.evaluateInventoryAdvisoryForBot(bot);
+      const revalCandles =
+        bot.direction === 'neutral'
+          ? await this.fetchBotSuperTrendCandlesIfNeeded(bot.instId, false)
+          : null;
+      this.evaluateInventoryAdvisoryForBot(bot, true, revalCandles);
       return Boolean(
         bot.inventoryAdvisory &&
           !bot.inventoryAdvisory.dataIncomplete &&

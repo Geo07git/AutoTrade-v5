@@ -18,5 +18,8 @@ export default defineConfig(() => {
         ignored: ['**/.data/**', '.data/**'],
       },
     },
+    optimizeDeps: {
+      exclude: ['recharts'],
+    },
   };
 });

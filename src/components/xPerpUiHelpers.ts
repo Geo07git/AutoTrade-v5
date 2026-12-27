@@ -9,7 +9,9 @@ import {
   XPerpDataIntegrityStatus,
   XPerpEconomicRecoveryTrend,
   XPerpInventoryAction,
+  XPerpInventoryTrajectory,
   XPerpMarketRegime,
+  XPerpSuperTrendCorrelationState,
   XPerpTemporalConfidence,
   XPerpVolatilityRegime,
 } from '../shared/types';
@@ -196,3 +198,45 @@ export const confidenceBadgeClass = (conf?: XPerpTemporalConfidence): string => 
   if (conf === 'LOW') return 'bg-amber-500/20 border-amber-500/40 text-amber-300';
   return 'bg-zinc-900 border-zinc-700 text-zinc-400';
 };
+
+export const superTrendCorrelationBadgeClass = (
+  state?: XPerpSuperTrendCorrelationState
+): string => {
+  if (state === 'COUNTER_TREND_ACCUMULATION') {
+    return 'bg-rose-500/20 border-rose-500/60 text-rose-300';
+  }
+  if (state === 'RISK_REDUCTION') {
+    return 'bg-cyan-500/15 border-cyan-500/50 text-cyan-300';
+  }
+  if (state === 'FAVORABLE') {
+    return 'bg-emerald-500/15 border-emerald-500/45 text-emerald-300';
+  }
+  if (state === 'NEUTRAL') {
+    return 'bg-zinc-900 border-zinc-700 text-zinc-300';
+  }
+  return 'bg-zinc-900 border-zinc-700 text-zinc-400';
+};
+
+export const superTrendCorrelationStateLabel = (
+  state?: XPerpSuperTrendCorrelationState
+): string => {
+  if (state === 'COUNTER_TREND_ACCUMULATION') return 'ACUMULARE CONTRA TRENDULUI';
+  if (state === 'RISK_REDUCTION') return 'REDUCERE RISC';
+  if (state === 'FAVORABLE') return 'FAVORABILĂ';
+  if (state === 'NEUTRAL') return 'NEUTRĂ';
+  return 'DATA_UNAVAILABLE';
+};
+
+export const inventoryTrajectoryLabel = (traj?: XPerpInventoryTrajectory): string => {
+  if (traj === 'LONG_INCREASING') return 'LONG ↑ (în creștere)';
+  if (traj === 'LONG_DECREASING') return 'LONG ↓ (în scădere)';
+  if (traj === 'SHORT_INCREASING') return 'SHORT ↑ (în creștere)';
+  if (traj === 'SHORT_DECREASING') return 'SHORT ↓ (în scădere)';
+  if (traj === 'LONG_STABLE') return 'LONG → (stabil)';
+  if (traj === 'SHORT_STABLE') return 'SHORT → (stabil)';
+  if (traj === 'FLAT') return 'FLAT (0)';
+  if (traj === 'FLIPPED_LONG_TO_SHORT') return 'FLIP LONG → SHORT';
+  if (traj === 'FLIPPED_SHORT_TO_LONG') return 'FLIP SHORT → LONG';
+  return 'DATA_UNAVAILABLE';
+};
+

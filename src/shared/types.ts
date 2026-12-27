@@ -2587,6 +2587,51 @@ export type XPerpInventoryRiskDriver =
   | 'VOLATILITY'
   | 'FUNDING';
 
+export type XPerpInventorySide = 'LONG' | 'SHORT' | 'FLAT';
+
+export type XPerpInventoryTrajectory =
+  | 'LONG_INCREASING'
+  | 'LONG_DECREASING'
+  | 'SHORT_INCREASING'
+  | 'SHORT_DECREASING'
+  | 'LONG_STABLE'
+  | 'SHORT_STABLE'
+  | 'FLAT'
+  | 'FLIPPED_LONG_TO_SHORT'
+  | 'FLIPPED_SHORT_TO_LONG'
+  | 'DATA_UNAVAILABLE';
+
+export type XPerpSuperTrendCorrelationState =
+  | 'COUNTER_TREND_ACCUMULATION'
+  | 'RISK_REDUCTION'
+  | 'FAVORABLE'
+  | 'NEUTRAL'
+  | 'DATA_UNAVAILABLE';
+
+export interface XPerpSuperTrendInventoryCorrelation {
+  state: XPerpSuperTrendCorrelationState;
+  stDirection: 'UP' | 'DOWN' | null;
+  stValue: number | null;
+  stFlipCountRecent: number | null;
+  isChoppyLateral: boolean;
+  timeframe: string;
+  candleObservedAt: number | null;
+  inventorySide: XPerpInventorySide | 'DATA_UNAVAILABLE';
+  inventoryTrajectory: XPerpInventoryTrajectory;
+  exactPosContracts: number | null;
+  deltaContracts: number | null;
+  deltaNotionalUSD: number | null;
+  contractsRatePerHour: number | null;
+  notionalRatePerHourUSD: number | null;
+  saturationDeltaPct: number | null;
+  observationWindowMs: number | null;
+  observationSamplesCount: number;
+  unpairedVelocityPctPerHour: number;
+  correlationPressure: number;
+  dataUnavailableReason?: string;
+  reason: string;
+}
+
 export interface XPerpBotTelemetrySample {
   ts: number;
   px: number;
@@ -2597,6 +2642,9 @@ export interface XPerpBotTelemetrySample {
   actualLever?: number;
   ordFrozenUSD?: number;
   availEqUSD?: number;
+  exactPosContracts?: number;
+  exactNotionalUSD?: number;
+  inferredInventorySide?: XPerpInventorySide;
 }
 
 export interface XPerpIaAsgAuditSnapshot {
@@ -2666,6 +2714,7 @@ export interface XPerpInventoryAdvisory {
     adverseRegime: number;
     erosion: number;
   };
+  superTrendCorrelation?: XPerpSuperTrendInventoryCorrelation;
   updatedAt: number;
 }
 
