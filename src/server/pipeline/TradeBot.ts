@@ -3568,7 +3568,7 @@ export class TradeBot {
       allActiveBots,
       portfolioRisk,
       combinedAttributionSummary: computeAttributionSummary(combinedArchive),
-      combinedAttributionRecords: combinedArchive.slice(0, 120),
+      combinedAttributionRecords: combinedArchive,
     };
   }
 

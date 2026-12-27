@@ -2407,7 +2407,7 @@ test('post-trade attribution: captures MATCHED_AT_OPEN context, retains >40 reco
 
     await monitor.syncMonitoredBots();
     const full = monitor.getFullStatus();
-    eq(full.recentClosedBots.length, 40, 'keeps UI recentClosedBots capped at 40');
+    eq(full.recentClosedBots.length, 45, 'keeps all 45 closed bots in recentClosedBots without 40 cap');
     eq(full.attributionRecords.length, 45, 'persists all 45 records (>40) in attributionArchive');
     eq(full.attributionSummary.totalClosedBots, 45, 'summary covers all 45 closed bots');
     eq(full.attributionSummary.attributedBotsCount, 1, 'identifies MATCHED_AT_OPEN attributed bot vs historical OKX bots');

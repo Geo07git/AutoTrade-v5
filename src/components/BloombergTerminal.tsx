@@ -1497,7 +1497,7 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
         <div className="flex items-center justify-center relative min-h-[28px]">
           <div className="inline-flex items-center space-x-2 bg-amber-500 text-black px-3.5 sm:px-4 py-1 rounded font-black text-sm sm:text-base tracking-[0.16em] shadow-[0_0_14px_rgba(245,158,11,0.4)]">
             <Layers className="w-4 h-4 sm:w-4.5 sm:h-4.5 shrink-0" />
-            <span className="whitespace-nowrap" style={{ fontFamily: 'system-ui' }}>TRADING BOT GRID 5.0</span>
+            <span className="whitespace-nowrap" style={{ fontFamily: 'system-ui' }}>OKX X-PERP GRID TERMINAL</span>
           </div>
 
           <div className="sm:absolute sm:right-0 ml-2">

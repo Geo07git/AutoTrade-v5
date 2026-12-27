@@ -4231,7 +4231,7 @@ export class BtcXPerpSignalMonitor {
       signalHistory: this.state.signalHistory,
       cooldownUntilByInstId: this.getActiveCooldownMap(),
       attributionSummary: computeAttributionSummary(archive),
-      attributionRecords: archive.slice(0, 100).map((rec) => {
+      attributionRecords: archive.map((rec) => {
         if (!rec?.closeTelemetry || hasVerifiedActualExecPx(rec.closeTelemetry)) return rec;
         const cleanAudit = { ...rec.closeTelemetry, actualExecPx: null, actualExecPxSource: null };
         return {
@@ -5214,7 +5214,7 @@ export class BtcXPerpSignalMonitor {
       this.pruneStaleBotTrackingMaps(activeBots);
 
       this.state.activeBots = activeBots;
-      this.state.recentClosedBots = mergedClosedBots.slice(0, 40);
+      this.state.recentClosedBots = mergedClosedBots;
       await this.evaluateClosedBotsPostMortem(perSyncPriceCache);
       this.state.lastBotSyncAt = Date.now();
       this.syncTrailingFastTimer();
@@ -5969,9 +5969,6 @@ export class BtcXPerpSignalMonitor {
     }
 
     this.state.attributionArchive.sort((a, b) => b.uTime - a.uTime);
-    if (this.state.attributionArchive.length > 300) {
-      this.state.attributionArchive = this.state.attributionArchive.slice(0, 300);
-    }
   }
 
   private async evaluateClosedBotsPostMortem(

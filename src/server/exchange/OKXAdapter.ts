@@ -4500,7 +4500,7 @@ export class OKXAdapter implements IExecutionAdapter {
       const instFilter = instId ? `&instId=${encodeURIComponent(instId)}` : '';
       const endpoint =
         mode === 'history'
-          ? `/api/v5/tradingBot/grid/orders-algo-history?algoOrdType=contract_grid${instFilter}&limit=50`
+          ? `/api/v5/tradingBot/grid/orders-algo-history?algoOrdType=contract_grid${instFilter}&limit=100`
           : `/api/v5/tradingBot/grid/orders-algo-pending?algoOrdType=contract_grid${instFilter}&limit=50`;
       const priority: 0 | 1 = mode === 'pending' ? 0 : 1;
       inFlight = (async () => {

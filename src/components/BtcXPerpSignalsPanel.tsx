@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   BtcSignalsFullStatus,
   BtcSignalsStatusSummary,
@@ -8,6 +8,7 @@ import {
   BtcIndicatorContribution,
   RpiAssetRankingEntry,
   RpiConfig,
+  UniverseCatalogItem,
   XPerpActiveBotEntry,
   XPerpAssetKey,
   XPerpAttributionRecord,
@@ -43,6 +44,7 @@ import {
   Play,
   RefreshCw,
   Rocket,
+  Search,
   Send,
   Settings,
   ShieldCheck,
@@ -186,6 +188,14 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
   const [executionToleranceInput, setExecutionToleranceInput] = useState<string>('5');
   const [executionToleranceMaxWaitSecInput, setExecutionToleranceMaxWaitSecInput] = useState<string>('45');
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmAction | null>(null);
+  const [universeOpen, setUniverseOpen] = useState<boolean>(false);
+  const [universeItems, setUniverseItems] = useState<UniverseCatalogItem[]>([]);
+  const [universeLoading, setUniverseLoading] = useState<boolean>(false);
+  const [universeError, setUniverseError] = useState<string | null>(null);
+  const [universeQuery, setUniverseQuery] = useState<string>('');
+  const [selectingUniverseInstId, setSelectingUniverseInstId] = useState<string | null>(null);
+  const universePickerRef = useRef<HTMLDivElement | null>(null);
+  const universeSearchInputRef = useRef<HTMLInputElement | null>(null);
 
   const status = statusByAsset[selectedAsset] || null;
   const effectiveSelectedSum =
@@ -706,6 +716,85 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
       tone: params.tone ?? 'warning',
       onConfirm: () => handleUpdateConfig(params.patch),
     });
+  };
+
+  const loadUniverseCatalog = useCallback(async (force = false) => {
+    setUniverseLoading(true);
+    setUniverseError(null);
+    try {
+      const res = await fetch(`/api/bot/native-grid/universe${force ? '?force=1' : ''}`);
+      const data = await res.json();
+      if (data?.success && Array.isArray(data.items)) {
+        setUniverseItems(data.items);
+      } else {
+        setUniverseError(data?.error || 'Nu s-a putut încărca universul OKX.');
+      }
+    } catch (err: any) {
+      setUniverseError(err?.message || 'Eroare de rețea la încărcarea universului OKX.');
+    } finally {
+      setUniverseLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!universeOpen) return;
+    if (universeItems.length === 0 && !universeLoading) {
+      void loadUniverseCatalog(false);
+    }
+    const timer = window.setTimeout(() => {
+      universeSearchInputRef.current?.focus();
+    }, 30);
+    const onPointerDown = (e: MouseEvent) => {
+      if (universePickerRef.current && !universePickerRef.current.contains(e.target as Node)) {
+        setUniverseOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setUniverseOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [universeOpen, universeItems.length, universeLoading, loadUniverseCatalog]);
+
+  const filteredUniverseItems = useMemo(() => {
+    const q = universeQuery.trim().toUpperCase();
+    if (!q) return universeItems.slice(0, 80);
+    return universeItems
+      .filter(
+        (item) =>
+          item.baseSymbol.toUpperCase().includes(q) || item.instId.toUpperCase().includes(q)
+      )
+      .slice(0, 80);
+  }, [universeItems, universeQuery]);
+
+  const handleSelectUniverseInstrument = async (item: UniverseCatalogItem) => {
+    setUniverseOpen(false);
+    setUniverseQuery('');
+    const baseUp = item.baseSymbol.toUpperCase();
+    if (baseUp === 'BTC' || baseUp === 'ETH' || baseUp === 'ZEC') {
+      setSelectedAsset(baseUp as XPerpAssetKey);
+      return;
+    }
+    setSelectingUniverseInstId(item.instId);
+    try {
+      setSelectedAsset('TOP_MOVER');
+      await handleUpdateConfig(
+        {
+          topMoverSelection: 'SCANNER',
+          selectedTopMoverInstId: item.instId,
+        },
+        'TOP_MOVER'
+      );
+    } finally {
+      setSelectingUniverseInstId(null);
+    }
   };
 
   const handleSelectScannerInstrument = (item: UpDownScannerInstrumentResult) => {
@@ -1774,6 +1863,169 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                 </button>
               );
             })}
+
+            {/* Selector manual rapid din tot Universul OKX (_UM_XPERP) */}
+            <div ref={universePickerRef} className="relative flex items-center">
+              <button
+                type="button"
+                disabled={isSavingConfig || Boolean(selectingUniverseInstId)}
+                onClick={() => setUniverseOpen((prev) => !prev)}
+                title="Selectează manual orice activ din Universul OKX (_UM_XPERP) — ex. CORE, SOL, XRP — și calculează automat parametrii de deschidere la click"
+                className={`px-3 py-2 rounded text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap shrink-0 border ${
+                  universeOpen
+                    ? 'bg-cyan-500 text-black border-cyan-400'
+                    : 'bg-zinc-950 text-cyan-300 border-cyan-500/35 hover:bg-zinc-900 hover:border-cyan-400/60'
+                }`}
+              >
+                <Search className="w-3.5 h-3.5 shrink-0" />
+                <span>
+                  {selectingUniverseInstId
+                    ? `Calculez ${extractBaseSymbolFromXPerp(selectingUniverseInstId)}...`
+                    : 'Univers OKX'}
+                </span>
+                {universeItems.length > 0 && !selectingUniverseInstId && (
+                  <span
+                    className={`font-mono text-[10px] ${
+                      universeOpen ? 'text-black/80' : 'text-zinc-400'
+                    }`}
+                  >
+                    ({universeItems.length})
+                  </span>
+                )}
+                <ChevronDown
+                  className={`w-3.5 h-3.5 shrink-0 transition-transform ${
+                    universeOpen ? 'rotate-180' : ''
+                  }`}
+                />
+              </button>
+
+              {universeOpen && (
+                <div className="absolute left-0 top-full mt-1.5 z-50 w-[320px] sm:w-[410px] max-w-[calc(100vw-2rem)] bg-zinc-950 border border-cyan-500/50 rounded shadow-[0_12px_36px_rgba(0,0,0,0.85)] overflow-hidden">
+                  <div className="p-2 border-b border-zinc-800 bg-black/80 flex items-center gap-2">
+                    <Search className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                    <input
+                      ref={universeSearchInputRef}
+                      type="text"
+                      value={universeQuery}
+                      onChange={(e) => setUniverseQuery(e.target.value)}
+                      placeholder="Caută simbol din univers (ex. CORE, SOL, XRP)..."
+                      className="w-full bg-transparent text-xs text-white placeholder-zinc-500 focus:outline-none font-mono"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void loadUniverseCatalog(true)}
+                      disabled={universeLoading}
+                      className="p-1 rounded hover:bg-zinc-800 text-zinc-400 hover:text-cyan-300 cursor-pointer disabled:opacity-40"
+                      title="Reîmprospătează catalogul OKX Universe"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${universeLoading ? 'animate-spin' : ''}`} />
+                    </button>
+                  </div>
+
+                  <div className="px-2.5 py-1 bg-zinc-900/60 border-b border-zinc-800/80 text-[10px] text-zinc-400 flex items-center justify-between">
+                    <span>Click pe monedă → încarcă &amp; calculează automat parametrii</span>
+                    <span className="font-mono text-cyan-300">
+                      {filteredUniverseItems.length}
+                      {universeItems.length > filteredUniverseItems.length
+                        ? ` / ${universeItems.length}`
+                        : ''}
+                    </span>
+                  </div>
+
+                  <div className="max-h-72 overflow-y-auto divide-y divide-zinc-900">
+                    {universeLoading && universeItems.length === 0 ? (
+                      <div className="p-4 text-center text-xs text-cyan-300 font-mono">
+                        Se încarcă universul OKX _UM_XPERP...
+                      </div>
+                    ) : universeError && universeItems.length === 0 ? (
+                      <div className="p-3 text-xs text-rose-300 flex items-center justify-between gap-2">
+                        <span>{universeError}</span>
+                        <button
+                          type="button"
+                          onClick={() => void loadUniverseCatalog(true)}
+                          className="px-2 py-1 rounded bg-zinc-900 border border-zinc-700 text-white text-[10px] cursor-pointer"
+                        >
+                          Reîncearcă
+                        </button>
+                      </div>
+                    ) : filteredUniverseItems.length === 0 ? (
+                      <div className="p-4 text-center text-xs text-zinc-500">
+                        Niciun contract găsit pentru „{universeQuery}”.
+                      </div>
+                    ) : (
+                      filteredUniverseItems.map((item) => {
+                        const isCurrentlyActive =
+                          selectedAsset === 'TOP_MOVER' &&
+                          statusByAsset.TOP_MOVER?.topMoverSelection === 'SCANNER' &&
+                          statusByAsset.TOP_MOVER?.selectedTopMoverInstId === item.instId;
+                        const itemDec = computeAdaptivePriceDecimals(
+                          item.lastPrice || 0,
+                          item.baseSymbol === 'BTC' || item.baseSymbol === 'ETH' || item.baseSymbol === 'ZEC'
+                            ? (item.baseSymbol as XPerpAssetKey)
+                            : 'TOP_MOVER'
+                        );
+                        return (
+                          <button
+                            key={item.instId}
+                            type="button"
+                            onClick={() => void handleSelectUniverseInstrument(item)}
+                            className={`w-full px-2.5 py-2 text-left flex items-center justify-between gap-2 cursor-pointer transition-colors text-xs ${
+                              isCurrentlyActive
+                                ? 'bg-amber-500/15 hover:bg-amber-500/20'
+                                : 'hover:bg-zinc-900/90'
+                            }`}
+                          >
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5">
+                                <span
+                                  className={`font-bold ${
+                                    isCurrentlyActive ? 'text-amber-300' : 'text-white'
+                                  }`}
+                                >
+                                  {item.baseSymbol}-USD
+                                </span>
+                                {isCurrentlyActive && (
+                                  <span className="text-[9px] font-black px-1 py-0.5 rounded bg-amber-400 text-black">
+                                    ACTIV
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-[10px] font-mono text-zinc-500 truncate">
+                                {item.instId}
+                              </div>
+                            </div>
+
+                            <div className="text-right font-mono tabular-nums shrink-0">
+                              <div className="text-zinc-200 font-bold">
+                                {item.lastPrice > 0 ? formatUsd(item.lastPrice, itemDec) : '—'}
+                              </div>
+                              <div className="text-[10px] flex items-center justify-end gap-1.5">
+                                <span
+                                  className={
+                                    item.priceChange24hPct >= 0
+                                      ? 'text-emerald-400'
+                                      : 'text-rose-400'
+                                  }
+                                >
+                                  {item.priceChange24hPct >= 0 ? '+' : ''}
+                                  {item.priceChange24hPct.toFixed(1)}%
+                                </span>
+                                <span className="text-zinc-500">
+                                  R:{item.range24hPct.toFixed(1)}%
+                                </span>
+                                <span className="text-cyan-400/90">
+                                  {formatCompactUsd(item.turnover24hUSDT)}
+                                </span>
+                              </div>
+                            </div>
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -4522,7 +4774,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-zinc-900">
-                        {records.slice(0, 40).map((r) => (
+                        {records.map((r) => (
                           <tr
                             key={`${r.asset}-${r.algoId}`}
                             onClick={() => {
