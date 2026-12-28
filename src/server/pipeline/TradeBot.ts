@@ -1508,11 +1508,9 @@ export class TradeBot {
   }
 
   private rescheduleScannerInterval(intervalSec: number) {
-    const clampedSec = Math.max(15, Math.min(600, Math.round(Number(intervalSec) || 60)));
+    // Disabled background automated scans to prioritize live bot monitoring and prevent rate limits (DATA_UNAVAILABLE)
     if (this.scannerInterval) clearInterval(this.scannerInterval);
-    this.scannerInterval = setInterval(() => {
-      this.triggerManualScan().catch(() => {});
-    }, clampedSec * 1000);
+    this.scannerInterval = undefined;
   }
 
   public getScannerStats(): ScannerStats {
@@ -3222,9 +3220,8 @@ export class TradeBot {
       }
     }, 4000);
 
-    // Periodic Universe Grid Scanner using configurable autopilot.scanIntervalSec
-    const scanSec = this.getAutopilotConfig().scanIntervalSec || 60;
-    this.rescheduleScannerInterval(scanSec);
+    // Background opportunity scans are disabled to prioritize live bot monitoring and prevent rate limits.
+    // Scans are run strictly on demand.
 
     // DeepSeek agent autonomous loop (no-op when the agent mode is OFF)
     if (this.deepSeekAgent.getConfig().mode !== 'OFF') {

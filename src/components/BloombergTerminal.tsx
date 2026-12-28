@@ -154,14 +154,14 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
     | 'DASHBOARD'
     | 'NATIVE_GRID'
     | 'CONFIG'
-    | 'SCANNER'
-    | 'LADDER'
-    | 'JOURNAL'
+    | 'STATISTICI'
     | 'API'
     | 'ANAF_TAX'
     | 'RESEARCH'
-    | 'AI_AGENT'
   >('BTC_SIGNALS');
+  const [statisticiSubTab, setStatisticiSubTab] = useState<
+    'SCANNER' | 'LADDER' | 'JOURNAL' | 'AI_AGENT'
+  >('SCANNER');
   const [selectedXPerpAsset, setSelectedXPerpAsset] = useState<XPerpAssetKey>('BTC');
   const [xperpSupervisionRefreshNonce, setXperpSupervisionRefreshNonce] = useState<number>(0);
   const [xperpPanelRefreshNonce, setXperpPanelRefreshNonce] = useState<number>(0);
@@ -1749,39 +1749,15 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
           </button>
 
           <button
-            onClick={() => setActiveTab('SCANNER')}
+            onClick={() => setActiveTab('STATISTICI')}
             className={`flex-1 py-1 px-1.5 rounded text-[11px] font-bold leading-tight text-center flex items-center justify-center space-x-1 cursor-pointer transition-colors ${
-              activeTab === 'SCANNER'
-                ? 'bg-amber-500 text-black'
+              activeTab === 'STATISTICI'
+                ? 'bg-amber-500 text-black shadow-[0_0_10px_rgba(245,158,11,0.4)]'
                 : 'bg-black text-amber-400 border border-amber-500/30 hover:bg-zinc-900'
             }`}
           >
-            <Search className="w-3.5 h-3.5 shrink-0" />
-            <span className="truncate">[2:SCANNER] ({gridCandidates.length})</span>
-          </button>
-
-          <button
-            onClick={() => setActiveTab('LADDER')}
-            className={`flex-1 py-1 px-1.5 rounded text-[11px] font-bold leading-tight text-center flex items-center justify-center space-x-1 cursor-pointer transition-colors ${
-              activeTab === 'LADDER'
-                ? 'bg-amber-500 text-black'
-                : 'bg-black text-amber-400 border border-amber-500/30 hover:bg-zinc-900'
-            }`}
-          >
-            <ArrowUpDown className="w-3.5 h-3.5 shrink-0" />
-            <span className="truncate">[3:TREPTE]</span>
-          </button>
-
-          <button
-            onClick={() => setActiveTab('JOURNAL')}
-            className={`flex-1 py-1 px-1.5 rounded text-[11px] font-bold leading-tight text-center flex items-center justify-center space-x-1 cursor-pointer transition-colors ${
-              activeTab === 'JOURNAL'
-                ? 'bg-amber-500 text-black'
-                : 'bg-black text-amber-400 border border-amber-500/30 hover:bg-zinc-900'
-            }`}
-          >
-            <List className="w-3.5 h-3.5 shrink-0" />
-            <span className="truncate">[4:LOGURI]</span>
+            <BarChart2 className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">[2:STATISTICI] ({gridCandidates.length})</span>
           </button>
 
           <button
@@ -1793,7 +1769,7 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
             }`}
           >
             <Key className="w-3.5 h-3.5 shrink-0" />
-            <span className="truncate">[5:OKX API]</span>
+            <span className="truncate">[3:OKX API]</span>
           </button>
 
           <button
@@ -1805,7 +1781,7 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
             }`}
           >
             <FileText className="w-3.5 h-3.5 shrink-0" />
-            <span className="truncate">[6:ANAF]</span>
+            <span className="truncate">[4:ANAF]</span>
           </button>
 
           <button
@@ -1816,20 +1792,8 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
                 : 'bg-black text-purple-300 border border-purple-500/40 hover:bg-zinc-900'
             }`}
           >
-            <BarChart2 className="w-3.5 h-3.5 shrink-0" />
-            <span className="truncate">[7:RESEARCH]</span>
-          </button>
-
-          <button
-            onClick={() => setActiveTab('AI_AGENT')}
-            className={`flex-1 py-1 px-1.5 rounded text-[11px] font-bold leading-tight text-center flex items-center justify-center space-x-1 cursor-pointer transition-colors ${
-              activeTab === 'AI_AGENT'
-                ? 'bg-violet-500 text-white shadow-[0_0_10px_rgba(139,92,246,0.5)]'
-                : 'bg-black text-violet-300 border border-violet-500/40 hover:bg-zinc-900'
-            }`}
-          >
-            <BrainCircuit className="w-3.5 h-3.5 shrink-0" />
-            <span className="truncate">[8:DEEPSEEK]</span>
+            <TrendingUp className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">[5:RESEARCH]</span>
           </button>
         </div>
 
@@ -2762,7 +2726,8 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
                               <button
                                 onClick={() => {
                                   setSelectedBotIdForLadder(bot.botId);
-                                  setActiveTab('LADDER');
+                                  setActiveTab('STATISTICI');
+                                  setStatisticiSubTab('LADDER');
                                 }}
                                 className="px-2 py-1 bg-zinc-900 hover:bg-zinc-800 text-amber-300 border border-amber-500/40 rounded text-[11px] font-bold cursor-pointer"
                               >
@@ -3439,7 +3404,72 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
         {/* ================================================================= */}
         {/* TAB 3: UNIVERS SCANNER PENTRU NEUTRAL GRID (NeutralGridAnalyzer)  */}
         {/* ================================================================= */}
-        {activeTab === 'SCANNER' && (
+        {/* ================================================================= */}
+        {/* TAB STATISTICI: SUB-TABS (SCANNER, LADDER, JOURNAL, AI_AGENT)       */}
+        {/* ================================================================= */}
+        {activeTab === 'STATISTICI' && (
+          <div className="bg-zinc-950 border border-amber-500/40 rounded p-2 mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center space-x-2">
+              <BarChart2 className="w-4 h-4 text-amber-400" />
+              <span className="text-xs font-black text-amber-400">STATISTICI & ANALIZĂ TERMINAL:</span>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setStatisticiSubTab('SCANNER')}
+                className={`px-3 py-1.5 rounded text-xs font-bold flex items-center space-x-1.5 cursor-pointer transition-all ${
+                  statisticiSubTab === 'SCANNER'
+                    ? 'bg-amber-500 text-black shadow-[0_0_8px_rgba(245,158,11,0.4)]'
+                    : 'bg-black text-amber-300 border border-amber-500/30 hover:bg-zinc-900'
+                }`}
+              >
+                <Search className="w-3.5 h-3.5" />
+                <span>Scanner ({gridCandidates.length})</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setStatisticiSubTab('LADDER')}
+                className={`px-3 py-1.5 rounded text-xs font-bold flex items-center space-x-1.5 cursor-pointer transition-all ${
+                  statisticiSubTab === 'LADDER'
+                    ? 'bg-amber-500 text-black shadow-[0_0_8px_rgba(245,158,11,0.4)]'
+                    : 'bg-black text-amber-300 border border-amber-500/30 hover:bg-zinc-900'
+                }`}
+              >
+                <ArrowUpDown className="w-3.5 h-3.5" />
+                <span>Trepte & Ordine</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setStatisticiSubTab('JOURNAL')}
+                className={`px-3 py-1.5 rounded text-xs font-bold flex items-center space-x-1.5 cursor-pointer transition-all ${
+                  statisticiSubTab === 'JOURNAL'
+                    ? 'bg-amber-500 text-black shadow-[0_0_8px_rgba(245,158,11,0.4)]'
+                    : 'bg-black text-amber-300 border border-amber-500/30 hover:bg-zinc-900'
+                }`}
+              >
+                <List className="w-3.5 h-3.5" />
+                <span>Loguri ({logs.length})</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setStatisticiSubTab('AI_AGENT')}
+                className={`px-3 py-1.5 rounded text-xs font-bold flex items-center space-x-1.5 cursor-pointer transition-all ${
+                  statisticiSubTab === 'AI_AGENT'
+                    ? 'bg-violet-500 text-white shadow-[0_0_8px_rgba(139,92,246,0.4)]'
+                    : 'bg-black text-violet-300 border border-violet-500/40 hover:bg-zinc-900'
+                }`}
+              >
+                <BrainCircuit className="w-3.5 h-3.5" />
+                <span>Agent DeepSeek</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {activeTab === 'STATISTICI' && statisticiSubTab === 'SCANNER' && (
           <div className="bg-zinc-950 border border-amber-500/40 rounded p-3 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/30 pb-2">
               <div>
@@ -3641,7 +3671,7 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
         {/* ================================================================= */}
         {/* TAB 4: TREPTE GRILĂ & ORDINE ACTIVE (GRID LADDER & ARBITRAGES)    */}
         {/* ================================================================= */}
-        {activeTab === 'LADDER' && (
+        {activeTab === 'STATISTICI' && statisticiSubTab === 'LADDER' && (
           <div className="space-y-3">
             <div className="bg-zinc-950 border border-cyan-500/40 rounded px-3 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
               <div className="flex items-center space-x-2 text-zinc-300">
@@ -3932,7 +3962,7 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
         {/* ================================================================= */}
         {/* TAB 5: GRID JOURNAL & AUDIT FEED                                  */}
         {/* ================================================================= */}
-        {activeTab === 'JOURNAL' && (
+        {activeTab === 'STATISTICI' && statisticiSubTab === 'JOURNAL' && (
           <div className="bg-zinc-950 border border-amber-500/40 rounded p-3 space-y-3">
             <div className="flex items-center justify-between border-b border-amber-500/30 pb-2">
               <h2 className="font-bold text-sm text-amber-400">
@@ -4526,7 +4556,10 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
               controlToken={controlToken}
               onNotify={(banner) => setLocalBanner(banner)}
               onRefresh={onRefresh}
-              onOpenAgent={() => setActiveTab('AI_AGENT')}
+              onOpenAgent={() => {
+                setActiveTab('STATISTICI');
+                setStatisticiSubTab('AI_AGENT');
+              }}
             />
           </div>
         )}
@@ -4576,7 +4609,8 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
             onNotify={(banner) => setLocalBanner(banner)}
             onInspectLadder={(botId) => {
               setSelectedBotIdForLadder(botId);
-              setActiveTab('LADDER');
+              setActiveTab('STATISTICI');
+              setStatisticiSubTab('LADDER');
             }}
             externalSelectedSymbol={externalNativeSymbol}
           />
@@ -4674,7 +4708,7 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
         {/* ================================================================= */}
         {/* TAB 8: DEEPSEEK AUTONOMOUS AGENT (NEUTRAL GRID DESK)              */}
         {/* ================================================================= */}
-        {activeTab === 'AI_AGENT' && (
+        {activeTab === 'STATISTICI' && statisticiSubTab === 'AI_AGENT' && (
           <DeepSeekAgentPanel
             agentStatus={status?.deepSeekAgent}
             controlToken={controlToken}
@@ -5133,7 +5167,7 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
       {/* =================================================================== */}
       <nav
         aria-label="Navigare mobilă"
-        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-zinc-950/95 backdrop-blur border-t border-amber-500/40 grid grid-cols-9 gap-0.5 px-1 py-1"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-zinc-950/95 backdrop-blur border-t border-amber-500/40 grid grid-cols-6 gap-0.5 px-1 py-1"
       >
         <button
           type="button"
@@ -5145,15 +5179,7 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
           }`}
         >
           <Activity className="w-4 h-4 mb-0.5" />
-          <span>
-            X-PERP
-            {((status?.btcSignals?.activeBotsCount || 0) +
-              (status?.ethSignals?.activeBotsCount || 0) +
-              (status?.zecSignals?.activeBotsCount || 0) +
-              (status?.topMoverSignals?.activeBotsCount || 0)) > 0
-              ? ` (${(status?.btcSignals?.activeBotsCount || 0) + (status?.ethSignals?.activeBotsCount || 0) + (status?.zecSignals?.activeBotsCount || 0) + (status?.topMoverSignals?.activeBotsCount || 0)})`
-              : ''}
-          </span>
+          <span>X-PERP</span>
         </button>
 
         <button
@@ -5166,46 +5192,20 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
           }`}
         >
           <Zap className="w-4 h-4 mb-0.5" />
-          <span>Grid ({runningNativeBotsCount})</span>
+          <span>Grid</span>
         </button>
 
         <button
           type="button"
-          onClick={() => setActiveTab('SCANNER')}
+          onClick={() => setActiveTab('STATISTICI')}
           className={`flex flex-col items-center justify-center min-h-[44px] rounded text-[10px] font-bold transition-colors ${
-            activeTab === 'SCANNER'
+            activeTab === 'STATISTICI'
               ? 'bg-amber-500 text-black'
               : 'text-amber-300 hover:bg-zinc-900'
           }`}
         >
-          <Search className="w-4 h-4 mb-0.5" />
-          <span>Scan ({gridCandidates.length})</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setActiveTab('LADDER')}
-          className={`flex flex-col items-center justify-center min-h-[44px] rounded text-[10px] font-bold transition-colors ${
-            activeTab === 'LADDER'
-              ? 'bg-amber-500 text-black'
-              : 'text-amber-300 hover:bg-zinc-900'
-          }`}
-        >
-          <ArrowUpDown className="w-4 h-4 mb-0.5" />
-          <span>Trepte</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setActiveTab('JOURNAL')}
-          className={`flex flex-col items-center justify-center min-h-[44px] rounded text-[10px] font-bold transition-colors ${
-            activeTab === 'JOURNAL'
-              ? 'bg-amber-500 text-black'
-              : 'text-amber-300 hover:bg-zinc-900'
-          }`}
-        >
-          <List className="w-4 h-4 mb-0.5" />
-          <span>Loguri</span>
+          <BarChart2 className="w-4 h-4 mb-0.5" />
+          <span>Statistici</span>
         </button>
 
         <button
@@ -5217,7 +5217,7 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
               : 'text-purple-300 hover:bg-zinc-900'
           }`}
         >
-          <BarChart2 className="w-4 h-4 mb-0.5" />
+          <TrendingUp className="w-4 h-4 mb-0.5" />
           <span>Research</span>
         </button>
 
@@ -5244,20 +5244,7 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
           }`}
         >
           <Key className="w-4 h-4 mb-0.5" />
-          <span>OKX</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setActiveTab('AI_AGENT')}
-          className={`flex flex-col items-center justify-center min-h-[44px] rounded text-[10px] font-bold transition-colors ${
-            activeTab === 'AI_AGENT'
-              ? 'bg-violet-500 text-white font-black'
-              : 'text-violet-300 hover:bg-zinc-900'
-          }`}
-        >
-          <BrainCircuit className="w-4 h-4 mb-0.5" />
-          <span>Agent</span>
+          <span>OKX API</span>
         </button>
       </nav>
       <ConfirmActionModal
