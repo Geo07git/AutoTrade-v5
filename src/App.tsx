@@ -38,6 +38,7 @@ export default function App() {
   const ordersFailStreakRef = useRef<number>(0);
   const pollAbortRef = useRef<AbortController | null>(null);
   const pollCounterRef = useRef<number>(0);
+  const lastOrdersVersionRef = useRef<number>(0);
 
   // Auto-dismiss alert banners after 10 seconds
   useEffect(() => {
@@ -89,7 +90,11 @@ export default function App() {
     isFetchingStatusRef.current = true;
     const t0 = performance.now();
     try {
-      const res = await fetch('/api/bot/status', {
+      const qs =
+        lastOrdersVersionRef.current > 0
+          ? `?ordersVersion=${lastOrdersVersionRef.current}`
+          : '';
+      const res = await fetch(`/api/bot/status${qs}`, {
         signal: pollAbortRef.current?.signal,
       });
       const contentType = res.headers.get('content-type');
@@ -98,6 +103,9 @@ export default function App() {
         const elapsed = Math.max(1, Math.round(performance.now() - t0));
         statusFailStreakRef.current = 0;
         setStatus(data);
+        if (typeof data.ordersVersion === 'number' && data.ordersVersion > 0) {
+          lastOrdersVersionRef.current = data.ordersVersion;
+        }
         if (data.activeControlToken && typeof data.activeControlToken === 'string') {
           const currentSaved = localStorage.getItem('tb5_control_token');
           if (!currentSaved || currentSaved !== data.activeControlToken) {
@@ -105,7 +113,7 @@ export default function App() {
             localStorage.setItem('tb5_control_token', data.activeControlToken);
           }
         }
-        if (Array.isArray(data.orders)) {
+        if (!data.ordersUnchanged && Array.isArray(data.orders)) {
           setOrders(data.orders);
         }
         setPingMs(elapsed);

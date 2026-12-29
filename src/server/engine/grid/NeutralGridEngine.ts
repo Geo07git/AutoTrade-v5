@@ -1527,6 +1527,12 @@ export class NeutralGridEngine {
    */
   public async reconcileWithExchange(protectedLiveSymbols?: Set<string>): Promise<void> {
     if (this.isReconciling || !this.adapter.hasCredentials()) return;
+    const allBots = this.getAllBots();
+    const hasLocalLiveBots = allBots.some(
+      (b) => b.executionMode === 'LIVE' && !b.deletedAt
+    );
+    if (!hasLocalLiveBots) return;
+
     this.isReconciling = true;
 
     try {
@@ -1535,7 +1541,6 @@ export class NeutralGridEngine {
         this.adapter.getOpenPositions().catch(() => []),
       ]);
 
-      const allBots = this.getAllBots();
       const runningBotsBySymbol = new Map<string, GridBotInstance>();
       const stoppedBotsBySymbol = new Map<string, GridBotInstance>();
       const stoppedBotPrefixes = new Set<string>();

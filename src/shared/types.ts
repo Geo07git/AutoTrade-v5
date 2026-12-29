@@ -933,6 +933,8 @@ export interface BotStatusResponse {
   gridCandidates?: GridCandidateAnalysis[];
   positions: Position[];
   orders: OrderRecord[];
+  ordersVersion?: number;
+  ordersUnchanged?: boolean;
   connected: boolean;
   lastSyncTime: number;
   scannerStats?: ScannerStats;
@@ -3264,6 +3266,7 @@ export interface BtcSignalsFullStatus {
   attributionSummary?: XPerpAttributionSummary;
   attributionRecords?: XPerpAttributionRecord[];
   recentCloseAuditRecords?: XPerpCloseAuditRecord[];
+  isCompact?: boolean;
   telegramConfigured: boolean;
   telegramNotificationsEnabled: boolean;
 }

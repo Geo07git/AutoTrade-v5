@@ -247,7 +247,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
     if (data?.combinedAttributionSummary) {
       setCombinedAttributionSummary(data.combinedAttributionSummary);
     }
-    if (Array.isArray(data?.combinedAttributionRecords)) {
+    if (Array.isArray(data?.combinedAttributionRecords) && !data?.compact) {
       setCombinedAttributionRecords(data.combinedAttributionRecords);
     }
     if (data?.rpiConfig) {
@@ -266,12 +266,20 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
     }
   }, []);
 
+  const hasLoadedFullAssetRef = useRef<Set<XPerpAssetKey>>(new Set());
+
   const fetchStatus = useCallback(
-    async (syncBots = false, targetAsset: XPerpAssetKey = selectedAsset) => {
+    async (syncBots = false, targetAsset: XPerpAssetKey = selectedAsset, forceFull = false) => {
       if (syncBots) setIsSyncingBots(true);
       try {
+        const wantFull =
+          forceFull ||
+          syncBots ||
+          subTab === 'HISTORY' ||
+          !hasLoadedFullAssetRef.current.has(targetAsset);
         const params = new URLSearchParams({ asset: targetAsset });
         if (syncBots) params.set('sync', '1');
+        if (!wantFull) params.set('compact', '1');
         const res = await fetch(`/api/bot/btc-signals/status?${params.toString()}`);
         const data = await res.json();
         if (data?.success && data.status) {
@@ -283,7 +291,26 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
               : data.asset === 'ETH'
               ? 'ETH'
               : targetAsset;
-          setStatusByAsset((prev) => ({ ...prev, [resolvedAsset]: data.status }));
+          const isCompact = Boolean(data.compact || data.status.isCompact);
+          if (!isCompact) {
+            hasLoadedFullAssetRef.current.add(resolvedAsset);
+          }
+          setStatusByAsset((prev) => {
+            const existing = prev[resolvedAsset];
+            if (isCompact && existing) {
+              return {
+                ...prev,
+                [resolvedAsset]: {
+                  ...data.status,
+                  recentClosedBots: existing.recentClosedBots || [],
+                  signalHistory: existing.signalHistory || [],
+                  attributionRecords: existing.attributionRecords,
+                  recentCloseAuditRecords: existing.recentCloseAuditRecords,
+                },
+              };
+            }
+            return { ...prev, [resolvedAsset]: data.status };
+          });
         }
         applyServerOverview(data);
       } catch {
@@ -293,7 +320,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
         setIsSyncingBots(false);
       }
     },
-    [selectedAsset, applyServerOverview]
+    [selectedAsset, subTab, applyServerOverview]
   );
 
   const fetchUpDownScanner = useCallback(async (forceRefresh = false, cachedOnly = false) => {
@@ -318,12 +345,28 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
   }, []);
 
   useEffect(() => {
-    void fetchStatus(true, selectedAsset);
+    void fetchStatus(true, selectedAsset, true);
     const interval = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       void fetchStatus(false, selectedAsset);
     }, 10_000);
-    return () => clearInterval(interval);
+    const onVisChange = () => {
+      if (document.visibilityState === 'visible') {
+        void fetchStatus(false, selectedAsset);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisChange);
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', onVisChange);
+    };
   }, [fetchStatus, selectedAsset]);
+
+  useEffect(() => {
+    if (subTab === 'HISTORY') {
+      void fetchStatus(false, selectedAsset, true);
+    }
+  }, [subTab, selectedAsset, fetchStatus]);
 
   useEffect(() => {
     if (selectedAsset !== 'TOP_MOVER') return;

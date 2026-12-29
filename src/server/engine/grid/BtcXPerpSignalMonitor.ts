@@ -184,7 +184,8 @@ export interface BtcReadOnlyOkxPort {
     mode?: 'pending' | 'history',
     isDemo?: boolean,
     includeAllDirections?: boolean,
-    instId?: string
+    instId?: string,
+    options?: { forceRefresh?: boolean }
   ): Promise<any[]>;
   getNativeContractGridDetails(algoId: string, isDemo?: boolean): Promise<any | null>;
   getNativeContractGridPositions?: (algoId: string, isDemo?: boolean) => Promise<any[]>;
@@ -2915,6 +2916,9 @@ export class BtcXPerpSignalMonitor {
   > = new Map();
   private readonly strictOnDemandScan: boolean;
   private readonly permanentAutoAnalysisIntervalSec?: number;
+  private lastSavedCoreSignature: string = '';
+  private lastStateSavedAt: number = 0;
+  private hasUnsavedStateChanges: boolean = false;
 
   constructor(
     okxPort: BtcReadOnlyOkxPort,
@@ -3165,8 +3169,12 @@ export class BtcXPerpSignalMonitor {
           autoManagement: sanitizeAutoManagementConfig(parsed.config?.autoManagement),
         },
         activeBots: Array.isArray(parsed.activeBots) ? parsed.activeBots : [],
-        recentClosedBots: Array.isArray(parsed.recentClosedBots) ? parsed.recentClosedBots : [],
-        signalHistory: Array.isArray(parsed.signalHistory) ? parsed.signalHistory : [],
+        recentClosedBots: Array.isArray(parsed.recentClosedBots)
+          ? parsed.recentClosedBots.slice(0, 50)
+          : [],
+        signalHistory: Array.isArray(parsed.signalHistory)
+          ? parsed.signalHistory.slice(0, 60)
+          : [],
         notifiedClosedAlgoIds: Array.isArray(parsed.notifiedClosedAlgoIds)
           ? parsed.notifiedClosedAlgoIds
           : [],
@@ -3223,7 +3231,7 @@ export class BtcXPerpSignalMonitor {
             ? parsed.cooldownUntilByInstId
             : {},
         attributionArchive: Array.isArray(parsed.attributionArchive)
-          ? parsed.attributionArchive
+          ? parsed.attributionArchive.slice(0, 80)
           : [],
         botCloseTelemetryByAlgoId:
           parsed.botCloseTelemetryByAlgoId && typeof parsed.botCloseTelemetryByAlgoId === 'object'
@@ -3312,12 +3320,26 @@ export class BtcXPerpSignalMonitor {
     }
   }
 
-  private saveState(): void {
+  private saveState(force: boolean = false): void {
     try {
-      // Atomic: starea asta tine recomandarile si botii monitorizati. Un kill in timpul
-      // scrierii (restart fortat) nu mai poate lasa JSON trunchiat -> nu se mai reseteaza
-      // tacut istoricul de semnale la valorile implicite.
-      writeJsonAtomic(this.stateFile, this.state);
+      const coreSignature = JSON.stringify({ ...this.state, lastBotSyncAt: 0 });
+      const hasActiveBots = Array.isArray(this.state.activeBots) && this.state.activeBots.length > 0;
+      const now = Date.now();
+      const elapsedSinceWrite = now - this.lastStateSavedAt;
+      if (
+        !force &&
+        !hasActiveBots &&
+        this.lastSavedCoreSignature === coreSignature &&
+        elapsedSinceWrite < 180_000
+      ) {
+        this.hasUnsavedStateChanges = true;
+        return;
+      }
+      // Atomic compact JSON: keeps signal/bot history safe while cutting file size & idle I/O.
+      writeJsonAtomic(this.stateFile, this.state, 0);
+      this.lastSavedCoreSignature = coreSignature;
+      this.lastStateSavedAt = now;
+      this.hasUnsavedStateChanges = false;
     } catch (err: any) {
       console.warn('[BtcXPerpSignalMonitor] Failed to persist state:', err?.message || err);
     }
@@ -3343,6 +3365,9 @@ export class BtcXPerpSignalMonitor {
     if (this.trailingFastTimer) {
       clearInterval(this.trailingFastTimer);
       this.trailingFastTimer = undefined;
+    }
+    if (this.hasUnsavedStateChanges) {
+      this.saveState(true);
     }
   }
 
@@ -4300,9 +4325,14 @@ export class BtcXPerpSignalMonitor {
     return null;
   }
 
-  public getFullStatus(nowMs: number = Date.now()): BtcSignalsFullStatus {
+  public getFullStatus(
+    nowMs: number = Date.now(),
+    options?: { compact?: boolean }
+  ): BtcSignalsFullStatus {
     this.reconcileCachedTelemetryOnRead(nowMs, Boolean(this.lastBotSyncError), this.lastBotSyncError);
+    const isCompact = Boolean(options?.compact);
     const archive = this.getAttributionArchive();
+    const attributionSummary = computeAttributionSummary(archive);
     const rec = this.state.activeRecommendation;
     const dynBase =
       this.assetSpec.asset === 'TOP_MOVER'
@@ -4350,38 +4380,45 @@ export class BtcXPerpSignalMonitor {
       activeRecommendation: this.state.activeRecommendation,
       rpiSnapshot: this.state.lastRpiSnapshot || this.state.activeRecommendation?.rpiSnapshot || null,
       activeBots: this.state.activeBots,
-      recentClosedBots: this.state.recentClosedBots.map((cb) => {
-        if (!cb?.closeTelemetry || hasVerifiedActualExecPx(cb.closeTelemetry)) return cb;
-        const cleanAudit = { ...cb.closeTelemetry, actualExecPx: null, actualExecPxSource: null };
-        return {
-          ...cb,
-          closeTelemetry: cleanAudit,
-          postMortem: cb.postMortem
-            ? { ...cb.postMortem, closeTelemetry: cleanAudit }
-            : cb.postMortem,
-        };
-      }),
-      signalHistory: this.state.signalHistory,
+      recentClosedBots: isCompact
+        ? []
+        : this.state.recentClosedBots.map((cb) => {
+            if (!cb?.closeTelemetry || hasVerifiedActualExecPx(cb.closeTelemetry)) return cb;
+            const cleanAudit = { ...cb.closeTelemetry, actualExecPx: null, actualExecPxSource: null };
+            return {
+              ...cb,
+              closeTelemetry: cleanAudit,
+              postMortem: cb.postMortem
+                ? { ...cb.postMortem, closeTelemetry: cleanAudit }
+                : cb.postMortem,
+            };
+          }),
+      signalHistory: isCompact ? [] : this.state.signalHistory,
       cooldownUntilByInstId: this.getActiveCooldownMap(),
-      attributionSummary: computeAttributionSummary(archive),
-      attributionRecords: archive.map((rec) => {
-        if (!rec?.closeTelemetry || hasVerifiedActualExecPx(rec.closeTelemetry)) return rec;
-        const cleanAudit = { ...rec.closeTelemetry, actualExecPx: null, actualExecPxSource: null };
-        return {
-          ...rec,
-          closeTelemetry: cleanAudit,
-          postMortem: rec.postMortem
-            ? { ...rec.postMortem, closeTelemetry: cleanAudit }
-            : rec.postMortem,
-        };
-      }),
-      recentCloseAuditRecords: (this.state.recentCloseAuditRecords || [])
-        .slice(0, 50)
-        .map((rec) =>
-          !rec || hasVerifiedActualExecPx(rec)
-            ? rec
-            : { ...rec, actualExecPx: null, actualExecPxSource: null }
-        ),
+      attributionSummary,
+      attributionRecords: isCompact
+        ? undefined
+        : archive.map((rec) => {
+            if (!rec?.closeTelemetry || hasVerifiedActualExecPx(rec.closeTelemetry)) return rec;
+            const cleanAudit = { ...rec.closeTelemetry, actualExecPx: null, actualExecPxSource: null };
+            return {
+              ...rec,
+              closeTelemetry: cleanAudit,
+              postMortem: rec.postMortem
+                ? { ...rec.postMortem, closeTelemetry: cleanAudit }
+                : rec.postMortem,
+            };
+          }),
+      recentCloseAuditRecords: isCompact
+        ? []
+        : (this.state.recentCloseAuditRecords || [])
+            .slice(0, 50)
+            .map((rec) =>
+              !rec || hasVerifiedActualExecPx(rec)
+                ? rec
+                : { ...rec, actualExecPx: null, actualExecPxSource: null }
+            ),
+      isCompact,
       telegramConfigured: this.telegramPort.isConfigured(),
       telegramNotificationsEnabled: this.telegramPort.isNotificationsEnabled(),
     };
@@ -5116,9 +5153,12 @@ export class BtcXPerpSignalMonitor {
 
       // Fetch ALL directions (long, short, neutral) from OKX read-only endpoints.
       // Query pending first so any OKX API/auth error is captured cleanly without overwriting activeBots.
+      const prevActiveIds = new Set(
+        this.state.activeBots.filter((b) => b.state === 'running' || b.state === 'stopping').map((b) => b.algoId)
+      );
+
       const pendingRaw = await this.okxPort.getNativeContractGridBots('pending', false, true);
       const pendingError = this.okxPort.getLastNativeGridError?.() || '';
-      const historyRaw = await this.okxPort.getNativeContractGridBots('history', false, true);
 
       if (pendingError && pendingRaw.length === 0) {
         this.lastBotSyncError = pendingError;
@@ -5130,24 +5170,27 @@ export class BtcXPerpSignalMonitor {
         return { activeBots: this.state.activeBots, newlyClosedBots: [] };
       }
 
-      const prevActiveIds = new Set(
-        this.state.activeBots.filter((b) => b.state === 'running' || b.state === 'stopping').map((b) => b.algoId)
-      );
-
       const btcPendingRaw = pendingRaw.filter((r) =>
         this.assetSpec.asset === 'TOP_MOVER'
           ? this.matchesTopMoverBotRow(r)
           : isXPerpInstrumentForAsset(this.assetSpec.asset, r?.instId, r?.instFamily)
       );
+      const pendingAlgoIds = new Set(
+        btcPendingRaw.map((r) => String(r?.algoId || '')).filter(Boolean)
+      );
+      const hasDisappearedActiveBot = Array.from(prevActiveIds).some(
+        (id) => !pendingAlgoIds.has(id)
+      );
+      const historyRaw = hasDisappearedActiveBot
+        ? await this.okxPort.getNativeContractGridBots('history', false, true, undefined, { forceRefresh: true })
+        : await this.okxPort.getNativeContractGridBots('history', false, true);
+
       const btcHistoryRaw = historyRaw.filter((r) =>
         this.assetSpec.asset === 'TOP_MOVER'
           ? this.matchesTopMoverBotRow(r)
           : isXPerpInstrumentForAsset(this.assetSpec.asset, r?.instId, r?.instFamily)
       );
 
-      const pendingAlgoIds = new Set(
-        btcPendingRaw.map((r) => String(r?.algoId || '')).filter(Boolean)
-      );
       const historyAlgoIds = new Set(
         btcHistoryRaw.map((r) => String(r?.algoId || '')).filter(Boolean)
       );
@@ -5429,7 +5472,8 @@ export class BtcXPerpSignalMonitor {
 
       const mergedClosedBots = Array.from(closedMap.values())
         .map((cb) => this.enrichClosedBotMetadata(cb))
-        .sort((a, b) => b.uTime - a.uTime);
+        .sort((a, b) => b.uTime - a.uTime)
+        .slice(0, 50);
       for (const cb of mergedClosedBots) {
         this.recordClosedBotAttribution(cb);
       }
@@ -6192,6 +6236,9 @@ export class BtcXPerpSignalMonitor {
     }
 
     this.state.attributionArchive.sort((a, b) => b.uTime - a.uTime);
+    if (this.state.attributionArchive.length > 80) {
+      this.state.attributionArchive.length = 80;
+    }
   }
 
   private async evaluateClosedBotsPostMortem(
@@ -10916,7 +10963,7 @@ export class BtcXPerpSignalMonitor {
         trigger: trigger === 'CAPITAL_RELEASED' ? 'SCHEDULE' : trigger,
         telegramSent,
       };
-      this.state.signalHistory = [histEntry, ...this.state.signalHistory].slice(0, 100);
+      this.state.signalHistory = [histEntry, ...this.state.signalHistory].slice(0, 60);
       this.saveState();
 
       return recommendation;

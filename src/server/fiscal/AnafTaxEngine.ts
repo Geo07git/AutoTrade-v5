@@ -105,6 +105,8 @@ export class AnafTaxEngine {
     errorMessage: undefined as string | undefined,
   };
 
+  private cachedCanonicalStore: { mtimeMs: number; size: number; store: SyncedCacheV2 } | null = null;
+
   constructor(
     okxAdapter: OKXAdapter,
     dataDir: string = '.data',
@@ -119,8 +121,6 @@ export class AnafTaxEngine {
     this.nativeBotsFile = path.join(this.dataDir, 'native_bots_reconciliation.json');
     this.settingsFile = path.join(this.dataDir, 'anaf_fiscal_settings.json');
     this.ensureDataDir();
-    // Eagerly migrate any legacy v1 mixed cache cleanly on startup
-    this.loadCanonicalCacheStore();
   }
 
   private ensureDataDir(): void {
@@ -464,7 +464,19 @@ export class AnafTaxEngine {
     };
 
     try {
-      if (!fs.existsSync(this.syncedTransactionsFile)) return empty;
+      if (!fs.existsSync(this.syncedTransactionsFile)) {
+        this.cachedCanonicalStore = null;
+        return empty;
+      }
+      const stat = fs.statSync(this.syncedTransactionsFile);
+      if (
+        this.cachedCanonicalStore &&
+        this.cachedCanonicalStore.mtimeMs === stat.mtimeMs &&
+        this.cachedCanonicalStore.size === stat.size
+      ) {
+        return this.cachedCanonicalStore.store;
+      }
+
       const raw = fs.readFileSync(this.syncedTransactionsFile, 'utf8');
       const parsed = JSON.parse(raw);
 
@@ -504,7 +516,7 @@ export class AnafTaxEngine {
         dedupMap.set(clean.id, clean);
       }
 
-      return {
+      const store: SyncedCacheV2 = {
         schemaVersion: 2,
         canonicalSource: 'OKX_BILLS',
         migratedAt: Number(parsed.migratedAt) || undefined,
@@ -512,6 +524,12 @@ export class AnafTaxEngine {
         lastFullSyncAt: Number(parsed.lastFullSyncAt) || 0,
         records: Array.from(dedupMap.values()),
       };
+      this.cachedCanonicalStore = {
+        mtimeMs: stat.mtimeMs,
+        size: stat.size,
+        store,
+      };
+      return store;
     } catch {
       return empty;
     }
@@ -520,7 +538,15 @@ export class AnafTaxEngine {
   private saveCanonicalCacheStore(store: SyncedCacheV2): void {
     this.ensureDataDir();
     try {
-      writeJsonAtomic(this.syncedTransactionsFile, store);
+      writeJsonAtomic(this.syncedTransactionsFile, store, 0);
+      if (fs.existsSync(this.syncedTransactionsFile)) {
+        const stat = fs.statSync(this.syncedTransactionsFile);
+        this.cachedCanonicalStore = {
+          mtimeMs: stat.mtimeMs,
+          size: stat.size,
+          store,
+        };
+      }
     } catch (err: any) {
       console.warn('[AnafTaxEngine] Failed to save canonical bills cache:', err.message);
     }

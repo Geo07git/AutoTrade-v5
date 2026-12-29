@@ -108,8 +108,11 @@ async function startServer() {
   });
 
   app.get('/api/bot/status', (req, res) => {
+    const rawOrdersVersion = req.query.ordersVersion !== undefined ? Number(req.query.ordersVersion) : NaN;
+    const knownOrdersVersion =
+      Number.isFinite(rawOrdersVersion) && rawOrdersVersion > 0 ? rawOrdersVersion : undefined;
     res.json({
-      ...tradeBot.getStatus(),
+      ...tradeBot.getStatus({ knownOrdersVersion }),
       activeControlToken: CONTROL_TOKEN,
     });
   });
@@ -1948,17 +1951,19 @@ async function startServer() {
     try {
       const asset = parseXPerpAsset(req.query.asset);
       const shouldSync = req.query.sync === '1' || req.query.sync === 'true';
+      const compact = req.query.compact === '1' || req.query.compact === 'true';
       if (shouldSync) {
         await tradeBot.syncAllBtcSignalsBots();
       }
-      const status = tradeBot.getBtcSignalsFullStatus(asset);
-      const appStatus = tradeBot.getStatus();
+      const status = tradeBot.getBtcSignalsFullStatus(asset, { compact });
+      const appStatus = tradeBot.getStatus({ omitOrders: true });
       res.json({
         success: true,
         asset,
+        compact,
         status,
         summaries: tradeBot.getXPerpSummaries(),
-        ...tradeBot.getXPerpRankingOverview(),
+        ...tradeBot.getXPerpRankingOverview({ compact }),
         executionMode: appStatus.executionMode,
         killSwitchEngaged: Boolean(appStatus.config?.killSwitchEngaged),
       });

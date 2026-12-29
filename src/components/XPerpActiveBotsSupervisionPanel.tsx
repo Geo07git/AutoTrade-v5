@@ -180,7 +180,7 @@ export const XPerpActiveBotsSupervisionPanel: React.FC<XPerpActiveBotsSupervisio
     async (syncBots = false, targetAsset: XPerpAssetKey = selectedAsset) => {
       if (syncBots) setIsSyncingBots(true);
       try {
-        const params = new URLSearchParams({ asset: targetAsset });
+        const params = new URLSearchParams({ asset: targetAsset, compact: '1' });
         if (syncBots) params.set('sync', '1');
         const res = await fetch(`/api/bot/btc-signals/status?${params.toString()}`);
         const data = await res.json();
@@ -208,9 +208,19 @@ export const XPerpActiveBotsSupervisionPanel: React.FC<XPerpActiveBotsSupervisio
   useEffect(() => {
     void fetchStatus(true, selectedAsset);
     const interval = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       void fetchStatus(false, selectedAsset);
     }, 10_000);
-    return () => clearInterval(interval);
+    const onVisChange = () => {
+      if (document.visibilityState === 'visible') {
+        void fetchStatus(false, selectedAsset);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisChange);
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', onVisChange);
+    };
   }, [fetchStatus, selectedAsset]);
 
   useEffect(() => {

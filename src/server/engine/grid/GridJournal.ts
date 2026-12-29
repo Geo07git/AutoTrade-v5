@@ -71,6 +71,7 @@ export class GridJournal {
   private arbitragesStore: JsonStore<GridArbitrageEvent[]>;
   private ordersStore: JsonStore<OrderRecord[]>;
   private auditLogs: AuditLog[] = [];
+  private ordersVersion: number = 1;
 
   constructor() {
     this.botsStore = new JsonStore<GridBotInstance[]>('grid_bots.json', []);
@@ -138,13 +139,19 @@ export class GridJournal {
         (a, b) => (b.updatedTime || b.createdTime) - (a.updatedTime || a.createdTime)
       );
       this.ordersStore.save(merged.slice(0, 5000));
+      this.ordersVersion += 1;
       return;
     }
     this.ordersStore.save(orders);
+    this.ordersVersion += 1;
   }
 
   public getOrders(): OrderRecord[] {
     return this.ordersStore.get();
+  }
+
+  public getOrdersVersion(): number {
+    return this.ordersVersion;
   }
 
   public getFilledOrdersByBot(botId: string): OrderRecord[] {
@@ -155,6 +162,7 @@ export class GridJournal {
 
   public clearOrders() {
     this.ordersStore.save([]);
+    this.ordersVersion += 1;
   }
 
   public logAudit(type: AuditLogType, message: string, details?: any) {

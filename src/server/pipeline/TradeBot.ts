@@ -435,10 +435,11 @@ export class TradeBot {
         mode?: 'pending' | 'history',
         isDemo?: boolean,
         includeAllDirections?: boolean,
-        instId?: string
+        instId?: string,
+        options?: { forceRefresh?: boolean }
       ) => {
         const remote = await this.okxAdapter
-          .getNativeContractGridBots(mode, isDemo, includeAllDirections, instId)
+          .getNativeContractGridBots(mode, isDemo, includeAllDirections, instId, options)
           .catch(() => []);
         if (isDemo) return remote;
         const targetMode = mode || 'pending';
@@ -2258,7 +2259,11 @@ export class TradeBot {
     };
   }
 
-  public getStatus(): BotStatusResponse {
+  public getStatus(options?: { knownOrdersVersion?: number; omitOrders?: boolean }): BotStatusResponse {
+    const ordersVersion = this.journal.getOrdersVersion();
+    const ordersUnchanged =
+      Boolean(options?.omitOrders) ||
+      (options?.knownOrdersVersion !== undefined && options.knownOrdersVersion === ordersVersion);
     const cfg = this.configStore.get();
     cfg.killSwitchEngaged = this.isKillSwitchEngagedForMode(cfg.executionMode);
     const profileConfig = cfg.profiles?.NEUTRAL_GRID || DEFAULT_GRID_PROFILE;
@@ -2483,7 +2488,9 @@ export class TradeBot {
         recentArbitrages: this.journal.getArbitrages(100),
         gridCandidates: this.gridCandidates,
         positions: this.getPositions(),
-        orders: this.getOrders().slice(0, 150),
+        orders: ordersUnchanged ? [] : this.getOrders().slice(0, 150),
+        ordersVersion,
+        ...(ordersUnchanged ? { ordersUnchanged: true } : {}),
         connected: true,
         lastSyncTime: this.lastSyncTime,
         scannerStats: this.getScannerStats(),
@@ -2573,7 +2580,9 @@ export class TradeBot {
       recentArbitrages: this.journal.getArbitrages(100),
       gridCandidates: this.gridCandidates,
       positions: this.getPositions(),
-      orders: this.getOrders().slice(0, 150),
+      orders: ordersUnchanged ? [] : this.getOrders().slice(0, 150),
+      ordersVersion,
+      ...(ordersUnchanged ? { ordersUnchanged: true } : {}),
       connected: true,
       lastSyncTime: this.lastSyncTime,
       scannerStats: this.getScannerStats(),
@@ -3548,7 +3557,7 @@ export class TradeBot {
     return applyPortfolioPeerComparison(out);
   }
 
-  public getXPerpRankingOverview(): {
+  public getXPerpRankingOverview(options?: { compact?: boolean }): {
     ranking: RpiAssetRankingEntry[];
     rpiConfig: RpiConfig;
     lastLiveDecision: XPerpLiveExecutionRecord | null;
@@ -3557,13 +3566,14 @@ export class TradeBot {
     combinedAttributionSummary: XPerpAttributionSummary;
     combinedAttributionRecords: XPerpAttributionRecord[];
   } {
+    const isCompact = Boolean(options?.compact);
     const summaries = this.getXPerpSummaries();
     const ranking = rankXPerpCandidates({
       recommendations: {
-        BTC: this.btcSignalMonitor.getFullStatus().activeRecommendation,
-        ETH: this.ethSignalMonitor.getFullStatus().activeRecommendation,
-        ZEC: this.zecSignalMonitor.getFullStatus().activeRecommendation,
-        TOP_MOVER: this.topMoverSignalMonitor.getFullStatus().activeRecommendation,
+        BTC: this.btcSignalMonitor.getFullStatus(Date.now(), { compact: true }).activeRecommendation,
+        ETH: this.ethSignalMonitor.getFullStatus(Date.now(), { compact: true }).activeRecommendation,
+        ZEC: this.zecSignalMonitor.getFullStatus(Date.now(), { compact: true }).activeRecommendation,
+        TOP_MOVER: this.topMoverSignalMonitor.getFullStatus(Date.now(), { compact: true }).activeRecommendation,
       },
       activeBotsCountByAsset: {
         BTC: summaries.BTC.activeBotsCount,
@@ -3614,12 +3624,15 @@ export class TradeBot {
       allActiveBots,
       portfolioRisk,
       combinedAttributionSummary: computeAttributionSummary(combinedArchive),
-      combinedAttributionRecords: combinedArchive,
+      combinedAttributionRecords: isCompact ? [] : combinedArchive,
     };
   }
 
-  public getBtcSignalsFullStatus(asset: XPerpAssetKey = 'BTC'): BtcSignalsFullStatus {
-    return this.getSignalMonitor(asset).getFullStatus();
+  public getBtcSignalsFullStatus(
+    asset: XPerpAssetKey = 'BTC',
+    options?: { compact?: boolean }
+  ): BtcSignalsFullStatus {
+    return this.getSignalMonitor(asset).getFullStatus(Date.now(), options);
   }
 
   public getNativeClosedBots() {

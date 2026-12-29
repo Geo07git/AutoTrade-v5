@@ -596,12 +596,12 @@ export class OKXAdapter implements IExecutionAdapter {
   private consecutiveRateLimits = 0;
   private liveBotSupervisionActiveUntil = 0;
 
-  private static readonly NATIVE_PENDING_CACHE_TTL_MS = 3_500;
-  private static readonly NATIVE_HISTORY_CACHE_TTL_MS = 20_000;
-  private static readonly NATIVE_DETAILS_CACHE_TTL_MS = 2_500;
-  private static readonly NATIVE_POSITIONS_CACHE_TTL_MS = 2_500;
-  private static readonly NATIVE_SUBORDERS_LIVE_CACHE_TTL_MS = 10_000;
-  private static readonly NATIVE_SUBORDERS_FILLED_CACHE_TTL_MS = 20_000;
+  private static readonly NATIVE_PENDING_CACHE_TTL_MS = 7_000;
+  private static readonly NATIVE_HISTORY_CACHE_TTL_MS = 90_000;
+  private static readonly NATIVE_DETAILS_CACHE_TTL_MS = 4_000;
+  private static readonly NATIVE_POSITIONS_CACHE_TTL_MS = 3_500;
+  private static readonly NATIVE_SUBORDERS_LIVE_CACHE_TTL_MS = 12_000;
+  private static readonly NATIVE_SUBORDERS_FILLED_CACHE_TTL_MS = 30_000;
   private static readonly TICKER_PRICE_CACHE_TTL_MS = 2_000;
   private static readonly ORDER_BOOK_CACHE_TTL_MS = 1_500;
 
@@ -4454,7 +4454,8 @@ export class OKXAdapter implements IExecutionAdapter {
     mode: 'pending' | 'history' = 'pending',
     isDemo?: boolean,
     includeAllDirections: boolean = false,
-    instId?: string
+    instId?: string,
+    options?: { forceRefresh?: boolean }
   ): Promise<any[]> {
     if (!this.hasCredentials()) {
       this.lastNativeGridError = 'Cheile API OKX nu sunt configurate.';
@@ -4490,15 +4491,17 @@ export class OKXAdapter implements IExecutionAdapter {
     const cacheKey = `${mode}|${envFlag}|${instId || 'ALL'}`;
     const now = Date.now();
 
-    const cachedAll = this.nativeGridListCache.get(allCacheKey);
-    if (cachedAll && now - cachedAll.at < ttlMs) {
-      this.lastNativeGridError = '';
-      return filterRows(cachedAll.rows);
-    }
-    const cachedExact = this.nativeGridListCache.get(cacheKey);
-    if (cachedExact && now - cachedExact.at < ttlMs) {
-      this.lastNativeGridError = '';
-      return filterRows(cachedExact.rows);
+    if (!options?.forceRefresh) {
+      const cachedAll = this.nativeGridListCache.get(allCacheKey);
+      if (cachedAll && now - cachedAll.at < ttlMs) {
+        this.lastNativeGridError = '';
+        return filterRows(cachedAll.rows);
+      }
+      const cachedExact = this.nativeGridListCache.get(cacheKey);
+      if (cachedExact && now - cachedExact.at < ttlMs) {
+        this.lastNativeGridError = '';
+        return filterRows(cachedExact.rows);
+      }
     }
 
     const inFlightKey = instId ? cacheKey : allCacheKey;
@@ -4833,6 +4836,9 @@ export class OKXAdapter implements IExecutionAdapter {
       );
       const item = Array.isArray(res?.data) ? res.data[0] : undefined;
       const ok = res?.code === '0' && (!item?.sCode || item.sCode === '0');
+      if (ok) {
+        this.invalidateNativeGridCaches(params.algoId);
+      }
       return {
         ok,
         code: item?.sCode || res?.code,
@@ -5258,6 +5264,9 @@ export class OKXAdapter implements IExecutionAdapter {
           raw: rawJson,
         }
       : null;
+    if (okxResponse?.code === '0') {
+      this.invalidateNativeGridCaches(okxResponse.algoId);
+    }
 
     // Immediate READ-ONLY verification on OKX regardless of success, rejection, or timeout
     let postCheckReadOnly: ControlledNativeGridExecuteResult['postCheckReadOnly'] = null;
