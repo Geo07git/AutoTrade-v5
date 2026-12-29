@@ -129,7 +129,7 @@ export default function App() {
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
     isFetchingLogsRef.current = true;
     try {
-      const res = await fetch('/api/bot/logs?limit=120', {
+      const res = await fetch('/api/bot/logs?limit=100', {
         signal: pollAbortRef.current?.signal,
       });
       const contentType = res.headers.get('content-type');
@@ -137,7 +137,7 @@ export default function App() {
         const data = await res.json();
         logsFailStreakRef.current = 0;
         if (Array.isArray(data)) {
-          setLogs(data.slice(0, 120));
+          setLogs(data.slice(0, 100));
         }
       }
     } catch (err: any) {

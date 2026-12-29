@@ -635,6 +635,7 @@ export class TradeBot {
 
     this.btcSignalMonitor = new BtcXPerpSignalMonitor(xPerpReadOnlyPort, {
       asset: 'BTC',
+      strictOnDemandScan: true,
       telegramPort: telegramService,
       trailingControlPort: xPerpTrailingControlPort,
       onAuditEvent: xPerpAuditHook,
@@ -643,6 +644,7 @@ export class TradeBot {
     });
     this.ethSignalMonitor = new BtcXPerpSignalMonitor(xPerpReadOnlyPort, {
       asset: 'ETH',
+      strictOnDemandScan: true,
       telegramPort: telegramService,
       trailingControlPort: xPerpTrailingControlPort,
       onAuditEvent: xPerpAuditHook,
@@ -651,6 +653,7 @@ export class TradeBot {
     });
     this.zecSignalMonitor = new BtcXPerpSignalMonitor(xPerpReadOnlyPort, {
       asset: 'ZEC',
+      strictOnDemandScan: true,
       telegramPort: telegramService,
       trailingControlPort: xPerpTrailingControlPort,
       onAuditEvent: xPerpAuditHook,
@@ -659,6 +662,7 @@ export class TradeBot {
     });
     this.topMoverSignalMonitor = new BtcXPerpSignalMonitor(xPerpReadOnlyPort, {
       asset: 'TOP_MOVER',
+      permanentAutoAnalysisIntervalSec: 180,
       telegramPort: telegramService,
       trailingControlPort: xPerpTrailingControlPort,
       onAuditEvent: xPerpAuditHook,
@@ -3211,8 +3215,7 @@ export class TradeBot {
       }
     }
 
-    // Run initial scan in background (which also triggers evaluateAutopilotLaunch and Native Grid scan)
-    this.triggerManualScan().catch(() => {});
+    // Universe & Native Grid opportunity scans are strictly on-demand (not run automatically on boot).
 
     // Resolve any grid intent left unknown by a previous crash or timeout BEFORE the desk
     // resumes opening anything. Reads only; never sends.
@@ -3650,6 +3653,10 @@ export class TradeBot {
       this.zecSignalMonitor.syncMonitoredBots(),
       this.topMoverSignalMonitor.syncMonitoredBots(),
     ]);
+  }
+
+  public getCachedUpDownMovementScanner(): UpDownScannerReport | null {
+    return this.upDownScanner.getCachedReport();
   }
 
   public async getUpDownMovementScanner(options?: {

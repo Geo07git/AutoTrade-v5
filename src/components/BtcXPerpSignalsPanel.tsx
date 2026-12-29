@@ -296,15 +296,17 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
     [selectedAsset, applyServerOverview]
   );
 
-  const fetchUpDownScanner = useCallback(async (forceRefresh = false) => {
+  const fetchUpDownScanner = useCallback(async (forceRefresh = false, cachedOnly = false) => {
     setUpDownLoading(true);
     setUpDownError(null);
     try {
-      const qs = forceRefresh ? '?refresh=1' : '';
+      const qs = forceRefresh ? '?refresh=1' : cachedOnly ? '?cachedOnly=1' : '';
       const res = await fetch(`/api/bot/btc-signals/updown-scanner${qs}`);
       const data = await res.json();
-      if (data?.success && data.report) {
-        setUpDownReport(data.report);
+      if (data?.success) {
+        if (data.report) {
+          setUpDownReport(data.report);
+        }
       } else {
         setUpDownError(data?.error || 'Eroare la scanarea UP/DOWN _UM_XPERP.');
       }
@@ -325,11 +327,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
 
   useEffect(() => {
     if (selectedAsset !== 'TOP_MOVER') return;
-    void fetchUpDownScanner(false);
-    const interval = setInterval(() => {
-      void fetchUpDownScanner(false);
-    }, 60_000);
-    return () => clearInterval(interval);
+    void fetchUpDownScanner(false, true);
   }, [selectedAsset, fetchUpDownScanner]);
 
   useEffect(() => {
@@ -2252,12 +2250,16 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
               <span className="font-mono text-[11px] text-emerald-300">
                 READ-ONLY · Fără execuție automată
               </span>
-              {upDownReport && (
+              {upDownReport ? (
                 <span className="font-mono text-[11px] text-zinc-400 tabular-nums">
                   · Grid valide {upDownReport.gridValidCount ?? upDownReport.gridCandidates?.length ?? 0}/
                   {upDownReport.scannedCount} · Eligibile {upDownReport.eligibleCount}/
-                  {upDownReport.scannedCount} (univers {upDownReport.universeCount}) · Refresh{' '}
-                  {upDownReport.refreshIntervalSec}s · {formatRoTime(upDownReport.generatedAt)}
+                  {upDownReport.scannedCount} (univers {upDownReport.universeCount}) · On-demand ·{' '}
+                  {formatRoTime(upDownReport.generatedAt)}
+                </span>
+              ) : (
+                <span className="font-mono text-[11px] text-zinc-500">
+                  · Strict on-demand (apasă „Rescanează 5h”)
                 </span>
               )}
             </div>

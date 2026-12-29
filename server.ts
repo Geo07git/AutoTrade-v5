@@ -723,8 +723,8 @@ async function startServer() {
   });
 
   app.get('/api/bot/logs', (req, res) => {
-    const rawLimit = req.query.limit !== undefined ? Number(req.query.limit) : 120;
-    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(Math.floor(rawLimit), 1000) : 120;
+    const rawLimit = req.query.limit !== undefined ? Number(req.query.limit) : 100;
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(Math.floor(rawLimit), 100) : 100;
     res.json(tradeBot.getAuditLogs().slice(0, limit));
   });
 
@@ -1972,8 +1972,11 @@ async function startServer() {
 
   app.get('/api/bot/btc-signals/updown-scanner', async (req, res) => {
     try {
+      const cachedOnly = req.query.cachedOnly === '1' || req.query.cachedOnly === 'true';
       const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
-      const report = await tradeBot.getUpDownMovementScanner({ forceRefresh });
+      const report = cachedOnly
+        ? tradeBot.getCachedUpDownMovementScanner()
+        : await tradeBot.getUpDownMovementScanner({ forceRefresh });
       const topMoverStatus = tradeBot.getBtcSignalsFullStatus('TOP_MOVER');
       res.json({
         success: true,

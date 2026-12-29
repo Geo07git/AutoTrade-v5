@@ -16,11 +16,9 @@ import { JsonStore } from '../../store';
 export const GRID_ARBITRAGE_MAX_EVENTS = 20_000;
 
 /**
- * The audit log is the second source of truth for a closed bot (`GRID_ARBITRAGE_PROFIT` lines,
- * stop reasons, create/stop events). It used to hold 500 lines — less than one day — so the
- * trail needed to reconstruct a deleted bot was gone before it was needed.
+ * Audit logs are kept strictly in memory as a 100-entry ring buffer (not persisted to disk).
  */
-export const GRID_AUDIT_MAX_EVENTS = 5_000;
+export const GRID_AUDIT_MAX_EVENTS = 100;
 
 /** A terminal snapshot of a bot, kept forever, independent of `grid_bots.json`. */
 export interface ArchivedGridBot extends GridBotInstance {
@@ -72,7 +70,7 @@ export class GridJournal {
   private botsArchiveStore: JsonStore<Record<string, ArchivedGridBot>>;
   private arbitragesStore: JsonStore<GridArbitrageEvent[]>;
   private ordersStore: JsonStore<OrderRecord[]>;
-  private auditStore: JsonStore<AuditLog[]>;
+  private auditLogs: AuditLog[] = [];
 
   constructor() {
     this.botsStore = new JsonStore<GridBotInstance[]>('grid_bots.json', []);
@@ -82,7 +80,6 @@ export class GridJournal {
     );
     this.arbitragesStore = new JsonStore<GridArbitrageEvent[]>('grid_arbitrages.json', []);
     this.ordersStore = new JsonStore<OrderRecord[]>('orders.json', []);
-    this.auditStore = new JsonStore<AuditLog[]>('audit.json', []);
   }
 
   public getBots(): GridBotInstance[] {
@@ -161,23 +158,23 @@ export class GridJournal {
   }
 
   public logAudit(type: AuditLogType, message: string, details?: any) {
-    const logs = this.auditStore.get();
-    logs.unshift({
+    this.auditLogs.unshift({
       id: `grid_log_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
       timestamp: Date.now(),
       type,
       message,
       details,
     });
-    if (logs.length > GRID_AUDIT_MAX_EVENTS) logs.length = GRID_AUDIT_MAX_EVENTS;
-    this.auditStore.save(logs);
+    if (this.auditLogs.length > GRID_AUDIT_MAX_EVENTS) {
+      this.auditLogs.length = GRID_AUDIT_MAX_EVENTS;
+    }
   }
 
   public getAuditLogs(): AuditLog[] {
-    return this.auditStore.get();
+    return this.auditLogs;
   }
 
   public clearAuditLogs() {
-    this.auditStore.save([]);
+    this.auditLogs = [];
   }
 }

@@ -159,10 +159,11 @@ test('the arbitrage cap covers 100+ bots, not one day of trading', () => {
   );
 });
 
-test('the audit cap is not a 500-line ring buffer', () => {
-  ok(
-    GRID_AUDIT_MAX_EVENTS > 500,
-    `the audit trail must outlive one day of trading (got ${GRID_AUDIT_MAX_EVENTS})`
+test('the audit cap is a 100-line in-memory ring buffer', () => {
+  eq(
+    GRID_AUDIT_MAX_EVENTS,
+    100,
+    `audit ring buffer must be capped at 100 entries (got ${GRID_AUDIT_MAX_EVENTS})`
   );
 });
 

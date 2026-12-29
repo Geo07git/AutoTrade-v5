@@ -2913,6 +2913,8 @@ export class BtcXPerpSignalMonitor {
     string,
     { fetchedAt: number; candles: Kline[] | null }
   > = new Map();
+  private readonly strictOnDemandScan: boolean;
+  private readonly permanentAutoAnalysisIntervalSec?: number;
 
   constructor(
     okxPort: BtcReadOnlyOkxPort,
@@ -2922,6 +2924,8 @@ export class BtcXPerpSignalMonitor {
       telegramPort?: BtcTelegramPort;
       trailingControlPort?: XPerpTrailingControlPort;
       postCloseVerifyDelayMs?: number;
+      strictOnDemandScan?: boolean;
+      permanentAutoAnalysisIntervalSec?: number;
       onAuditEvent?: (
         type: 'CONFIG_UPDATED' | 'GRID_RISK_TRIGGERED' | 'RISK_REJECTED' | 'SCAN_COMPLETED',
         message: string,
@@ -2949,6 +2953,14 @@ export class BtcXPerpSignalMonitor {
     this.okxPort = okxPort;
     this.telegramPort = options?.telegramPort || telegramService;
     this.trailingControlPort = options?.trailingControlPort;
+    this.strictOnDemandScan = Boolean(options?.strictOnDemandScan);
+    if (
+      typeof options?.permanentAutoAnalysisIntervalSec === 'number' &&
+      Number.isFinite(options.permanentAutoAnalysisIntervalSec) &&
+      options.permanentAutoAnalysisIntervalSec >= 30
+    ) {
+      this.permanentAutoAnalysisIntervalSec = Math.round(options.permanentAutoAnalysisIntervalSec);
+    }
     if (
       typeof options?.postCloseVerifyDelayMs === 'number' &&
       Number.isFinite(options.postCloseVerifyDelayMs) &&
@@ -2965,6 +2977,23 @@ export class BtcXPerpSignalMonitor {
     }
     this.stateFile = path.join(dataDir, this.assetSpec.stateFileName);
     this.state = this.loadState();
+    let policyAdjusted = false;
+    if (this.strictOnDemandScan && this.state.config.enabled) {
+      this.state.config.enabled = false;
+      policyAdjusted = true;
+    } else if (this.permanentAutoAnalysisIntervalSec !== undefined) {
+      if (
+        !this.state.config.enabled ||
+        this.state.config.analysisIntervalSec !== this.permanentAutoAnalysisIntervalSec
+      ) {
+        this.state.config.enabled = true;
+        this.state.config.analysisIntervalSec = this.permanentAutoAnalysisIntervalSec;
+        policyAdjusted = true;
+      }
+    }
+    if (policyAdjusted) {
+      this.saveState();
+    }
     const hasCustomBounds =
       this.state.config.preferredMinPx != null &&
       this.state.config.preferredMaxPx != null &&
@@ -3319,7 +3348,7 @@ export class BtcXPerpSignalMonitor {
 
   private async runStartupCycle(): Promise<void> {
     await this.syncMonitoredBots().catch(() => {});
-    if (this.state.config.enabled) {
+    if (!this.strictOnDemandScan && this.state.config.enabled) {
       await this.runMarketAnalysis('STARTUP').catch(() => {});
     }
   }
@@ -3327,18 +3356,24 @@ export class BtcXPerpSignalMonitor {
   private rescheduleLoops(): void {
     if (this.analysisTimer) clearInterval(this.analysisTimer);
     if (this.botMonitorTimer) clearInterval(this.botMonitorTimer);
+    this.analysisTimer = undefined;
 
     const botIntervalMs = Math.max(15, this.state.config.botMonitorIntervalSec || 30) * 1000;
     this.botMonitorTimer = setInterval(() => {
       void this.syncMonitoredBots().catch(() => {});
     }, botIntervalMs);
 
-    const analysisIntervalMs = Math.max(30, this.state.config.analysisIntervalSec || 120) * 1000;
-    this.analysisTimer = setInterval(() => {
-      if (this.state.config.enabled) {
-        void this.runMarketAnalysis('SCHEDULE').catch(() => {});
-      }
-    }, analysisIntervalMs);
+    if (!this.strictOnDemandScan) {
+      const intervalSec =
+        this.permanentAutoAnalysisIntervalSec ??
+        Math.max(30, this.state.config.analysisIntervalSec || 120);
+      const analysisIntervalMs = intervalSec * 1000;
+      this.analysisTimer = setInterval(() => {
+        if (this.state.config.enabled) {
+          void this.runMarketAnalysis('SCHEDULE').catch(() => {});
+        }
+      }, analysisIntervalMs);
+    }
 
     this.syncTrailingFastTimer();
   }
@@ -3991,7 +4026,14 @@ export class BtcXPerpSignalMonitor {
       5,
       Math.min(240, Math.round(Number(next.signalValidityMinutes) || 30))
     );
-    next.enabled = Boolean(next.enabled);
+    if (this.strictOnDemandScan) {
+      next.enabled = false;
+    } else if (this.permanentAutoAnalysisIntervalSec !== undefined) {
+      next.enabled = true;
+      next.analysisIntervalSec = this.permanentAutoAnalysisIntervalSec;
+    } else {
+      next.enabled = Boolean(next.enabled);
+    }
 
     this.state.config = next;
     let instrumentChanged = false;
@@ -5535,13 +5577,13 @@ export class BtcXPerpSignalMonitor {
       await this.maybeSendOpportunityTelegram(validRec, 'CAPITAL_RELEASED', false, true);
       return;
     }
-    if (this.state.config.enabled && !this.isAnalyzing) {
+    if (!this.strictOnDemandScan && this.state.config.enabled && !this.isAnalyzing) {
       await this.runMarketAnalysis('CAPITAL_RELEASED').catch(() => {});
     }
   }
 
   private scheduleRefreshIfMissingProposal(): void {
-    if (!this.isStarted || !this.state.config.enabled || this.isAnalyzing) return;
+    if (this.strictOnDemandScan || !this.isStarted || !this.state.config.enabled || this.isAnalyzing) return;
     if (this.hasActiveRunningBot()) return;
     if (!this.isRecommendationStillValid(this.state.activeRecommendation, this.state.currentPrice)) {
       void this.runMarketAnalysis('SCHEDULE').catch(() => {});
@@ -9668,6 +9710,18 @@ export class BtcXPerpSignalMonitor {
     )
       ? this.state.activeRecommendation
       : null;
+
+    if (this.strictOnDemandScan) {
+      if (
+        !hasRunningBot &&
+        hasFreeCapital &&
+        this.state.config.telegramPreferences.onNextRecommendation &&
+        validRec
+      ) {
+        await this.maybeSendOpportunityTelegram(validRec, 'BOT_CLOSED', false, true);
+      }
+      return;
+    }
 
     try {
       await this.runMarketAnalysis('BOT_CLOSED');
