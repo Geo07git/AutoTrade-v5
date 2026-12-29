@@ -1564,12 +1564,8 @@ export const BloombergTerminal: React.FC<BloombergTerminalProps> = ({
               type="button"
               onClick={() => setShowEquityDetails((prev) => !prev)}
               aria-expanded={showEquityDetails}
-              className={`w-full min-h-[42px] sm:min-h-[46px] bg-black border px-2 sm:px-3 py-1 rounded flex flex-col items-center justify-center text-center cursor-pointer transition-colors ${
-                showEquityDetails
-                  ? 'border-amber-400 bg-zinc-900/90'
-                  : rxFlash
-                  ? 'border-emerald-500/60 hover:border-amber-500/70'
-                  : 'border-zinc-800 hover:border-amber-500/60'
+              className={`w-full min-h-[42px] sm:min-h-[46px] bg-black border border-[#f4b70b] px-2 sm:px-3 py-1 rounded flex flex-col items-center justify-center text-center cursor-pointer transition-colors ${
+                showEquityDetails ? 'bg-zinc-900/90' : ''
               }`}
               title="Click pentru a extinde Equity, Disponibil, Blocat, Profit Realizat și PnL Net Cont"
             >

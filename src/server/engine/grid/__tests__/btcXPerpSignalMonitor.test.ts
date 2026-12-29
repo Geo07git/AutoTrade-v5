@@ -6812,6 +6812,204 @@ test('neutral bots without OKX TP skip reserve-TP amend & self-heal stale 55163 
   }
 });
 
+test('Scanner UP/DOWN switch clears stale preferred bounds & gridNum from prior Research selection', async () => {
+  const dir = makeTempDir();
+  try {
+    let activeInst = 'BTW-USD_UM_XPERP-311024';
+    const priceByInst: Record<string, number> = {
+      'BTW-USD_UM_XPERP-311024': 0.56,
+      'STRK-USD_UM_XPERP-311024': 0.0548,
+    };
+
+    const okxPort: BtcReadOnlyOkxPort = {
+      hasCredentials: () => true,
+      isCredentialsPermanentlyFailed: () => false,
+      resolveLiveInstrumentId: async () => activeInst,
+      getKlines: async (sym, interval) => {
+        const basePx = priceByInst[sym] ?? 0.56;
+        const count = interval === '15m' ? 120 : interval === '4H' ? 80 : 220;
+        const stepMs = interval === '15m' ? 900_000 : interval === '4H' ? 14_400_000 : 3_600_000;
+        const now = Date.now();
+        return Array.from({ length: count }, (_, idx) => {
+          const wave = Math.sin(idx / 4) * basePx * 0.015;
+          const close = Number((basePx + wave).toFixed(6));
+          return {
+            timestamp: now - (count - idx) * stepMs,
+            open: close,
+            high: Number((close * 1.008).toFixed(6)),
+            low: Number((close * 0.992).toFixed(6)),
+            close,
+            volume: 1000,
+          };
+        });
+      },
+      getTickerPrice: async (sym) => priceByInst[sym] ?? 0.56,
+      fetchMarketIntelligenceExtras: async () => ({
+        openInterestUSD: 50_000_000,
+        fundingRatePct: 0.01,
+        nextFundingRatePct: 0.01,
+        orderBookImbalance: 0,
+        orderBookDepthUSD: 500_000,
+        spreadBps: 2,
+      }),
+      getNativeContractGridBots: async () => [],
+      getNativeContractGridDetails: async () => null,
+      getOrderBook: async (sym) => {
+        const p = priceByInst[sym] ?? 0.56;
+        return {
+          bids: [[p * 0.999, 1000]],
+          asks: [[p * 1.001, 1000]],
+          ts: Date.now(),
+        };
+      },
+    };
+
+    const monitor = new BtcXPerpSignalMonitor(okxPort, {
+      asset: 'TOP_MOVER',
+      dataDir: dir,
+    });
+
+    // 1. User runs Research "Selectează & Analizează" on BTW with explicit 40% / 60 grids ($0.4512 - $0.6768)
+    monitor.updateConfig({
+      topMoverSelection: 'SCANNER',
+      selectedTopMoverInstId: 'BTW-USD_UM_XPERP-311024',
+      preferredGridNum: 60,
+      preferredMinPx: 0.4512,
+      preferredMaxPx: 0.6768,
+    });
+    const btwRec = await monitor.runMarketAnalysis('MANUAL', { skipTelegram: true });
+    eq(btwRec.instId, 'BTW-USD_UM_XPERP-311024', 'analyzes BTW first');
+    eq(btwRec.minPx, 0.4512, 'applies Research preferredMinPx on BTW');
+    eq(btwRec.maxPx, 0.6768, 'applies Research preferredMaxPx on BTW');
+    eq(btwRec.gridNum, 60, 'applies Research preferredGridNum on BTW');
+
+    // 2. User clicks STRK in Scanner UP/DOWN (omits preferredMinPx/MaxPx/GridNum)
+    activeInst = 'STRK-USD_UM_XPERP-311024';
+    const nextCfg = monitor.updateConfig({
+      topMoverSelection: 'SCANNER',
+      selectedTopMoverInstId: 'STRK-USD_UM_XPERP-311024',
+    });
+    eq(nextCfg.preferredMinPx, null, 'clears stale preferredMinPx when switching coin');
+    eq(nextCfg.preferredMaxPx, null, 'clears stale preferredMaxPx when switching coin');
+    eq(nextCfg.preferredGridNum, null, 'clears stale preferredGridNum when switching coin');
+    eq(
+      monitor.getFullStatus().activeRecommendation,
+      null,
+      'clears stale BTW activeRecommendation immediately upon switching to STRK'
+    );
+
+    const strkRec = await monitor.runMarketAnalysis('MANUAL', { skipTelegram: true });
+    eq(strkRec.instId, 'STRK-USD_UM_XPERP-311024', 'analyzes STRK');
+    ok(
+      strkRec.minPx < 0.0548 && strkRec.maxPx > 0.0548,
+      `STRK band ($${strkRec.minPx}-$${strkRec.maxPx}) brackets STRK current price $0.0548`
+    );
+    eq(strkRec.invalidatedAt, undefined, 'STRK recommendation is NOT falsely invalidated by stale BTW bounds');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('mergeRawAndDetails preserves OKX TP/SL fields & controlActiveBot clears conflicting triggerPx when amending ratios', async () => {
+  const dir = makeTempDir();
+  try {
+    const amendPayloads: any[] = [];
+    let currentPendingRow: any = {
+      algoId: '4214539138495999999',
+      instId: 'STRK-USD_UM_XPERP-311024',
+      direction: 'neutral',
+      state: 'running',
+      last: '0.0548',
+      minPx: '0.0480',
+      maxPx: '0.0620',
+      gridNum: '20',
+      lever: '10',
+      actualLever: '2.5',
+      investment: '40',
+      investmentCcy: 'USDC',
+      tpTriggerPx: '0.0650',
+      slTriggerPx: '0.0440',
+      totalPnl: '0.40',
+      gridProfit: '0.30',
+      floatProfit: '0.10',
+      fee: '0',
+      fundingFee: '0',
+      cTime: String(Date.now() - 300_000),
+      uTime: String(Date.now()),
+    };
+
+    const okxPort: BtcReadOnlyOkxPort = {
+      hasCredentials: () => true,
+      isCredentialsPermanentlyFailed: () => false,
+      resolveLiveInstrumentId: async () => 'STRK-USD_UM_XPERP-311024',
+      getKlines: async () => [],
+      getTickerPrice: async () => 0.0548,
+      fetchMarketIntelligenceExtras: async () => null,
+      // Simulate OKX orders-algo-details returning empty/0 strings while pending has tpTriggerPx/slTriggerPx
+      getNativeContractGridBots: async (mode) => (mode === 'pending' ? [currentPendingRow] : []),
+      getNativeContractGridDetails: async () => ({
+        ...currentPendingRow,
+        tpTriggerPx: '',
+        slTriggerPx: '0',
+        tpRatio: '',
+        slRatio: '',
+      }),
+      getNativeContractGridPositions: async () => [
+        { pos: '10', avgPx: '0.0548', notionalUsd: '10', posSide: 'long' },
+      ],
+      getOrderBook: async () => ({
+        bids: [[0.0547, 100]],
+        asks: [[0.0549, 100]],
+        ts: Date.now(),
+      }),
+    };
+
+    const monitor = new BtcXPerpSignalMonitor(okxPort, {
+      asset: 'TOP_MOVER',
+      dataDir: dir,
+      trailingControlPort: {
+        amendNativeContractGrid: async (p) => {
+          amendPayloads.push(p);
+          currentPendingRow = {
+            ...currentPendingRow,
+            tpTriggerPx: '',
+            slTriggerPx: '',
+            tpRatio: p.tpRatio ? String(p.tpRatio) : currentPendingRow.tpRatio,
+            slRatio: p.slRatio ? String(p.slRatio) : currentPendingRow.slRatio,
+          };
+          return true;
+        },
+        stopNativeContractGrid: async () => true,
+        closeNativeContractGridPosition: async () => true,
+      },
+    });
+
+    const synced = await monitor.syncMonitoredBots();
+    eq(synced.activeBots.length, 1, 'syncs bot');
+    eq(synced.activeBots[0].tpTriggerPx, 0.065, 'preserves tpTriggerPx from pending when details returns empty string');
+    eq(synced.activeBots[0].slTriggerPx, 0.044, 'preserves slTriggerPx from pending when details returns "0"');
+
+    const ctrl = await monitor.controlActiveBot({
+      algoId: '4214539138495999999',
+      action: 'amend_tp_sl',
+      tpMarginPct: 7,
+      slMarginPct: 4,
+    });
+    eq(ctrl.success, true, 'controlActiveBot amend_tp_sl succeeds');
+    eq(amendPayloads.length, 1, 'calls amendNativeContractGrid once');
+    eq(amendPayloads[0].tpRatio, 0.07, 'sends tpRatio=0.07');
+    eq(amendPayloads[0].slRatio, 0.04, 'sends slRatio=0.04');
+    eq(amendPayloads[0].tpTriggerPx, 0, 'clears mutually exclusive tpTriggerPx when setting tpRatio');
+    eq(amendPayloads[0].slTriggerPx, 0, 'clears mutually exclusive slTriggerPx when setting slRatio');
+
+    const afterAmend = monitor.getFullStatus().activeBots[0];
+    eq(afterAmend.tpMarginPct, 7, 'refreshes tpMarginPct to 7%');
+    eq(afterAmend.slMarginPct, 4, 'refreshes slMarginPct to 4%');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

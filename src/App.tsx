@@ -31,6 +31,12 @@ export default function App() {
   const [lastSyncAt, setLastSyncAt] = useState<number>(() => Date.now());
   const [pingMs, setPingMs] = useState<number>(12);
   const isFetchingStatusRef = useRef<boolean>(false);
+  const isFetchingLogsRef = useRef<boolean>(false);
+  const isFetchingOrdersRef = useRef<boolean>(false);
+  const statusFailStreakRef = useRef<number>(0);
+  const logsFailStreakRef = useRef<number>(0);
+  const ordersFailStreakRef = useRef<number>(0);
+  const pollAbortRef = useRef<AbortController | null>(null);
   const pollCounterRef = useRef<number>(0);
 
   // Auto-dismiss alert banners after 10 seconds
@@ -79,14 +85,18 @@ export default function App() {
 
   const fetchStatus = async () => {
     if (isFetchingStatusRef.current) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
     isFetchingStatusRef.current = true;
     const t0 = performance.now();
     try {
-      const res = await fetch('/api/bot/status');
+      const res = await fetch('/api/bot/status', {
+        signal: pollAbortRef.current?.signal,
+      });
       const contentType = res.headers.get('content-type');
       if (res.ok && contentType && contentType.includes('application/json')) {
         const data: any = await res.json();
         const elapsed = Math.max(1, Math.round(performance.now() - t0));
+        statusFailStreakRef.current = 0;
         setStatus(data);
         if (data.activeControlToken && typeof data.activeControlToken === 'string') {
           const currentSaved = localStorage.getItem('tb5_control_token');
@@ -102,44 +112,76 @@ export default function App() {
         setLastSyncAt(Date.now());
         setTickCount((c) => c + 1);
       }
-    } catch (err) {
-      console.warn('[Network] Transient error fetching status:', err);
+    } catch (err: any) {
+      if (err?.name === 'AbortError' || pollAbortRef.current?.signal.aborted) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      statusFailStreakRef.current += 1;
+      if (statusFailStreakRef.current >= 3) {
+        console.warn('[Network] Transient error fetching status:', err);
+      }
     } finally {
       isFetchingStatusRef.current = false;
     }
   };
 
   const fetchLogs = async () => {
+    if (isFetchingLogsRef.current) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    isFetchingLogsRef.current = true;
     try {
-      const res = await fetch('/api/bot/logs');
+      const res = await fetch('/api/bot/logs?limit=120', {
+        signal: pollAbortRef.current?.signal,
+      });
       const contentType = res.headers.get('content-type');
       if (res.ok && contentType && contentType.includes('application/json')) {
         const data = await res.json();
+        logsFailStreakRef.current = 0;
         if (Array.isArray(data)) {
           setLogs(data.slice(0, 120));
         }
       }
-    } catch (err) {
-      console.warn('[Network] Transient error fetching logs:', err);
+    } catch (err: any) {
+      if (err?.name === 'AbortError' || pollAbortRef.current?.signal.aborted) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      logsFailStreakRef.current += 1;
+      if (logsFailStreakRef.current >= 3) {
+        console.warn('[Network] Transient error fetching logs:', err);
+      }
+    } finally {
+      isFetchingLogsRef.current = false;
     }
   };
 
   const fetchOrders = async () => {
+    if (isFetchingOrdersRef.current) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    isFetchingOrdersRef.current = true;
     try {
-      const res = await fetch('/api/bot/orders');
+      const res = await fetch('/api/bot/orders', {
+        signal: pollAbortRef.current?.signal,
+      });
       const contentType = res.headers.get('content-type');
       if (res.ok && contentType && contentType.includes('application/json')) {
         const data = await res.json();
+        ordersFailStreakRef.current = 0;
         if (Array.isArray(data)) {
           setOrders(data.slice(0, 150));
         }
       }
-    } catch (err) {
-      console.warn('[Network] Transient error fetching orders:', err);
+    } catch (err: any) {
+      if (err?.name === 'AbortError' || pollAbortRef.current?.signal.aborted) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      ordersFailStreakRef.current += 1;
+      if (ordersFailStreakRef.current >= 3) {
+        console.warn('[Network] Transient error fetching orders:', err);
+      }
+    } finally {
+      isFetchingOrdersRef.current = false;
     }
   };
 
   useEffect(() => {
+    pollAbortRef.current = new AbortController();
     fetchStatus();
     fetchLogs();
 
@@ -176,6 +218,8 @@ export default function App() {
     document.addEventListener('visibilitychange', onVisChange);
 
     return () => {
+      pollAbortRef.current?.abort();
+      pollAbortRef.current = null;
       clearInterval(interval);
       if (worker) worker.terminate();
       document.removeEventListener('visibilitychange', onVisChange);

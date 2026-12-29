@@ -4305,8 +4305,15 @@ export class OKXAdapter implements IExecutionAdapter {
       );
     }
     const ok = res?.code === '0' && (!item?.sCode || item.sCode === '0');
-    if (ok) this.invalidateNativeGridCaches(params.algoId);
-    return ok;
+    if (!ok) {
+      const detail = item?.sMsg || res?.msg || 'Unknown error';
+      const codeTag = item?.sCode ? `sCode ${item.sCode}: ` : '';
+      throw new Error(
+        `OKX API Error [${res?.code ?? '?'}]: ${res?.msg || detail} (${codeTag}${detail})`
+      );
+    }
+    this.invalidateNativeGridCaches(params.algoId);
+    return true;
   }
 
   /**

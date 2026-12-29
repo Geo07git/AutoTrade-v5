@@ -723,7 +723,9 @@ async function startServer() {
   });
 
   app.get('/api/bot/logs', (req, res) => {
-    res.json(tradeBot.getAuditLogs());
+    const rawLimit = req.query.limit !== undefined ? Number(req.query.limit) : 120;
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(Math.floor(rawLimit), 1000) : 120;
+    res.json(tradeBot.getAuditLogs().slice(0, limit));
   });
 
   app.post('/api/bot/logs/clear', requireControlAuth, (req, res) => {

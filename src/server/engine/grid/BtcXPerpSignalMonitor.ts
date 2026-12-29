@@ -3446,6 +3446,14 @@ export class BtcXPerpSignalMonitor {
   ): void {
     const rec = this.state.activeRecommendation;
     if (!rec) return;
+    if (
+      this.assetSpec.asset === 'TOP_MOVER' &&
+      rec.instId &&
+      this.state.instId &&
+      rec.instId !== this.state.instId
+    ) {
+      return;
+    }
 
     const safePrice = Math.max(1e-12, rec.currentPrice);
     const pxDec = this.getPriceDecimals(safePrice);
@@ -3874,55 +3882,74 @@ export class BtcXPerpSignalMonitor {
   }
 
   public updateConfig(updates: Partial<BtcSignalsConfig>): BtcSignalsConfig {
+    const prevTopMoverSel = sanitizeTopMoverSelection(this.state.config.topMoverSelection);
+    const prevSelectedInst = sanitizeSelectedTopMoverInstId(this.state.config.selectedTopMoverInstId);
+    const prevInstId = this.state.instId;
+
+    const nextTopMoverSelection = (() => {
+      const requestedSel =
+        updates.topMoverSelection !== undefined
+          ? sanitizeTopMoverSelection(updates.topMoverSelection)
+          : prevTopMoverSel;
+      const requestedInst =
+        updates.selectedTopMoverInstId !== undefined
+          ? sanitizeSelectedTopMoverInstId(updates.selectedTopMoverInstId)
+          : prevSelectedInst;
+      if (updates.selectedTopMoverInstId !== undefined && requestedInst && updates.topMoverSelection === undefined) {
+        return 'SCANNER';
+      }
+      if (requestedSel === 'SCANNER' && !requestedInst) {
+        return 'PRIMARY';
+      }
+      return requestedSel;
+    })();
+
+    const nextSelectedTopMoverInstId = (() => {
+      const requestedSel =
+        updates.topMoverSelection !== undefined
+          ? sanitizeTopMoverSelection(updates.topMoverSelection)
+          : prevTopMoverSel;
+      if (updates.selectedTopMoverInstId !== undefined) {
+        return sanitizeSelectedTopMoverInstId(updates.selectedTopMoverInstId);
+      }
+      if (updates.topMoverSelection !== undefined && requestedSel !== 'SCANNER') {
+        return null;
+      }
+      return prevSelectedInst;
+    })();
+
+    const switchedTopMoverTarget =
+      this.assetSpec.asset === 'TOP_MOVER' &&
+      (nextTopMoverSelection !== prevTopMoverSel ||
+        nextSelectedTopMoverInstId !== prevSelectedInst);
+
     const next: BtcSignalsConfig = {
       ...this.state.config,
       ...updates,
       preferredGridNum:
         updates.preferredGridNum !== undefined
           ? sanitizePreferredGridNum(updates.preferredGridNum)
+          : switchedTopMoverTarget
+          ? null
           : sanitizePreferredGridNum(this.state.config.preferredGridNum),
       preferredMinPx:
         updates.preferredMinPx !== undefined
           ? (updates.preferredMinPx === null ? null : Number(updates.preferredMinPx))
+          : switchedTopMoverTarget
+          ? null
           : this.state.config.preferredMinPx,
       preferredMaxPx:
         updates.preferredMaxPx !== undefined
           ? (updates.preferredMaxPx === null ? null : Number(updates.preferredMaxPx))
+          : switchedTopMoverTarget
+          ? null
           : this.state.config.preferredMaxPx,
       preferredDirectionMode:
         updates.preferredDirectionMode !== undefined
           ? sanitizePreferredDirectionMode(updates.preferredDirectionMode)
           : sanitizePreferredDirectionMode(this.state.config.preferredDirectionMode),
-      topMoverSelection: (() => {
-        const requestedSel =
-          updates.topMoverSelection !== undefined
-            ? sanitizeTopMoverSelection(updates.topMoverSelection)
-            : sanitizeTopMoverSelection(this.state.config.topMoverSelection);
-        const requestedInst =
-          updates.selectedTopMoverInstId !== undefined
-            ? sanitizeSelectedTopMoverInstId(updates.selectedTopMoverInstId)
-            : sanitizeSelectedTopMoverInstId(this.state.config.selectedTopMoverInstId);
-        if (updates.selectedTopMoverInstId !== undefined && requestedInst && updates.topMoverSelection === undefined) {
-          return 'SCANNER';
-        }
-        if (requestedSel === 'SCANNER' && !requestedInst) {
-          return 'PRIMARY';
-        }
-        return requestedSel;
-      })(),
-      selectedTopMoverInstId: (() => {
-        const requestedSel =
-          updates.topMoverSelection !== undefined
-            ? sanitizeTopMoverSelection(updates.topMoverSelection)
-            : sanitizeTopMoverSelection(this.state.config.topMoverSelection);
-        if (updates.selectedTopMoverInstId !== undefined) {
-          return sanitizeSelectedTopMoverInstId(updates.selectedTopMoverInstId);
-        }
-        if (updates.topMoverSelection !== undefined && requestedSel !== 'SCANNER') {
-          return null;
-        }
-        return sanitizeSelectedTopMoverInstId(this.state.config.selectedTopMoverInstId);
-      })(),
+      topMoverSelection: nextTopMoverSelection,
+      selectedTopMoverInstId: nextSelectedTopMoverInstId,
       trackedAlgoIds:
         updates.trackedAlgoIds !== undefined
           ? sanitizeTrackedAlgoIds(updates.trackedAlgoIds)
@@ -3967,12 +3994,14 @@ export class BtcXPerpSignalMonitor {
     next.enabled = Boolean(next.enabled);
 
     this.state.config = next;
+    let instrumentChanged = false;
     if (this.assetSpec.asset === 'TOP_MOVER') {
       const targetMode = sanitizeTopMoverSelection(next.topMoverSelection);
       const scannerInstId = sanitizeSelectedTopMoverInstId(next.selectedTopMoverInstId);
       if (targetMode === 'SCANNER' && scannerInstId) {
         if (scannerInstId !== this.state.instId) {
           this.state.instId = scannerInstId;
+          instrumentChanged = true;
           this.state.dynamicPriceChange24hPct = null;
           this.state.currentPrice = 0;
           this.state.directionHysteresisState = undefined;
@@ -3992,15 +4021,25 @@ export class BtcXPerpSignalMonitor {
         const targetCandidate = selectTopMoverCandidate(this.state.topMoverCandidates, targetMode);
         if (targetCandidate && targetCandidate.instId !== this.state.instId) {
           this.state.instId = targetCandidate.instId;
+          instrumentChanged = true;
           this.state.dynamicPriceChange24hPct = targetCandidate.priceChange24hPct;
           if (targetCandidate.currentPrice > 0) {
             this.state.currentPrice = targetCandidate.currentPrice;
           }
           this.state.directionHysteresisState = undefined;
           this.state.marketRegimeState = undefined;
+          this.state.lastDispatchedSignalSignature = '';
+          this.state.lastDispatchedSignalId = '';
+          this.state.lastInvalidatedSignalId = '';
+          this.state.lastDispatchedBotType = undefined;
+          this.state.lastDispatchedDirection = undefined;
           this.okxPort.registerRpiSymbols?.([targetCandidate.instId]);
         }
       }
+    }
+    if (instrumentChanged || (switchedTopMoverTarget && this.state.instId !== prevInstId)) {
+      this.state.activeRecommendation = null;
+      this.state.lastRpiSnapshot = null;
     }
     if (
       (updates.preferredGridNum !== undefined ||
@@ -4008,7 +4047,8 @@ export class BtcXPerpSignalMonitor {
         updates.preferredMaxPx !== undefined ||
         updates.preferredDirectionMode !== undefined ||
         updates.rpi !== undefined) &&
-      this.state.activeRecommendation
+      this.state.activeRecommendation &&
+      (this.assetSpec.asset !== 'TOP_MOVER' || this.state.activeRecommendation.instId === this.state.instId)
     ) {
       this.reapplyConfigOverridesToActiveRecommendation(
         next.preferredGridNum ?? null,
@@ -4503,12 +4543,65 @@ export class BtcXPerpSignalMonitor {
     if (!details) return raw;
     if (!raw) return details;
     const merged: any = { ...raw, ...details };
-    for (const field of ['instId', 'last', 'curPx', 'markPx', 'idxPx'] as const) {
+    const zeroMeansEmptyFields = [
+      'instId',
+      'last',
+      'curPx',
+      'markPx',
+      'idxPx',
+      'tpRatio',
+      'slRatio',
+      'tpTriggerPx',
+      'slTriggerPx',
+      'stopType',
+      'liqPx',
+      'actualLever',
+      'investment',
+      'sz',
+    ] as const;
+    for (const field of zeroMeansEmptyFields) {
       const detVal = details[field];
       const rawVal = raw[field];
-      if ((detVal === undefined || detVal === null || detVal === '' || detVal === '0') && rawVal !== undefined && rawVal !== null && rawVal !== '') {
+      if (
+        (detVal === undefined || detVal === null || detVal === '' || detVal === '0') &&
+        rawVal !== undefined &&
+        rawVal !== null &&
+        rawVal !== '' &&
+        rawVal !== '0'
+      ) {
         merged[field] = rawVal;
       }
+    }
+    const emptyStrOnlyFields = [
+      'availEq',
+      'ordFrozen',
+      'profit',
+      'gridProfit',
+      'floatProfit',
+      'totalPnl',
+      'fee',
+      'fundingFee',
+      'pnlRatio',
+      'arbitrageNum',
+    ] as const;
+    for (const field of emptyStrOnlyFields) {
+      const detVal = details[field];
+      const rawVal = raw[field];
+      if (
+        (detVal === undefined || detVal === null || detVal === '') &&
+        rawVal !== undefined &&
+        rawVal !== null &&
+        rawVal !== ''
+      ) {
+        merged[field] = rawVal;
+      }
+    }
+    if (
+      (!Array.isArray(details.triggerParams) || details.triggerParams.length === 0) &&
+      Array.isArray(raw.triggerParams) &&
+      raw.triggerParams.length > 0
+    ) {
+      merged.triggerParams = raw.triggerParams;
     }
     return merged;
   }
@@ -4645,8 +4738,28 @@ export class BtcXPerpSignalMonitor {
     );
     const netRealizablePnlPct = parseFloat((totalPnlPct - exitCostBufferPct).toFixed(2));
 
-    const tpRatio = parseFloat(raw.tpRatio || '0') || undefined;
-    const slRatio = parseFloat(raw.slRatio || '0') || undefined;
+    let tpRatio = parseFloat(raw.tpRatio || '0') || undefined;
+    let slRatio = parseFloat(raw.slRatio || '0') || undefined;
+    let tpTriggerPx = parseFloat(raw.tpTriggerPx || '0') || undefined;
+    let slTriggerPx = parseFloat(raw.slTriggerPx || '0') || undefined;
+
+    if (Array.isArray(raw.triggerParams)) {
+      for (const tp of raw.triggerParams) {
+        if (!tp || typeof tp !== 'object') continue;
+        if (!tpRatio) tpRatio = parseFloat(tp.tpRatio || '0') || undefined;
+        if (!slRatio) slRatio = parseFloat(tp.slRatio || '0') || undefined;
+        if (!tpTriggerPx) tpTriggerPx = parseFloat(tp.tpTriggerPx || '0') || undefined;
+        if (!slTriggerPx) slTriggerPx = parseFloat(tp.slTriggerPx || '0') || undefined;
+        const action = String(tp.triggerAction || '').toLowerCase();
+        const strategy = String(tp.triggerStrategy || '').toLowerCase();
+        const trigPx = parseFloat(tp.triggerPx || '0') || undefined;
+        if (action === 'stop' && trigPx && trigPx > 0) {
+          if (strategy.includes('tp') && !tpTriggerPx) tpTriggerPx = trigPx;
+          if (strategy.includes('sl') && !slTriggerPx) slTriggerPx = trigPx;
+        }
+      }
+    }
+
     const tpMarginPct = tpRatio ? parseFloat((tpRatio * 100).toFixed(2)) : undefined;
     const slMarginPct = slRatio ? parseFloat((slRatio * 100).toFixed(2)) : undefined;
     const tpMarginUSD =
@@ -4657,9 +4770,6 @@ export class BtcXPerpSignalMonitor {
       slRatio && investedMarginUSD > 0
         ? parseFloat((investedMarginUSD * slRatio).toFixed(2))
         : undefined;
-
-    const tpTriggerPx = parseFloat(raw.tpTriggerPx || '0') || undefined;
-    const slTriggerPx = parseFloat(raw.slTriggerPx || '0') || undefined;
 
     const bandPositionPct =
       currentPx > 0 && maxPx > minPx
@@ -8461,13 +8571,25 @@ export class BtcXPerpSignalMonitor {
     const shortAsset = this.getShortAssetLabel(bot.instId);
 
     if (params.action === 'amend_tp_sl') {
-      const payload: { algoId: string; instId: string; tpRatio?: number; slRatio?: number; isDemo: boolean } = {
+      const isAutoLimitBot = bot.algoId.toLowerCase().startsWith('grid');
+      const payload: {
+        algoId: string;
+        instId: string;
+        tpRatio?: number;
+        slRatio?: number;
+        tpTriggerPx?: number;
+        slTriggerPx?: number;
+        isDemo: boolean;
+      } = {
         algoId: bot.algoId,
         instId: bot.instId,
         isDemo: false,
       };
       if (params.tpMarginPct !== undefined && Number.isFinite(params.tpMarginPct) && params.tpMarginPct > 0) {
         payload.tpRatio = Number((params.tpMarginPct / 100).toFixed(4));
+        if (!isAutoLimitBot && bot.tpTriggerPx && bot.tpTriggerPx > 0) {
+          payload.tpTriggerPx = 0;
+        }
       }
 
       let appliedMaxLossRiskPct: number | undefined;
@@ -8511,9 +8633,15 @@ export class BtcXPerpSignalMonitor {
           };
         }
         payload.slRatio = Number((riskRes.suggestedSlMarginPct / 100).toFixed(4));
+        if (!isAutoLimitBot && bot.slTriggerPx && bot.slTriggerPx > 0) {
+          payload.slTriggerPx = 0;
+        }
         appliedMaxLossRiskPct = maxLossPct;
       } else if (params.slMarginPct !== undefined && Number.isFinite(params.slMarginPct) && params.slMarginPct > 0) {
         payload.slRatio = Number((params.slMarginPct / 100).toFixed(4));
+        if (!isAutoLimitBot && bot.slTriggerPx && bot.slTriggerPx > 0) {
+          payload.slTriggerPx = 0;
+        }
       }
 
       if (payload.tpRatio === undefined && payload.slRatio === undefined) {

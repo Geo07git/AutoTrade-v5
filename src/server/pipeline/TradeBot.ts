@@ -597,7 +597,29 @@ export class TradeBot {
     };
 
     const xPerpTrailingControlPort: XPerpTrailingControlPort = {
-      amendNativeContractGrid: (p) => this.okxAdapter.amendNativeContractGrid(p),
+      amendNativeContractGrid: async (p) => {
+        if (String(p.algoId || '').toLowerCase().startsWith('grid')) {
+          const res = await this.amendNativeGridBot(p.algoId, {
+            takeProfitPct:
+              p.tpRatio !== undefined && Number.isFinite(p.tpRatio) && p.tpRatio > 0
+                ? Number((p.tpRatio * 100).toFixed(2))
+                : undefined,
+            stopLossPct:
+              p.slRatio !== undefined && Number.isFinite(p.slRatio) && p.slRatio > 0
+                ? Number((p.slRatio * 100).toFixed(2))
+                : undefined,
+            tpTriggerPx:
+              p.tpTriggerPx !== undefined && p.tpTriggerPx > 0 ? p.tpTriggerPx : undefined,
+            slTriggerPx:
+              p.slTriggerPx !== undefined && p.slTriggerPx > 0 ? p.slTriggerPx : undefined,
+          });
+          if (!res.success) {
+            throw new Error(res.error || 'Modificarea TP/SL pe botul AUTO-LIMIT a eșuat.');
+          }
+          return true;
+        }
+        return this.okxAdapter.amendNativeContractGrid(p);
+      },
       stopNativeContractGrid: (p) => this.okxAdapter.stopNativeContractGrid(p),
       closeNativeContractGridPosition: (p) => this.okxAdapter.closeNativeContractGridPosition(p),
       computeNativeContractGridMarginBalance: (p) =>
@@ -2029,6 +2051,18 @@ export class TradeBot {
         peakTotalPnlPct: match.peakTotalPnlPct || 0,
         arbitrageNum: match.completedArbitrages || 0,
         stopReason: match.stopReason || nb.stopReason,
+        takeProfitPct:
+          Number.isFinite(Number(match.config?.risk?.takeProfitPct)) &&
+          Number(match.config.risk.takeProfitPct) > 0
+            ? Number(match.config.risk.takeProfitPct)
+            : nb.takeProfitPct,
+        stopLossPct:
+          Number.isFinite(Number(match.config?.risk?.stopLossPct)) &&
+          Number(match.config.risk.stopLossPct) > 0
+            ? Number(match.config.risk.stopLossPct)
+            : nb.stopLossPct,
+        tpTriggerPx: match.config?.risk?.upperStopPrice ?? nb.tpTriggerPx,
+        slTriggerPx: match.config?.risk?.lowerStopPrice ?? nb.slTriggerPx,
       };
     });
   }
@@ -2036,6 +2070,18 @@ export class TradeBot {
   private buildRawOkxRowFromNativeBot(nb: OKXNativeGridBot) {
     const gridBot = this.gridEngine.getBot(nb.algoId);
     const feeUSD = gridBot ? -Math.abs(gridBot.totalFeesUSDT || 0) : 0;
+    const effTakeProfitPct =
+      Number.isFinite(Number(gridBot?.config?.risk?.takeProfitPct)) &&
+      Number(gridBot!.config.risk.takeProfitPct) > 0
+        ? Number(gridBot!.config.risk.takeProfitPct)
+        : nb.takeProfitPct;
+    const effStopLossPct =
+      Number.isFinite(Number(gridBot?.config?.risk?.stopLossPct)) &&
+      Number(gridBot!.config.risk.stopLossPct) > 0
+        ? Number(gridBot!.config.risk.stopLossPct)
+        : nb.stopLossPct;
+    const effTpTriggerPx = gridBot?.config?.risk?.upperStopPrice ?? nb.tpTriggerPx;
+    const effSlTriggerPx = gridBot?.config?.risk?.lowerStopPrice ?? nb.slTriggerPx;
     return {
       algoId: nb.algoId,
       instId: nb.instId,
@@ -2058,10 +2104,10 @@ export class TradeBot {
       floatProfit: String(nb.floatProfit || 0),
       totalPnl: String(nb.totalPnl || 0),
       arbitrageNum: String(nb.arbitrageNum || 0),
-      tpRatio: nb.takeProfitPct ? String(nb.takeProfitPct / 100) : '',
-      slRatio: nb.stopLossPct ? String(nb.stopLossPct / 100) : '',
-      tpTriggerPx: nb.tpTriggerPx ? String(nb.tpTriggerPx) : '',
-      slTriggerPx: nb.slTriggerPx ? String(nb.slTriggerPx) : '',
+      tpRatio: effTakeProfitPct ? String(effTakeProfitPct / 100) : '',
+      slRatio: effStopLossPct ? String(effStopLossPct / 100) : '',
+      tpTriggerPx: effTpTriggerPx ? String(effTpTriggerPx) : '',
+      slTriggerPx: effSlTriggerPx ? String(effSlTriggerPx) : '',
       stopType: nb.stopTypeOnRisk || '1',
       cTime: String(nb.cTime || Date.now()),
       uTime: String(nb.uTime || Date.now()),

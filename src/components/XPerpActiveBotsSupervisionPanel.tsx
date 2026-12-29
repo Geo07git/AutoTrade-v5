@@ -365,12 +365,12 @@ export const XPerpActiveBotsSupervisionPanel: React.FC<XPerpActiveBotsSupervisio
     options?: { forceStop?: boolean }
   ) => {
     const draft = botControlDrafts[bot.algoId];
-    const tpMarginPct = draft?.tpPct !== undefined ? Number(draft.tpPct) : bot.tpMarginPct;
+    const tpMarginPct = Number(draft?.tpPct ?? bot.tpMarginPct ?? 5);
     const slMode: 'risk' | 'manual' = draft?.slMode ?? 'risk';
     const maxLossMarginPct = Number(
       draft?.maxLossPct ?? String(bot.configuredMaxLossMarginPct ?? 5)
     );
-    const slMarginPct = draft?.slPct !== undefined ? Number(draft.slPct) : bot.slMarginPct;
+    const slMarginPct = Number(draft?.slPct ?? bot.slMarginPct ?? 2.5);
     const addMarginUSD = draft?.addMarginUsd !== undefined ? Number(draft.addMarginUsd) : 5;
 
     if (action === 'amend_tp_sl' && slMode === 'risk') {
@@ -395,8 +395,17 @@ export const XPerpActiveBotsSupervisionPanel: React.FC<XPerpActiveBotsSupervisio
           asset: bot.asset,
           algoId: bot.algoId,
           action,
-          tpMarginPct: action === 'amend_tp_sl' ? tpMarginPct : undefined,
-          slMarginPct: action === 'amend_tp_sl' && slMode === 'manual' ? slMarginPct : undefined,
+          tpMarginPct:
+            action === 'amend_tp_sl' && Number.isFinite(tpMarginPct) && tpMarginPct > 0
+              ? tpMarginPct
+              : undefined,
+          slMarginPct:
+            action === 'amend_tp_sl' &&
+            slMode === 'manual' &&
+            Number.isFinite(slMarginPct) &&
+            slMarginPct > 0
+              ? slMarginPct
+              : undefined,
           slFromRisk:
             action === 'amend_tp_sl' && slMode === 'risk'
               ? { maxLossMarginPct }
@@ -413,6 +422,14 @@ export const XPerpActiveBotsSupervisionPanel: React.FC<XPerpActiveBotsSupervisio
       }
       if (data?.success) {
         setStopPreviewState(null);
+        if (action === 'amend_tp_sl') {
+          setBotControlDrafts((prev) => {
+            if (!prev[bot.algoId]) return prev;
+            const copy = { ...prev };
+            delete copy[bot.algoId];
+            return copy;
+          });
+        }
         onNotify({ type: 'success', text: data.message || `Acțiune executată pe #${bot.algoId}.` });
         onMutated?.();
         onRefreshParent?.();
@@ -1191,13 +1208,29 @@ export const XPerpActiveBotsSupervisionPanel: React.FC<XPerpActiveBotsSupervisio
                       <span className="font-bold text-amber-300">
                         {bot.investedMarginUSD.toFixed(2)} {bot.investmentCcy || 'USDC'}
                       </span>
-                      <span>
+                      <span
+                        title={`TP: ${
+                          bot.tpMarginPct !== undefined ? `+${bot.tpMarginPct}%` : '—'
+                        }${bot.tpTriggerPx ? ` ($${formatPlainNumber(bot.tpTriggerPx, botPriceDecimals)})` : ''} · SL: ${
+                          bot.slMarginPct !== undefined ? `-${bot.slMarginPct}%` : '—'
+                        }${bot.slTriggerPx ? ` ($${formatPlainNumber(bot.slTriggerPx, botPriceDecimals)})` : ''}`}
+                      >
                         <span className="text-emerald-400">
-                          TP {bot.tpMarginPct !== undefined ? `${bot.tpMarginPct}%` : '—'}
+                          TP{' '}
+                          {bot.tpMarginPct !== undefined
+                            ? `${bot.tpMarginPct}%`
+                            : bot.tpTriggerPx !== undefined && bot.tpTriggerPx > 0
+                            ? `$${formatPlainNumber(bot.tpTriggerPx, botPriceDecimals)}`
+                            : '—'}
                         </span>
                         <span className="text-zinc-600 mx-1">/</span>
                         <span className="text-rose-400">
-                          SL {bot.slMarginPct !== undefined ? `${bot.slMarginPct}%` : '—'}
+                          SL{' '}
+                          {bot.slMarginPct !== undefined
+                            ? `${bot.slMarginPct}%`
+                            : bot.slTriggerPx !== undefined && bot.slTriggerPx > 0
+                            ? `$${formatPlainNumber(bot.slTriggerPx, botPriceDecimals)}`
+                            : '—'}
                         </span>
                       </span>
                     </div>

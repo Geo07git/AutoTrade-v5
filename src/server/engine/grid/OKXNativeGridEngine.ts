@@ -1722,6 +1722,25 @@ export class OKXNativeGridEngine {
             parseInt(remote.arbitrageNum || String(bot.arbitrageNum), 10) || bot.arbitrageNum;
           const remPx = parseFloat(remote.last || remote.curPx || '0') || 0;
           if (remPx > 0) bot.currentPx = remPx;
+          const remTpPx = parseFloat(remote.tpTriggerPx || '0') || 0;
+          const remSlPx = parseFloat(remote.slTriggerPx || '0') || 0;
+          const remTpRatio = parseFloat(remote.tpRatio || '0') || 0;
+          const remSlRatio = parseFloat(remote.slRatio || '0') || 0;
+          if (remTpPx > 0) bot.tpTriggerPx = remTpPx;
+          else if (remTpRatio > 0) bot.tpTriggerPx = undefined;
+          if (remSlPx > 0) bot.slTriggerPx = remSlPx;
+          else if (remSlRatio > 0) bot.slTriggerPx = undefined;
+          if (remTpRatio > 0) {
+            bot.tpRatio = remTpRatio;
+            bot.takeProfitPct = parseFloat((remTpRatio * 100).toFixed(2));
+          }
+          if (remSlRatio > 0) {
+            bot.slRatio = remSlRatio;
+            bot.stopLossPct = parseFloat((remSlRatio * 100).toFixed(2));
+          }
+          if (remote.stopType === '1' || remote.stopType === '2') {
+            bot.stopTypeOnRisk = remote.stopType;
+          }
           bot.uTime = Date.now();
           changed = true;
         } else {

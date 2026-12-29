@@ -791,6 +791,9 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
         {
           topMoverSelection: 'SCANNER',
           selectedTopMoverInstId: item.instId,
+          preferredGridNum: null,
+          preferredMinPx: null,
+          preferredMaxPx: null,
         },
         'TOP_MOVER'
       );
@@ -823,6 +826,9 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
             {
               topMoverSelection: 'SCANNER',
               selectedTopMoverInstId: item.instId,
+              preferredGridNum: null,
+              preferredMinPx: null,
+              preferredMaxPx: null,
             },
             'TOP_MOVER'
           );
@@ -2150,7 +2156,13 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                               ],
                               confirmLabel: `Activează ${cand.baseSymbol}`,
                               tone: 'warning',
-                              patch: { topMoverSelection: mode },
+                              patch: {
+                                topMoverSelection: mode,
+                                selectedTopMoverInstId: null,
+                                preferredGridNum: null,
+                                preferredMinPx: null,
+                                preferredMaxPx: null,
+                              },
                             });
                           }}
                           title={`${roleTitle}: ${cand.instId} · $${cand.currentPrice.toFixed(candDec)} · Vol 24h $${Math.round(cand.turnover24hUSDT).toLocaleString()}`}
