@@ -12,9 +12,11 @@ import {
   XPerpCemQualityBucket,
   XPerpCemQualitySummary,
   XPerpCemRecommendation,
+  XPerpClosedBotCalibrationSummary,
   XPerpCorrelationPair,
   XPerpDirectionalFadeCalculation,
   XPerpDirectionalGridCalculation,
+  XPerpDynamicTpSlPlan,
   XPerpMarketRegime,
   XPerpMarketRegimeAssessment,
   XPerpPortfolioRiskSnapshot,
@@ -36,6 +38,7 @@ import {
 } from '../../../shared/xPerpFormat';
 import { wilderAdx } from './gridRegime';
 import { evaluateCemRetrospectiveQuality } from './CapitalEfficiencyMonitor';
+import { computeInventoryRisk } from './gridRiskGeometry';
 
 export interface MarketRegimeHysteresisState {
   regime: XPerpMarketRegime;
@@ -587,6 +590,7 @@ export function computePreTradeUnitEconomics(params: {
   spreadBps: number;
   fundingRate8hPct: number;
   botType: XPerpBotTypeRecommendation;
+  targetTpMarginPct?: number;
 }): XPerpPreTradeUnitEconomics {
   const {
     currentPrice,
@@ -599,6 +603,7 @@ export function computePreTradeUnitEconomics(params: {
     spreadBps,
     fundingRate8hPct,
     botType,
+    targetTpMarginPct = 5,
   } = params;
 
   const safePx = Math.max(1e-12, currentPrice);
@@ -615,7 +620,8 @@ export function computePreTradeUnitEconomics(params: {
   const orderNotionalUSD = (safeMargin * safeLev) / safeGrids;
   const netCapturePerCycleUSD = round4(orderNotionalUSD * (netCapturePerCyclePct / 100));
 
-  const targetTpUSD = safeMargin * 0.05;
+  const safeTargetTpFrac = Math.max(0.01, (Number(targetTpMarginPct) || 5) / 100);
+  const targetTpUSD = safeMargin * safeTargetTpFrac;
   const breakEvenCyclesForTp5 =
     netCapturePerCycleUSD > 0 ? Math.ceil(targetTpUSD / netCapturePerCycleUSD) : null;
 
@@ -1005,7 +1011,7 @@ export function computeDirectionalGridModel(params: {
     netRiskRewardRatio,
     cyclesForTp5,
     trailingTpSeparateNote:
-      'Trailing TP este gestionat separat de TB5 (protecție dinamică la +5% net și retragere configurabilă).',
+      `Trailing TP este gestionat separat de TB5 (activare dinamică la +${round2(safeTpPct)}% net și retragere configurabilă).`,
     fade,
   };
 }
@@ -1741,5 +1747,484 @@ export function computeAttributionSummary(
     insights,
     postMortemStats,
     cemQualityStats,
+  };
+}
+
+function percentileSorted(sorted: number[], p: number): number | null {
+  if (!sorted.length) return null;
+  if (sorted.length === 1) return sorted[0];
+  const idx = Math.max(0, Math.min(sorted.length - 1, p * (sorted.length - 1)));
+  const lo = Math.floor(idx);
+  const hi = Math.ceil(idx);
+  if (lo === hi) return sorted[lo];
+  const frac = idx - lo;
+  return sorted[lo] * (1 - frac) + sorted[hi] * frac;
+}
+
+const roundHalfPct = (v: number): number => parseFloat((Math.round(v * 2) / 2).toFixed(1));
+const ceilHalfPct = (v: number): number => parseFloat((Math.ceil(v * 2) / 2).toFixed(1));
+
+export function summarizeClosedBotsForTpSlCalibration(params: {
+  records?: XPerpAttributionRecord[] | null;
+  botType: XPerpBotTypeRecommendation;
+  asset?: XPerpAssetKey;
+  minSampleRequired?: number;
+}): XPerpClosedBotCalibrationSummary {
+  const { records, botType, asset, minSampleRequired = 5 } = params;
+  const targetDir =
+    botType === 'Long Grid' ? 'long' : botType === 'Short Grid' ? 'short' : 'neutral';
+
+  const validRecords = Array.isArray(records)
+    ? records.filter((r) => r && Number.isFinite(r.investedMarginUSD) && r.investedMarginUSD > 0)
+    : [];
+  const totalClosedCount = validRecords.length;
+
+  const sameAssetAndDir = asset
+    ? validRecords.filter((r) => r.asset === asset && r.direction === targetDir)
+    : [];
+  const sameDirAll = validRecords.filter((r) => r.direction === targetDir);
+
+  let cohort = sameDirAll;
+  let scopeLabel = `Toate ${botType}`;
+  if (asset && sameAssetAndDir.length >= minSampleRequired) {
+    cohort = sameAssetAndDir;
+    scopeLabel = `${asset} · ${botType}`;
+  }
+
+  const matchingClosedCount = cohort.length;
+  if (matchingClosedCount < minSampleRequired) {
+    return {
+      status: 'INSUFFICIENT_HISTORY',
+      scopeLabel,
+      matchingClosedCount,
+      totalClosedCount,
+      minSampleRequired,
+      slExitCount: 0,
+      slExitedEarlyCount: 0,
+      slEarlyExitRatePct: null,
+      tpOrTrailingWinCount: 0,
+      winRatePct: null,
+      medianWinnerPnlPct: null,
+      p75WinnerPnlPct: null,
+      medianLoserPnlPct: null,
+      slBufferAdjustmentPct: 0,
+      tpTargetAdjustmentPct: 0,
+      note:
+        totalClosedCount === 0
+          ? `Fără boți închiși arhivați (${matchingClosedCount}/${minSampleRequired} pt. ${botType}) — calcul exclusiv Geometrie + ATR.`
+          : `Istoric insuficient pt. ${botType} (${matchingClosedCount}/${minSampleRequired} boți închiși din ${totalClosedCount} total) — calcul exclusiv Geometrie + ATR.`,
+    };
+  }
+
+  const winners = cohort
+    .filter((r) => r.totalPnlUSD > 0 && Number.isFinite(r.totalPnlPct))
+    .map((r) => r.totalPnlPct)
+    .sort((a, b) => a - b);
+  const losers = cohort
+    .filter((r) => r.totalPnlUSD < 0 && Number.isFinite(r.totalPnlPct))
+    .map((r) => r.totalPnlPct)
+    .sort((a, b) => a - b);
+
+  const tpOrTrailingWinCount = winners.length;
+  const winRatePct = round2((tpOrTrailingWinCount / matchingClosedCount) * 100);
+  const medianWinnerPnlPct =
+    winners.length > 0 ? round2(percentileSorted(winners, 0.5)!) : null;
+  const p75WinnerPnlPct =
+    winners.length > 0 ? round2(percentileSorted(winners, 0.75)!) : null;
+  const medianLoserPnlPct =
+    losers.length > 0 ? round2(percentileSorted(losers, 0.5)!) : null;
+
+  const slRecords = cohort.filter((r) => {
+    if (r.postMortem?.exitType === 'SL') return true;
+    const lbl = String(r.closeReasonLabel || '').toLowerCase();
+    return lbl.includes('stop loss') || lbl.includes('sl') || lbl.includes('protective_sl');
+  });
+  const slExitCount = slRecords.length;
+  let slEvaluatedCount = 0;
+  let slExitedEarlyCount = 0;
+  for (const r of slRecords) {
+    const verdict = r.postMortem?.eval1hVerdict || r.postMortem?.eval15mVerdict;
+    if (verdict) {
+      slEvaluatedCount += 1;
+      if (verdict === 'EXITED_EARLY') {
+        slExitedEarlyCount += 1;
+      }
+    }
+  }
+  const slEarlyExitRatePct =
+    slEvaluatedCount >= 2 ? round2((slExitedEarlyCount / slEvaluatedCount) * 100) : null;
+
+  // Guardrailed empirical SL buffer adjustment (-1.5% .. +2.0%)
+  let slBufferAdjustmentPct = 0;
+  if (slEarlyExitRatePct !== null && slEarlyExitRatePct >= 70) {
+    slBufferAdjustmentPct = 1.5;
+  } else if (slEarlyExitRatePct !== null && slEarlyExitRatePct >= 50) {
+    slBufferAdjustmentPct = 1.0;
+  } else if (
+    slExitCount >= 2 &&
+    medianLoserPnlPct !== null &&
+    medianLoserPnlPct < -9.5 &&
+    (slEarlyExitRatePct === null || slEarlyExitRatePct < 25)
+  ) {
+    slBufferAdjustmentPct = -0.5;
+  }
+
+  // Guardrailed empirical TP adjustment (-1.0% .. +2.0%)
+  let tpTargetAdjustmentPct = 0;
+  if (winners.length >= 3 && medianWinnerPnlPct !== null && p75WinnerPnlPct !== null) {
+    if (medianWinnerPnlPct >= 7.5 && winRatePct >= 55) {
+      tpTargetAdjustmentPct = 1.5;
+    } else if (medianWinnerPnlPct >= 6.0 && winRatePct >= 50) {
+      tpTargetAdjustmentPct = 0.5;
+    } else if (medianWinnerPnlPct <= 4.2 && winRatePct >= 55) {
+      tpTargetAdjustmentPct = -0.5;
+    }
+  }
+
+  const parts: string[] = [
+    `${matchingClosedCount} boți închiși (${scopeLabel})`,
+    `Win ${winRatePct}%`,
+  ];
+  if (medianWinnerPnlPct !== null) {
+    parts.push(`median câștig +${medianWinnerPnlPct}%`);
+  }
+  if (slEarlyExitRatePct !== null) {
+    parts.push(`SL prematur ${slEarlyExitRatePct.toFixed(0)}% (${slExitedEarlyCount}/${slEvaluatedCount})`);
+  }
+  if (slBufferAdjustmentPct !== 0 || tpTargetAdjustmentPct !== 0) {
+    parts.push(
+      `ajustare SL ${slBufferAdjustmentPct >= 0 ? '+' : ''}${slBufferAdjustmentPct}pp / TP ${tpTargetAdjustmentPct >= 0 ? '+' : ''}${tpTargetAdjustmentPct}pp`
+    );
+  }
+
+  return {
+    status: 'ACTIVE',
+    scopeLabel,
+    matchingClosedCount,
+    totalClosedCount,
+    minSampleRequired,
+    slExitCount,
+    slExitedEarlyCount,
+    slEarlyExitRatePct,
+    tpOrTrailingWinCount,
+    winRatePct,
+    medianWinnerPnlPct,
+    p75WinnerPnlPct,
+    medianLoserPnlPct,
+    slBufferAdjustmentPct,
+    tpTargetAdjustmentPct,
+    note: parts.join(' · '),
+  };
+}
+
+/**
+ * Pure dynamic TP / SL recommendation engine combining:
+ * 1) Exact grid inventory risk at band boundaries (`computeInventoryRisk`) + ATR noise floor
+ * 2) Dynamic TP coupled to SL & Net R:R after fees/funding/slippage (`>= 0.90:1` target)
+ * 3) Empirical calibration from archived closed bots (`N >= 5`)
+ *
+ * Respects ANY user-configured or live-typed `marginUSD` & `leverage` (zero hardcoded 64@5x).
+ */
+export function computeDynamicTpSlPlan(params: {
+  asset: XPerpAssetKey;
+  botType: XPerpBotTypeRecommendation;
+  direction: BtcGridDirection;
+  currentPrice: number;
+  minPx: number;
+  maxPx: number;
+  gridNum: number;
+  gridStepUSD?: number;
+  marginUSD: number;
+  leverage: number;
+  volLeverageCap?: number;
+  sizingSource?: 'USER_CONFIG' | 'USER_INPUT' | 'OPTIM_PRESET';
+  openPositionOnCreation: boolean;
+  atr1hPct: number;
+  atr15mPct: number;
+  makerFeeRate?: number;
+  takerFeeRate?: number;
+  spreadBps?: number;
+  fundingRate8hPct?: number;
+  trailingPullbackPp?: number;
+  calibration?: XPerpClosedBotCalibrationSummary;
+  closedRecords?: XPerpAttributionRecord[];
+  minPerGridNotionalUSD?: number;
+}): XPerpDynamicTpSlPlan {
+  const {
+    asset,
+    botType,
+    currentPrice,
+    minPx,
+    maxPx,
+    gridNum,
+    marginUSD,
+    leverage,
+    volLeverageCap,
+    sizingSource = 'USER_CONFIG',
+    openPositionOnCreation,
+    atr1hPct,
+    atr15mPct,
+    makerFeeRate = 0.0002,
+    takerFeeRate = 0.0005,
+    spreadBps = 1.5,
+    fundingRate8hPct = 0,
+    trailingPullbackPp = 1.0,
+    minPerGridNotionalUSD = 5.5,
+  } = params;
+
+  const safePx = Math.max(1e-12, currentPrice);
+  const safeGrids = Math.max(2, Math.round(gridNum || 10));
+  const safeMargin = Math.max(5, Number(marginUSD) || 25);
+  const safeLev = Math.max(1, Math.min(20, Math.round(Number(leverage) || 3)));
+  const allocatedNotionalUSD = safeMargin * safeLev;
+  const safeMinPerGrid = Math.max(5.0, minPerGridNotionalUSD);
+  const maxAffordableGridsAtSizing = Math.max(2, Math.floor(allocatedNotionalUSD / safeMinPerGrid));
+  const gridStepUSD =
+    params.gridStepUSD && params.gridStepUSD > 0
+      ? params.gridStepUSD
+      : Math.max(1e-12, (maxPx - minPx) / safeGrids);
+
+  const volLevCap =
+    typeof volLeverageCap === 'number' && Number.isFinite(volLeverageCap)
+      ? Math.max(1, Math.min(20, Math.round(volLeverageCap)))
+      : 20;
+  const volLeverageCapApplied = safeLev > volLevCap;
+
+  const calibration =
+    params.calibration ??
+    summarizeClosedBotsForTpSlCalibration({
+      records: params.closedRecords,
+      botType,
+      asset,
+    });
+
+  // Initial exposure estimate when "Open Position on Creation" is enabled
+  const initialInventoryUSD = openPositionOnCreation ? allocatedNotionalUSD * 0.4 : 0;
+  const initialAvgPx = openPositionOnCreation ? safePx : 0;
+
+  const downWing = computeInventoryRisk({
+    direction: 'long',
+    currentPx: safePx,
+    minPx,
+    maxPx,
+    gridNum: safeGrids,
+    marginUSD: safeMargin,
+    lever: safeLev,
+    existingInventoryUSD:
+      botType === 'Long Grid' || (botType === 'Neutral Grid' && openPositionOnCreation)
+        ? initialInventoryUSD
+        : 0,
+    existingAvgPx: initialAvgPx,
+    makerFeeRate,
+    takerFeeRate,
+  });
+
+  const upWing = computeInventoryRisk({
+    direction: 'short',
+    currentPx: safePx,
+    minPx,
+    maxPx,
+    gridNum: safeGrids,
+    marginUSD: safeMargin,
+    lever: safeLev,
+    existingInventoryUSD:
+      botType === 'Short Grid' || (botType === 'Neutral Grid' && openPositionOnCreation)
+        ? initialInventoryUSD
+        : 0,
+    existingAvgPx: initialAvgPx,
+    makerFeeRate,
+    takerFeeRate,
+  });
+
+  const bandEdgeLossAtMinPct =
+    botType === 'Short Grid'
+      ? 0
+      : round2(Math.max(0, downWing.ok ? downWing.lossAtBandEdgePctOfMargin : 0));
+  const bandEdgeLossAtMaxPct =
+    botType === 'Long Grid'
+      ? 0
+      : round2(Math.max(0, upWing.ok ? upWing.lossAtBandEdgePctOfMargin : 0));
+
+  const worstBandEdgeDirection: 'MIN' | 'MAX' =
+    bandEdgeLossAtMinPct >= bandEdgeLossAtMaxPct ? 'MIN' : 'MAX';
+  const worstBandEdgeLossPct = round2(Math.max(bandEdgeLossAtMinPct, bandEdgeLossAtMaxPct));
+
+  // ATR noise floor: must survive normal 15m wiggle (~1.2x ATR15m * lev) and 0.75x 1H ATR * lev
+  const safeAtr1h = Math.max(0, Number(atr1hPct) || 0);
+  const safeAtr15m = Math.max(0, Number(atr15mPct) || safeAtr1h * 0.45);
+  const rawAtrFloor = Math.max(2.5, safeAtr15m * safeLev * 1.2, safeAtr1h * safeLev * 0.75);
+  const atrSlFloorPct = ceilHalfPct(Math.min(18.0, rawAtrFloor));
+  const atrSlTriggerMovePct = round2(atrSlFloorPct / safeLev);
+
+  // Layer 1 + Layer 3 SL: respect exact band edge geometry (with tiny 5% cushion so SL sits just outside last grid)
+  // and never drop below 15m ATR noise floor; apply empirical closed-bot calibration if active.
+  const geometrySlTarget = worstBandEdgeLossPct > 0 ? ceilHalfPct(worstBandEdgeLossPct * 1.04) : atrSlFloorPct;
+  const baseSlPct = Math.max(atrSlFloorPct, geometrySlTarget);
+  const calSlAdj = calibration.status === 'ACTIVE' ? calibration.slBufferAdjustmentPct : 0;
+  const recommendedSlPct = Math.max(2.5, Math.min(18.0, roundHalfPct(baseSlPct + calSlAdj)));
+
+  // Re-evaluate inventory risk at the actual recommended SL% for exact trigger price & before-band check
+  const riskDir =
+    botType === 'Long Grid' ? 'long' : botType === 'Short Grid' ? 'short' : 'neutral';
+  const riskAtSl = computeInventoryRisk({
+    direction: riskDir,
+    currentPx: safePx,
+    minPx,
+    maxPx,
+    gridNum: safeGrids,
+    marginUSD: safeMargin,
+    lever: safeLev,
+    existingInventoryUSD: openPositionOnCreation ? initialInventoryUSD : 0,
+    existingAvgPx: initialAvgPx,
+    maxLossMarginPct: recommendedSlPct,
+    makerFeeRate,
+    takerFeeRate,
+  });
+
+  const pxDec = computeAdaptivePriceDecimals(safePx, asset);
+  const slBeforeBand = riskAtSl.ok
+    ? riskAtSl.slBeforeBand
+    : worstBandEdgeLossPct > recommendedSlPct;
+  const slDistPricePct = riskAtSl.ok
+    ? round2(riskAtSl.slDistPricePct)
+    : round2(recommendedSlPct / safeLev);
+  const slTriggerPxApprox = riskAtSl.ok
+    ? parseFloat(riskAtSl.slPxFromRisk.toFixed(pxDec))
+    : parseFloat(
+        (
+          safePx *
+          (1 + (worstBandEdgeDirection === 'MAX' ? 1 : -1) * (slDistPricePct / 100))
+        ).toFixed(pxDec)
+      );
+
+  // Layer 2 — Dynamic TP coupled to SL & Net R:R after realistic fees/funding/slippage
+  const effectiveExposureRatio =
+    botType === 'Neutral Grid' ? 0.5 : openPositionOnCreation ? 0.85 : 0.68;
+  const effectiveExposureUSD = allocatedNotionalUSD * effectiveExposureRatio;
+  const spreadFrac = Math.max(0, spreadBps) / 10_000;
+
+  // Cycle capture feasibility under user's chosen margin * leverage
+  const effectiveGridsForCycles = Math.min(safeGrids, maxAffordableGridsAtSizing);
+  const effectiveStepPct =
+    effectiveGridsForCycles < safeGrids && safePx > 0
+      ? (((maxPx - minPx) / effectiveGridsForCycles) / safePx) * 100
+      : (gridStepUSD / safePx) * 100;
+  const netCyclePct = Math.max(0.005, effectiveStepPct - makerFeeRate * 200);
+  const effectiveOrderNotionalUSD = allocatedNotionalUSD / Math.max(2, effectiveGridsForCycles);
+  const netCycleUSD = effectiveOrderNotionalUSD * (netCyclePct / 100);
+
+  const dirSign = botType === 'Long Grid' ? 1 : botType === 'Short Grid' ? -1 : 0;
+  const estFundingCostUSD =
+    dirSign === 0
+      ? Math.abs(effectiveExposureUSD * (fundingRate8hPct / 100) * 0.75)
+      : dirSign * effectiveExposureUSD * (fundingRate8hPct / 100);
+  const closeTakerFeeUSD = effectiveExposureUSD * takerFeeRate;
+  const estSlippageUSD = effectiveExposureUSD * (spreadFrac * 0.5 + 0.0002);
+  const exitFrictionAtSlUSD = effectiveExposureUSD * (takerFeeRate + spreadFrac * 0.5 + 0.0002);
+
+  const slLossUSD = safeMargin * (recommendedSlPct / 100);
+  const effectiveRiskAtSlUSD = Math.max(
+    0.01,
+    slLossUSD + Math.max(0, estFundingCostUSD) + exitFrictionAtSlUSD
+  );
+
+  // Target net R:R around 0.95:1 (plus optional empirical TP adjustment from winners)
+  const targetNetRR = 0.95;
+  const approxCyclesForBaseTp = Math.min(
+    35,
+    Math.max(3, Math.ceil((slLossUSD * 1.15) / Math.max(0.01, netCycleUSD)))
+  );
+  const estMakerCycleFeesUSD = approxCyclesForBaseTp * effectiveOrderNotionalUSD * (makerFeeRate * 2);
+  const totalEstimatedFrictionUSD =
+    estMakerCycleFeesUSD + closeTakerFeeUSD + estFundingCostUSD + estSlippageUSD;
+
+  const targetNetProfitUSD = targetNetRR * effectiveRiskAtSlUSD;
+  const rawRequiredGrossTpPct = ((targetNetProfitUSD + Math.max(0, totalEstimatedFrictionUSD)) / safeMargin) * 100;
+  const calTpAdj = calibration.status === 'ACTIVE' ? calibration.tpTargetAdjustmentPct : 0;
+  const recommendedTpPct = Math.max(
+    4.5,
+    Math.min(22.0, roundHalfPct(rawRequiredGrossTpPct + calTpAdj))
+  );
+
+  const tpGrossUSD = safeMargin * (recommendedTpPct / 100);
+  const cyclesForRecommendedTp =
+    netCycleUSD > 0 ? Math.max(1, Math.ceil(tpGrossUSD / netCycleUSD)) : null;
+  const exactMakerFeesUSD =
+    cyclesForRecommendedTp !== null
+      ? Math.min(cyclesForRecommendedTp, 40) * effectiveOrderNotionalUSD * (makerFeeRate * 2)
+      : estMakerCycleFeesUSD;
+  const exactTotalFrictionUSD =
+    exactMakerFeesUSD + closeTakerFeeUSD + estFundingCostUSD + estSlippageUSD;
+
+  const estimatedNetTpUSD = round2(tpGrossUSD - exactTotalFrictionUSD);
+  const estimatedNetTpPct = round2((estimatedNetTpUSD / safeMargin) * 100);
+  const nominalRiskRewardRatio = round2(recommendedTpPct / recommendedSlPct);
+  const netRiskRewardRatio = round2(Math.max(0, estimatedNetTpUSD) / effectiveRiskAtSlUSD);
+
+  const safePullbackPp = Math.max(0.5, Math.min(2.5, Number(trailingPullbackPp) || 1.0));
+  const trailingTpTriggerPct = roundHalfPct(Math.max(3.5, recommendedTpPct * 0.72));
+
+  const sizingWarnings: string[] = [];
+  if (safeGrids > maxAffordableGridsAtSizing) {
+    sizingWarnings.push(
+      `La ${round2(safeMargin)} USDC @ ${safeLev}x încap ~${maxAffordableGridsAtSizing}/${safeGrids} grile (min $${safeMinPerGrid.toFixed(1)}/grilă).`
+    );
+  }
+  if (volLeverageCapApplied) {
+    sizingWarnings.push(
+      `Levier ${safeLev}x depășește plafonul de volatilitate recomandat (${volLevCap}x).`
+    );
+  }
+  const isAggressiveHighRiskSl = worstBandEdgeLossPct > 12 || recommendedSlPct > 12;
+  if (isAggressiveHighRiskSl) {
+    sizingWarnings.push(
+      `Risc ridicat la marginea benzii (${worstBandEdgeLossPct.toFixed(1)}% > 12% din marjă) — redu levierul sau îngustează banda.`
+    );
+  } else if (slBeforeBand) {
+    sizingWarnings.push(
+      `SL (${recommendedSlPct}%) taie înainte de capătul benzii (pierdere la capăt ${worstBandEdgeLossPct.toFixed(1)}%).`
+    );
+  }
+
+  const basisLabel =
+    calibration.status === 'ACTIVE'
+      ? `Geometrie + ATR + ${calibration.matchingClosedCount} boți închiși`
+      : `Geometrie + ATR (istoric ${calibration.matchingClosedCount}/${calibration.minSampleRequired})`;
+
+  const explanation =
+    `${basisLabel} @ ${round2(safeMargin)} USDC (${safeLev}x): ` +
+    `pierdere la capăt Min -${bandEdgeLossAtMinPct.toFixed(1)}% / Max -${bandEdgeLossAtMaxPct.toFixed(1)}%, ` +
+    `prag ATR ${atrSlFloorPct}% -> SL ${recommendedSlPct}% / TP ${recommendedTpPct}% (R:R Net ${netRiskRewardRatio.toFixed(2)}:1).`;
+
+  return {
+    simulatedMarginUSD: round2(safeMargin),
+    simulatedLeverage: safeLev,
+    sizingSource,
+    volLeverageCapApplied,
+    effectiveLeverageForCalc: safeLev,
+    recommendedSlPct,
+    recommendedTpPct,
+    estimatedNetTpPct,
+    estimatedNetTpUSD,
+    nominalRiskRewardRatio,
+    netRiskRewardRatio,
+    trailingTpTriggerPct,
+    trailingTpPullbackPp: round2(safePullbackPp),
+    bandEdgeLossAtMinPct,
+    bandEdgeLossAtMaxPct,
+    worstBandEdgeLossPct,
+    worstBandEdgeDirection,
+    atrSlFloorPct,
+    atrSlTriggerMovePct,
+    slBeforeBand,
+    slDistPricePct,
+    slTriggerPxApprox,
+    cyclesForRecommendedTp,
+    maxAffordableGridsAtSizing,
+    isAggressiveHighRiskSl,
+    sizingWarnings,
+    calibration,
+    basisLabel,
+    explanation,
   };
 }

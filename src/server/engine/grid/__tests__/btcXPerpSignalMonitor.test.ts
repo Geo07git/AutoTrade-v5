@@ -49,11 +49,13 @@ import {
   computeAttributionSummary,
   computeBotUnitEconomics,
   computeDirectionalGridModel,
+  computeDynamicTpSlPlan,
   computePortfolioCorrelationAndExposure,
   computePreTradeUnitEconomics,
   computeSlStressTest,
   detectUtcMarketSession,
   evaluateVolatilityRegime,
+  summarizeClosedBotsForTpSlCalibration,
 } from '../xPerpAnalytics';
 import {
   computeAdaptiveAtrDecimals,
@@ -64,7 +66,12 @@ import {
   formatXPerpDisplayInstrument,
 } from '../../../../shared/xPerpFormat';
 import { OKXAdapter, aggregateExchangeFills, evaluateHourlyVolumeContinuity } from '../../../exchange/OKXAdapter';
-import type { BtcMonitoredBot, Kline, XPerpActiveBotEntry } from '../../../../shared/types';
+import type {
+  BtcMonitoredBot,
+  Kline,
+  XPerpActiveBotEntry,
+  XPerpAttributionRecord,
+} from '../../../../shared/types';
 
 const tests: { name: string; fn: () => void | Promise<void> }[] = [];
 const test = (name: string, fn: () => void | Promise<void>): void => {
@@ -161,12 +168,22 @@ test('config & range: enforces exact $1,000 range, 10 grids, and TP 5% / SL 2.5%
     eq(rec.rangeSpanUSD, 1000, 'rangeSpanUSD must be $1,000');
     eq(rec.maxPx - rec.minPx, 1000, 'maxPx - minPx must equal exactly $1,000');
     ok(rec.minPx < currentPx && currentPx < rec.maxPx, 'current BTC price must sit inside recommended band');
-    eq(rec.tpMarginPct, 5, 'TP must be 5% of invested margin');
+    ok(
+      rec.tpMarginPct >= 4.5 &&
+        rec.tpMarginPct <= 22.0 &&
+        rec.tpMarginPct === rec.dynamicTpSl?.recommendedTpPct,
+      `TP must be dynamically coupled to SL/R:R within [4.5%, 22.0%] (got ${rec.tpMarginPct}%)`
+    );
     ok(
       rec.slMarginPct >= 2.5 &&
-        rec.slMarginPct <= 8.0 &&
-        rec.slMarginPct === rec.slStressTest?.recommendedSlPct,
-      `SL must be ATR/leverage-calibrated within [2.5%, 8.0%] (got ${rec.slMarginPct}%)`
+        rec.slMarginPct <= 18.0 &&
+        rec.slMarginPct === rec.slStressTest?.recommendedSlPct &&
+        rec.slMarginPct === rec.dynamicTpSl?.recommendedSlPct,
+      `SL must match dynamic geometry+ATR plan & slStressTest (got ${rec.slMarginPct}%)`
+    );
+    ok(
+      (rec.dynamicTpSl?.netRiskRewardRatio ?? 0) >= 0.85,
+      `Net R:R must be balanced >= 0.85:1 (got ${rec.dynamicTpSl?.netRiskRewardRatio})`
     );
     eq(rec.tpSlBasis, 'INVESTED_MARGIN', 'TP/SL basis must explicitly be INVESTED_MARGIN');
     eq(rec.probabilityStatus, 'CALIBRATED', 'must empirically calibrate when >=100 bars and >=8 samples exist');
@@ -694,12 +711,17 @@ test('ZEC monitor: uses dynamic ATR range, isolated state file, and filters stri
     eq(rec.asset, 'ZEC', 'recommendation asset is ZEC');
     eq(rec.displayInstrument, 'ZEC-USD UM X-PERP', 'display instrument is ZEC-USD UM X-PERP');
     eq(rec.gridNum, 10, 'must recommend 10 grids for ZEC');
-    eq(rec.tpMarginPct, 5, 'ZEC TP is 5% invested margin');
+    ok(
+      rec.tpMarginPct >= 4.5 &&
+        rec.tpMarginPct <= 22.0 &&
+        rec.tpMarginPct === rec.dynamicTpSl?.recommendedTpPct,
+      `ZEC TP is dynamically calibrated (got ${rec.tpMarginPct}%)`
+    );
     ok(
       rec.slMarginPct >= 2.5 &&
-        rec.slMarginPct <= 8.0 &&
+        rec.slMarginPct <= 18.0 &&
         rec.slMarginPct === rec.slStressTest?.recommendedSlPct,
-      `ZEC SL is ATR/leverage-calibrated (got ${rec.slMarginPct}%)`
+      `ZEC SL is geometry+ATR calibrated (got ${rec.slMarginPct}%)`
     );
     ok(rec.rangeSpanUSD >= 20 && rec.rangeSpanUSD <= 150, `ZEC ATR span is realistic (${rec.rangeSpanUSD})`);
     ok(
@@ -3331,12 +3353,21 @@ test('TOP_MOVER dynamic slot: resolves top 24h <= $0.20 coin, computes adaptive 
         ((rec.recommendedMarginUSD ?? 0) * (rec.recommendedLeverage ?? 1)) / rec.gridNum >= 5.5,
       'TOP_MOVER sizing guarantees >= $5.50 notional per grid across all grids'
     );
-    eq(rec.tpMarginPct, 5, 'preserves 5% TP on margin');
+    ok(
+      rec.tpMarginPct >= 4.5 &&
+        rec.tpMarginPct <= 22.0 &&
+        rec.tpMarginPct === rec.dynamicTpSl?.recommendedTpPct,
+      `TOP_MOVER TP is dynamically coupled to SL & R:R (got ${rec.tpMarginPct}%)`
+    );
     ok(
       rec.slMarginPct >= 2.5 &&
-        rec.slMarginPct <= 8.0 &&
+        rec.slMarginPct <= 18.0 &&
         rec.slMarginPct === rec.slStressTest?.recommendedSlPct,
-      `TOP_MOVER SL is ATR/leverage-calibrated (got ${rec.slMarginPct}%)`
+      `TOP_MOVER SL is geometry+ATR calibrated (got ${rec.slMarginPct}%)`
+    );
+    ok(
+      (rec.dynamicTpSl?.netRiskRewardRatio ?? 0) >= 0.85,
+      `TOP_MOVER Net R:R is balanced (got ${rec.dynamicTpSl?.netRiskRewardRatio}:1)`
     );
     ok(rec.minPx > 0 && rec.minPx < currentPx && currentPx < rec.maxPx, 'sub-$0.20 range brackets current price without clamp loss');
     ok(rec.maxPx - rec.minPx > 0.001 && rec.maxPx - rec.minPx < 0.1, 'adaptive sub-$0.20 grid span scales proportionally to price/ATR');
@@ -7005,6 +7036,260 @@ test('mergeRawAndDetails preserves OKX TP/SL fields & controlActiveBot clears co
     const afterAmend = monitor.getFullStatus().activeBots[0];
     eq(afterAmend.tpMarginPct, 7, 'refreshes tpMarginPct to 7%');
     eq(afterAmend.slMarginPct, 4, 'refreshes slMarginPct to 4%');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 36. Dynamic User-Driven TP/SL, Zero Hardcoded 64@5x & Empirical Calibration
+// ---------------------------------------------------------------------------
+test('dynamic TP/SL engine: responds to user margin/leverage changes, avoids hardcoded 64@5x, and calibrates from >=5 closed bots', async () => {
+  // 1) Pure sensitivity check on Neutral Grid band: 25@3x vs 64@5x vs 40@10x
+  const plan25_3x = computeDynamicTpSlPlan({
+    asset: 'TOP_MOVER',
+    botType: 'Neutral Grid',
+    direction: 'SHORT',
+    currentPrice: 0.4265,
+    minPx: 0.3912,
+    maxPx: 0.4552,
+    gridNum: 32,
+    gridStepUSD: 0.002,
+    marginUSD: 25,
+    leverage: 3,
+    volLeverageCap: 6,
+    sizingSource: 'USER_CONFIG',
+    openPositionOnCreation: false,
+    atr1hPct: 2.1,
+    atr15mPct: 0.9,
+  });
+
+  const plan64_5x = computeDynamicTpSlPlan({
+    asset: 'TOP_MOVER',
+    botType: 'Neutral Grid',
+    direction: 'SHORT',
+    currentPrice: 0.4265,
+    minPx: 0.3912,
+    maxPx: 0.4552,
+    gridNum: 32,
+    gridStepUSD: 0.002,
+    marginUSD: 64,
+    leverage: 5,
+    volLeverageCap: 6,
+    sizingSource: 'OPTIM_PRESET',
+    openPositionOnCreation: false,
+    atr1hPct: 2.1,
+    atr15mPct: 0.9,
+  });
+
+  const plan40_10x = computeDynamicTpSlPlan({
+    asset: 'TOP_MOVER',
+    botType: 'Neutral Grid',
+    direction: 'SHORT',
+    currentPrice: 0.4265,
+    minPx: 0.3912,
+    maxPx: 0.4552,
+    gridNum: 32,
+    gridStepUSD: 0.002,
+    marginUSD: 40,
+    leverage: 10,
+    volLeverageCap: 6,
+    sizingSource: 'USER_INPUT',
+    openPositionOnCreation: false,
+    atr1hPct: 2.1,
+    atr15mPct: 0.9,
+  });
+
+  eq(plan25_3x.simulatedMarginUSD, 25, '25@3x preserves exact user margin');
+  eq(plan25_3x.simulatedLeverage, 3, '25@3x preserves exact user leverage');
+  eq(plan64_5x.simulatedMarginUSD, 64, '64@5x preserves preset margin');
+  ok(
+    plan25_3x.maxAffordableGridsAtSizing < 32 && plan25_3x.sizingWarnings.length >= 1,
+    '25@3x flags underfunded grids out of 32g'
+  );
+  ok(
+    plan64_5x.maxAffordableGridsAtSizing >= 32,
+    '64@5x affords all 32 grids'
+  );
+  ok(
+    plan25_3x.worstBandEdgeLossPct < plan64_5x.worstBandEdgeLossPct &&
+      plan64_5x.worstBandEdgeLossPct < plan40_10x.worstBandEdgeLossPct,
+    `higher leverage increases band-edge loss (${plan25_3x.worstBandEdgeLossPct}% < ${plan64_5x.worstBandEdgeLossPct}% < ${plan40_10x.worstBandEdgeLossPct}%)`
+  );
+  ok(
+    plan25_3x.recommendedSlPct < plan64_5x.recommendedSlPct &&
+      plan64_5x.recommendedSlPct < plan40_10x.recommendedSlPct,
+    `SL scales upward with user leverage (${plan25_3x.recommendedSlPct}% < ${plan64_5x.recommendedSlPct}% < ${plan40_10x.recommendedSlPct}%)`
+  );
+  ok(
+    plan25_3x.recommendedTpPct < plan40_10x.recommendedTpPct,
+    `TP scales upward to preserve Net R:R (${plan25_3x.recommendedTpPct}% < ${plan40_10x.recommendedTpPct}%)`
+  );
+  ok(
+    plan25_3x.netRiskRewardRatio >= 0.85 &&
+      plan64_5x.netRiskRewardRatio >= 0.85 &&
+      plan40_10x.netRiskRewardRatio >= 0.85,
+    'all sizing levels preserve balanced Net R:R >= 0.85:1'
+  );
+  eq(plan40_10x.volLeverageCapApplied, true, 'flags vol leverage cap exceeded at 10x > 6x');
+  eq(plan40_10x.isAggressiveHighRiskSl, true, 'flags aggressive >12% SL warning at 10x');
+
+  // 2) Empirical closed-bot calibration: strict N >= 5 requirement (zero fake stats when < 5)
+  const makeClosed = (
+    idx: number,
+    totalPnlPct: number,
+    exitType: 'SL' | 'TRAILING_TP' | 'TP',
+    verdict?: 'EXITED_EARLY' | 'SAVED_PROFIT' | 'NEUTRAL'
+  ): XPerpAttributionRecord => {
+    const algoId = `CLOSED_${idx}`;
+    const t0 = 1_700_000_000_000 + idx * 3_600_000;
+    const t1 = t0 + 3_600_000;
+    return {
+      algoId,
+      instId: 'ALLO-USD_UM_XPERP-310530',
+      asset: 'TOP_MOVER',
+      direction: 'neutral',
+      cTime: t0,
+      uTime: t1,
+      holdHours: 1,
+      investedMarginUSD: 30,
+      gridProfitUSD: totalPnlPct > 0 ? 1.5 : 0.3,
+      floatProfitUSD: 0,
+      feeUSD: -0.1,
+      fundingFeeUSD: 0,
+      totalPnlUSD: Number((30 * (totalPnlPct / 100)).toFixed(2)),
+      totalPnlPct,
+      arbitrageNum: 12,
+      entryContext: {
+        algoId,
+        asset: 'TOP_MOVER',
+        capturedAt: t0,
+        matchedSignalId: `SIG_${idx}`,
+        recommendedBotType: 'Neutral Grid',
+        finalScore: 62,
+        attributionQuality: 'MATCHED_AT_OPEN',
+      },
+      postMortem: {
+        exitType,
+        exitPrice: 0.42,
+        exitTime: t1,
+        eval15mStatus: verdict ? 'COMPLETED' : 'PENDING',
+        eval1hStatus: verdict ? 'COMPLETED' : 'PENDING',
+        eval15mVerdict: verdict,
+        eval1hVerdict: verdict,
+        updatedAt: t1,
+      },
+    };
+  };
+
+  const sparseSummary = summarizeClosedBotsForTpSlCalibration({
+    records: [makeClosed(1, -6, 'SL', 'EXITED_EARLY'), makeClosed(2, 7.5, 'TRAILING_TP')],
+    botType: 'Neutral Grid',
+    asset: 'TOP_MOVER',
+  });
+  eq(sparseSummary.status, 'INSUFFICIENT_HISTORY', 'with <5 matching closed bots stays INSUFFICIENT_HISTORY');
+  eq(sparseSummary.slBufferAdjustmentPct, 0, 'zero SL adjustment when history < 5');
+  eq(sparseSummary.tpTargetAdjustmentPct, 0, 'zero TP adjustment when history < 5');
+
+  const richClosed: XPerpAttributionRecord[] = [
+    makeClosed(1, -6.5, 'SL', 'EXITED_EARLY'),
+    makeClosed(2, -7.0, 'SL', 'EXITED_EARLY'),
+    makeClosed(3, -5.8, 'SL', 'EXITED_EARLY'),
+    makeClosed(4, 8.2, 'TRAILING_TP', 'SAVED_PROFIT'),
+    makeClosed(5, 8.8, 'TRAILING_TP', 'SAVED_PROFIT'),
+    makeClosed(6, 7.9, 'TRAILING_TP', 'NEUTRAL'),
+    makeClosed(7, 9.1, 'TRAILING_TP', 'SAVED_PROFIT'),
+  ];
+  const activeSummary = summarizeClosedBotsForTpSlCalibration({
+    records: richClosed,
+    botType: 'Neutral Grid',
+    asset: 'TOP_MOVER',
+  });
+  eq(activeSummary.status, 'ACTIVE', 'activates calibration with >=5 matching closed bots');
+  eq(activeSummary.matchingClosedCount, 7, 'counts all 7 matching Neutral Grid records');
+  ok(activeSummary.slBufferAdjustmentPct > 0, `adds SL cushion for premature SL exits (${activeSummary.slBufferAdjustmentPct}pp)`);
+  ok(activeSummary.tpTargetAdjustmentPct > 0, `lifts TP target for high median winners (${activeSummary.tpTargetAdjustmentPct}pp)`);
+
+  const planCalibrated = computeDynamicTpSlPlan({
+    asset: 'TOP_MOVER',
+    botType: 'Neutral Grid',
+    direction: 'SHORT',
+    currentPrice: 0.4265,
+    minPx: 0.3912,
+    maxPx: 0.4552,
+    gridNum: 32,
+    gridStepUSD: 0.002,
+    marginUSD: 25,
+    leverage: 3,
+    volLeverageCap: 6,
+    openPositionOnCreation: false,
+    atr1hPct: 2.1,
+    atr15mPct: 0.9,
+    closedRecords: richClosed,
+  });
+  eq(planCalibrated.calibration.status, 'ACTIVE', 'plan embeds ACTIVE calibration');
+  ok(
+    planCalibrated.recommendedSlPct > plan25_3x.recommendedSlPct,
+    `empirical premature SL cushion raises SL (${planCalibrated.recommendedSlPct}% > ${plan25_3x.recommendedSlPct}%)`
+  );
+
+  // 3) TOP_MOVER monitor must NOT hardcode 64@5x over user's rpi 25@3x config, and must react immediately on updateConfig
+  const dir = makeTempDir();
+  try {
+    const startTs = Date.UTC(2026, 11, 20, 0, 0, 0);
+    const klines1h = makeOscillatingBtcKlines(180, 0.14).map((k, idx) => ({
+      ...k,
+      timestamp: startTs + idx * 3600_000,
+      open: Number((k.open / 600_000).toFixed(5)),
+      high: Number((k.high / 600_000).toFixed(5)),
+      low: Number((k.low / 600_000).toFixed(5)),
+      close: Number((k.close / 600_000).toFixed(5)),
+    }));
+    const currentPx = klines1h[klines1h.length - 1].close;
+    const klines15m = klines1h.slice(-120).map((k, idx) => ({
+      ...k,
+      timestamp: startTs + idx * 900_000,
+    }));
+    const okxPort: BtcReadOnlyOkxPort = {
+      hasCredentials: () => false,
+      isCredentialsPermanentlyFailed: () => false,
+      resolveLiveInstrumentId: async () => 'STRK-USD_UM_XPERP-310919',
+      findTopGainerXPerpCandidate: async () => ({
+        instId: 'STRK-USD_UM_XPERP-310919',
+        baseSymbol: 'STRK',
+        currentPrice: currentPx,
+        priceChange24hPct: 22.0,
+        turnover24hUSDT: 5_000_000,
+      }),
+      getKlines: async (_sym, interval) => (interval === '15m' ? klines15m : klines1h),
+      getTickerPrice: async () => currentPx,
+      fetchMarketIntelligenceExtras: async () => ({
+        openInterestUSD: 4_000_000,
+        fundingRatePct: 0.01,
+        nextFundingRatePct: 0.01,
+        orderBookImbalance: 0.0,
+        orderBookDepthUSD: 300_000,
+        spreadBps: 2.5,
+      }),
+      getNativeContractGridBots: async () => [],
+      getNativeContractGridDetails: async () => null,
+    };
+
+    const monitor = new BtcXPerpSignalMonitor(okxPort, { asset: 'TOP_MOVER', dataDir: dir });
+    const recDefault = await monitor.runMarketAnalysis('MANUAL');
+    eq(recDefault.dynamicTpSl?.simulatedMarginUSD, 25, 'TOP_MOVER uses user config 25 USDC instead of forcing 64 USDC');
+    eq(recDefault.dynamicTpSl?.simulatedLeverage, 3, 'TOP_MOVER uses user config 3x instead of forcing 5x');
+
+    monitor.updateConfig({
+      rpi: { ...monitor.getFullStatus().config.rpi!, liveMarginUSDT: 64, liveLeverage: 5 },
+    });
+    const recUpdated = monitor.getFullStatus().activeRecommendation!;
+    eq(recUpdated.dynamicTpSl?.simulatedMarginUSD, 64, 'updating rpi config immediately recalculates margin=64');
+    eq(recUpdated.dynamicTpSl?.simulatedLeverage, 5, 'updating rpi config immediately recalculates leverage=5');
+    ok(
+      recUpdated.slMarginPct >= recDefault.slMarginPct,
+      `increasing leverage 3x -> 5x recalculates SL (${recDefault.slMarginPct}% -> ${recUpdated.slMarginPct}%)`
+    );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

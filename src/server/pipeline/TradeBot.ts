@@ -70,6 +70,7 @@ import {
 import { UpDownMovementScannerService } from '../engine/grid/upDownMovementScanner';
 import {
   computeAttributionSummary,
+  computeDynamicTpSlPlan,
   computePortfolioCorrelationAndExposure,
   computeSlStressTest,
 } from '../engine/grid/xPerpAnalytics';
@@ -634,6 +635,8 @@ export class TradeBot {
       },
     };
 
+    const getCombinedArchive = () => this.getCombinedXPerpAttributionArchive();
+
     this.btcSignalMonitor = new BtcXPerpSignalMonitor(xPerpReadOnlyPort, {
       asset: 'BTC',
       strictOnDemandScan: true,
@@ -642,6 +645,7 @@ export class TradeBot {
       onAuditEvent: xPerpAuditHook,
       onBotClosedEvent: onAnyXPerpBotClosed,
       onStopBotViaTradeBot: xPerpStopViaTradeBot,
+      getCombinedAttributionArchive: getCombinedArchive,
     });
     this.ethSignalMonitor = new BtcXPerpSignalMonitor(xPerpReadOnlyPort, {
       asset: 'ETH',
@@ -651,6 +655,7 @@ export class TradeBot {
       onAuditEvent: xPerpAuditHook,
       onBotClosedEvent: onAnyXPerpBotClosed,
       onStopBotViaTradeBot: xPerpStopViaTradeBot,
+      getCombinedAttributionArchive: getCombinedArchive,
     });
     this.zecSignalMonitor = new BtcXPerpSignalMonitor(xPerpReadOnlyPort, {
       asset: 'ZEC',
@@ -660,6 +665,7 @@ export class TradeBot {
       onAuditEvent: xPerpAuditHook,
       onBotClosedEvent: onAnyXPerpBotClosed,
       onStopBotViaTradeBot: xPerpStopViaTradeBot,
+      getCombinedAttributionArchive: getCombinedArchive,
     });
     this.topMoverSignalMonitor = new BtcXPerpSignalMonitor(xPerpReadOnlyPort, {
       asset: 'TOP_MOVER',
@@ -669,6 +675,7 @@ export class TradeBot {
       onAuditEvent: xPerpAuditHook,
       onBotClosedEvent: onAnyXPerpBotClosed,
       onStopBotViaTradeBot: xPerpStopViaTradeBot,
+      getCombinedAttributionArchive: getCombinedArchive,
     });
 
     this.upDownScanner = new UpDownMovementScannerService({
@@ -3610,12 +3617,7 @@ export class TradeBot {
       dynamicAssetLabel: summaries.TOP_MOVER.baseSymbol || 'TOP 24H',
     });
 
-    const combinedArchive = [
-      ...this.btcSignalMonitor.getAttributionArchive(),
-      ...this.ethSignalMonitor.getAttributionArchive(),
-      ...this.zecSignalMonitor.getAttributionArchive(),
-      ...this.topMoverSignalMonitor.getAttributionArchive(),
-    ].sort((a, b) => b.uTime - a.uTime);
+    const combinedArchive = this.getCombinedXPerpAttributionArchive();
 
     return {
       ranking,
@@ -3626,6 +3628,22 @@ export class TradeBot {
       combinedAttributionSummary: computeAttributionSummary(combinedArchive),
       combinedAttributionRecords: isCompact ? [] : combinedArchive,
     };
+  }
+
+  private getCombinedXPerpAttributionArchive(): XPerpAttributionRecord[] {
+    const map = new Map<string, XPerpAttributionRecord>();
+    for (const r of [
+      ...(this.btcSignalMonitor?.getAttributionArchive?.() ?? []),
+      ...(this.ethSignalMonitor?.getAttributionArchive?.() ?? []),
+      ...(this.zecSignalMonitor?.getAttributionArchive?.() ?? []),
+      ...(this.topMoverSignalMonitor?.getAttributionArchive?.() ?? []),
+    ]) {
+      const existing = map.get(r.algoId);
+      if (!existing || r.uTime >= existing.uTime) {
+        map.set(r.algoId, r);
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => b.uTime - a.uTime);
   }
 
   public getBtcSignalsFullStatus(
@@ -3646,10 +3664,10 @@ export class TradeBot {
 
   public getCombinedAttributionArchive() {
     return [
-      ...this.btcSignalMonitor.getAttributionArchive(),
-      ...this.ethSignalMonitor.getAttributionArchive(),
-      ...this.zecSignalMonitor.getAttributionArchive(),
-      ...this.topMoverSignalMonitor.getAttributionArchive(),
+      ...(this.btcSignalMonitor?.getAttributionArchive?.() ?? []),
+      ...(this.ethSignalMonitor?.getAttributionArchive?.() ?? []),
+      ...(this.zecSignalMonitor?.getAttributionArchive?.() ?? []),
+      ...(this.topMoverSignalMonitor?.getAttributionArchive?.() ?? []),
     ].sort((a, b) => b.uTime - a.uTime);
   }
 
@@ -4160,14 +4178,8 @@ export class TradeBot {
     const warnings: string[] = [];
 
     const volLevCap = getVolatilityLeverageCap(rec.volatilityRegime?.regime);
-    const defaultMargin =
-      asset === 'TOP_MOVER' && rec.recommendedMarginUSD
-        ? Math.max(rpiCfg.liveMarginUSDT, rec.recommendedMarginUSD)
-        : rpiCfg.liveMarginUSDT;
-    const defaultLev =
-      asset === 'TOP_MOVER' && rec.recommendedLeverage
-        ? Math.min(volLevCap, Math.max(rpiCfg.liveLeverage, rec.recommendedLeverage))
-        : Math.min(volLevCap, rpiCfg.liveLeverage);
+    const defaultMargin = rpiCfg.liveMarginUSDT;
+    const defaultLev = Math.min(volLevCap, rpiCfg.liveLeverage);
     const marginUSDT = Math.max(5, Number(options?.marginUSDT ?? defaultMargin) || 25);
     const rawRequestedLev =
       options?.leverage !== undefined && Number.isFinite(Number(options.leverage))
@@ -4206,24 +4218,40 @@ export class TradeBot {
     const refPx = options?.livePriceOverride || fullStatus.currentPrice || rec.currentPrice;
 
     let calibratedStopLossPct = rec.slMarginPct || rec.slStressTest?.recommendedSlPct || 2.5;
-    if (
-      rec.indicators?.atr1hPct !== undefined &&
-      (rec.slStressTest?.simulatedLeverage !== leverage || !rec.slMarginPct)
-    ) {
-      const liveSlStress = computeSlStressTest({
+    let calibratedTakeProfitPct = rec.tpMarginPct || rec.dynamicTpSl?.recommendedTpPct || 5;
+    if (rec.indicators?.atr1hPct !== undefined) {
+      const feeInfo = this.okxAdapter?.getCachedFeeTierInfo?.();
+      const closedArchive =
+        typeof (this as any).getCombinedXPerpAttributionArchive === 'function' &&
+        this.btcSignalMonitor &&
+        this.ethSignalMonitor
+          ? this.getCombinedXPerpAttributionArchive()
+          : monitor.getAttributionArchive?.() ?? [];
+      const launchDynamicPlan = computeDynamicTpSlPlan({
         asset,
+        botType: chosenBotType,
+        direction: rec.direction,
         currentPrice: refPx,
         minPx: rec.minPx,
         maxPx: rec.maxPx,
         gridNum: effectiveGridNum,
-        botType: chosenBotType,
-        openPositionOnCreation: Boolean(rec.openPositionOnCreation),
         marginUSD: marginUSDT,
         leverage,
+        volLeverageCap: volLevCap,
+        sizingSource: options?.marginUSDT !== undefined || options?.leverage !== undefined ? 'USER_INPUT' : 'USER_CONFIG',
+        openPositionOnCreation: Boolean(rec.openPositionOnCreation),
         atr1hPct: rec.indicators.atr1hPct,
         atr15mPct: rec.indicators.atr15mPct ?? rec.indicators.atr1hPct * 0.45,
+        makerFeeRate: feeInfo?.makerFeeRate ?? 0.0002,
+        takerFeeRate: feeInfo?.takerFeeRate ?? 0.0005,
+        spreadBps: rec.indicators.spreadBps ?? 1.5,
+        fundingRate8hPct: rec.indicators.fundingRatePct ?? 0,
+        trailingPullbackPp: monitor.getConfig()?.autoManagement?.defaultTrailingPullbackPp ?? 1.0,
+        calibration: rec.dynamicTpSl?.calibration,
+        closedRecords: closedArchive,
       });
-      calibratedStopLossPct = liveSlStress.recommendedSlPct || calibratedStopLossPct;
+      calibratedStopLossPct = launchDynamicPlan.recommendedSlPct;
+      calibratedTakeProfitPct = launchDynamicPlan.recommendedTpPct;
     }
 
     if (rec.riskStatus === 'INVALIDATED') {
@@ -4249,7 +4277,7 @@ export class TradeBot {
       botDirection,
       chosenBotType,
       stopLossPct: calibratedStopLossPct,
-      takeProfitPct: rec.tpMarginPct || 5,
+      takeProfitPct: calibratedTakeProfitPct,
       stopOnRangeBreakout: true,
       warnings,
     };

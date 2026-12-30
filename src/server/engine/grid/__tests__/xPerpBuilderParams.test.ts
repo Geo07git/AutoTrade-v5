@@ -147,6 +147,7 @@ test('TradeBot.resolveXPerpLaunchParams & getXPerpBuilderParams handle long, sho
     riskReasons: [],
     probabilityStatus: 'CALIBRATED',
     volatilityRegime: { regime: 'MEDIUM' },
+    indicators: { atr1hPct: 1.6, atr15mPct: 0.7, spreadBps: 1.5, fundingRatePct: 0.01 },
   });
 
   const recs: Record<string, any> = {
@@ -191,6 +192,18 @@ test('TradeBot.resolveXPerpLaunchParams & getXPerpBuilderParams handle long, sho
   eq(longRes.params.chosenBotType, 'Long Grid', 'preserves chosenBotType');
   eq(longRes.params.marginUSDT, 40, 'uses requested marginUSDT');
   eq(longRes.params.lever, 3, 'uses requested leverage');
+
+  const highLevRes = (TradeBot.prototype as any).getXPerpBuilderParams.call(mockBot, {
+    asset: 'BTC',
+    marginUSDT: 40,
+    leverage: 10,
+  });
+  eq(highLevRes.success, true, 'BTC high-lev builder params succeed');
+  ok(
+    highLevRes.params.stopLossPct > longRes.params.stopLossPct &&
+      highLevRes.params.takeProfitPct > longRes.params.takeProfitPct,
+    `higher leverage dynamically widens builder SL/TP (${longRes.params.stopLossPct}/${longRes.params.takeProfitPct} -> ${highLevRes.params.stopLossPct}/${highLevRes.params.takeProfitPct})`
+  );
 
   const shortRes = (TradeBot.prototype as any).getXPerpBuilderParams.call(mockBot, {
     asset: 'ETH',

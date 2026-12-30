@@ -1865,6 +1865,57 @@ export interface XPerpVolatilityRegimeAssessment {
   advisory: string;
 }
 
+export interface XPerpClosedBotCalibrationSummary {
+  status: 'ACTIVE' | 'INSUFFICIENT_HISTORY';
+  scopeLabel: string;
+  matchingClosedCount: number;
+  totalClosedCount: number;
+  minSampleRequired: number;
+  slExitCount: number;
+  slExitedEarlyCount: number;
+  slEarlyExitRatePct: number | null;
+  tpOrTrailingWinCount: number;
+  winRatePct: number | null;
+  medianWinnerPnlPct: number | null;
+  p75WinnerPnlPct: number | null;
+  medianLoserPnlPct: number | null;
+  slBufferAdjustmentPct: number;
+  tpTargetAdjustmentPct: number;
+  note: string;
+}
+
+export interface XPerpDynamicTpSlPlan {
+  simulatedMarginUSD: number;
+  simulatedLeverage: number;
+  sizingSource: 'USER_CONFIG' | 'USER_INPUT' | 'OPTIM_PRESET';
+  volLeverageCapApplied: boolean;
+  effectiveLeverageForCalc: number;
+  recommendedSlPct: number;
+  recommendedTpPct: number;
+  estimatedNetTpPct: number;
+  estimatedNetTpUSD: number;
+  nominalRiskRewardRatio: number;
+  netRiskRewardRatio: number;
+  trailingTpTriggerPct: number;
+  trailingTpPullbackPp: number;
+  bandEdgeLossAtMinPct: number;
+  bandEdgeLossAtMaxPct: number;
+  worstBandEdgeLossPct: number;
+  worstBandEdgeDirection: 'MIN' | 'MAX';
+  atrSlFloorPct: number;
+  atrSlTriggerMovePct: number;
+  slBeforeBand: boolean;
+  slDistPricePct: number;
+  slTriggerPxApprox: number;
+  cyclesForRecommendedTp: number | null;
+  maxAffordableGridsAtSizing: number;
+  isAggressiveHighRiskSl: boolean;
+  sizingWarnings: string[];
+  calibration: XPerpClosedBotCalibrationSummary;
+  basisLabel: string;
+  explanation: string;
+}
+
 export interface XPerpSlStressTestResult {
   simulatedMarginUSD: number;
   simulatedLeverage: number;
@@ -2205,9 +2256,10 @@ export interface BtcSignalRecommendation {
   recommendedLeverage?: number;
   minMarginForFullGridsUSD?: number;
   sizingNote?: string;
-  tpMarginPct: 5;
+  tpMarginPct: number;
   slMarginPct: number;
   tpSlBasis: 'INVESTED_MARGIN';
+  dynamicTpSl?: XPerpDynamicTpSlPlan;
   probabilityStatus: BtcProbabilityStatus;
   longProbabilityPct: number | null;
   shortProbabilityPct: number | null;

@@ -70,6 +70,7 @@ import {
   computeAttributionSummary,
   computeBotUnitEconomics,
   computeDirectionalGridModel,
+  computeDynamicTpSlPlan,
   computePreTradeUnitEconomics,
   computeSlStressTest,
   evaluateVolatilityRegime,
@@ -2891,6 +2892,7 @@ export class BtcXPerpSignalMonitor {
     reason: string,
     instId?: string
   ) => Promise<{ success: boolean; error?: string }>;
+  private getCombinedAttributionArchive?: () => XPerpAttributionRecord[];
 
   private isStarted: boolean = false;
   private isAnalyzing: boolean = false;
@@ -2942,6 +2944,7 @@ export class BtcXPerpSignalMonitor {
         reason: string,
         instId?: string
       ) => Promise<{ success: boolean; error?: string }>;
+      getCombinedAttributionArchive?: () => XPerpAttributionRecord[];
     }
   ) {
     const rawAsset = String(options?.asset || 'BTC').toUpperCase();
@@ -2975,6 +2978,7 @@ export class BtcXPerpSignalMonitor {
     this.onAuditEvent = options?.onAuditEvent;
     this.onBotClosedEvent = options?.onBotClosedEvent;
     this.onStopBotViaTradeBot = options?.onStopBotViaTradeBot;
+    this.getCombinedAttributionArchive = options?.getCombinedAttributionArchive;
     const dataDir = options?.dataDir || path.join(process.cwd(), '.data');
     if (!fs.existsSync(dataDir)) {
       fs.mkdirSync(dataDir, { recursive: true });
@@ -3705,14 +3709,8 @@ export class BtcXPerpSignalMonitor {
     });
 
     const volLevCap = getVolatilityLeverageCap(rec.volatilityRegime?.regime);
-    const simMarginUSD =
-      this.assetSpec.asset === 'TOP_MOVER'
-        ? Math.max(rpiCfg.liveMarginUSDT, sizing.recommendedMarginUSD)
-        : rpiCfg.liveMarginUSDT;
-    const simLeverage =
-      this.assetSpec.asset === 'TOP_MOVER'
-        ? Math.min(volLevCap, Math.max(rpiCfg.liveLeverage, sizing.recommendedLeverage))
-        : Math.min(volLevCap, rpiCfg.liveLeverage);
+    const simMarginUSD = rpiCfg.liveMarginUSDT;
+    const simLeverage = Math.min(volLevCap, rpiCfg.liveLeverage);
 
     const openPosEval = evaluateOpenPositionOnCreation({
       botType: nextBotType,
@@ -3765,7 +3763,52 @@ export class BtcXPerpSignalMonitor {
       finalScore,
     });
 
-    const slStressTest = computeSlStressTest({
+    const feeRates = this.okxPort.getFeeRates?.() ??
+      this.trailingControlPort?.getFeeRates?.() ?? {
+        makerFeeRate: 0.0002,
+        takerFeeRate: this.trailingControlPort?.getTakerFeeRate?.() ?? 0.0005,
+      };
+    const trailingPullbackPp = this.state.config.autoManagement?.defaultTrailingPullbackPp ?? 1.0;
+    const recCtMult = rec.rpiSnapshot?.ctMult && rec.rpiSnapshot.ctMult > 0 ? rec.rpiSnapshot.ctMult : 1;
+    const recContractNotional =
+      rec.rpiSnapshot?.ctVal && rec.rpiSnapshot.ctVal > 0
+        ? safePrice * rec.rpiSnapshot.ctVal * recCtMult
+        : 0;
+    const recMinPerGrid =
+      recContractNotional > 0 && recContractNotional < 200
+        ? Math.max(5.5, Number((recContractNotional * 1.05).toFixed(2)))
+        : 5.5;
+    const closedArchive =
+      this.getCombinedAttributionArchive?.() ?? this.state.attributionArchive ?? [];
+
+    const dynamicTpSl = computeDynamicTpSlPlan({
+      asset: this.assetSpec.asset,
+      botType: nextBotType,
+      direction: nextDirection,
+      currentPrice: safePrice,
+      minPx: nextMinPx,
+      maxPx: nextMaxPx,
+      gridNum: nextGridNum,
+      gridStepUSD: nextGridStepUSD,
+      marginUSD: simMarginUSD,
+      leverage: simLeverage,
+      volLeverageCap: volLevCap,
+      sizingSource: 'USER_CONFIG',
+      openPositionOnCreation: openPosEval.openPositionOnCreation,
+      atr1hPct,
+      atr15mPct,
+      makerFeeRate: feeRates.makerFeeRate,
+      takerFeeRate: feeRates.takerFeeRate,
+      spreadBps,
+      fundingRate8hPct: fundingRatePct,
+      trailingPullbackPp,
+      closedRecords: closedArchive,
+      minPerGridNotionalUSD: recMinPerGrid,
+    });
+    const calibratedSlMarginPct = dynamicTpSl.recommendedSlPct;
+    const calibratedTpMarginPct = dynamicTpSl.recommendedTpPct;
+
+    const rawSlStressTest = computeSlStressTest({
       asset: this.assetSpec.asset,
       currentPrice: safePrice,
       minPx: nextMinPx,
@@ -3778,13 +3821,12 @@ export class BtcXPerpSignalMonitor {
       atr1hPct,
       atr15mPct,
     });
-    const calibratedSlMarginPct = slStressTest.recommendedSlPct || BTC_SL_MARGIN_PCT;
+    const slStressTest = {
+      ...rawSlStressTest,
+      recommendedSlPct: calibratedSlMarginPct,
+      recommendedSlTriggerMovePct: parseFloat((calibratedSlMarginPct / Math.max(1, simLeverage)).toFixed(2)),
+    };
 
-    const feeRates = this.okxPort.getFeeRates?.() ??
-      this.trailingControlPort?.getFeeRates?.() ?? {
-        makerFeeRate: 0.0002,
-        takerFeeRate: this.trailingControlPort?.getTakerFeeRate?.() ?? 0.0005,
-      };
     const preTradeUnitEconomics = computePreTradeUnitEconomics({
       currentPrice: safePrice,
       gridStepUSD: nextGridStepUSD,
@@ -3796,9 +3838,9 @@ export class BtcXPerpSignalMonitor {
       spreadBps,
       fundingRate8hPct: fundingRatePct,
       botType: nextBotType,
+      targetTpMarginPct: calibratedTpMarginPct,
     });
 
-    const trailingPullbackPp = this.state.config.autoManagement?.defaultTrailingPullbackPp ?? 1.0;
     const directionalCalculation = computeDirectionalGridModel({
       asset: this.assetSpec.asset,
       botType: nextBotType,
@@ -3810,7 +3852,7 @@ export class BtcXPerpSignalMonitor {
       marginUSD: simMarginUSD,
       leverage: simLeverage,
       slMarginPct: calibratedSlMarginPct,
-      tpMarginPct: rec.tpMarginPct || BTC_TP_MARGIN_PCT,
+      tpMarginPct: calibratedTpMarginPct,
       openPositionOnCreation: openPosEval.openPositionOnCreation,
       makerFeeRate: feeRates.makerFeeRate,
       takerFeeRate: feeRates.takerFeeRate,
@@ -3857,6 +3899,30 @@ export class BtcXPerpSignalMonitor {
       });
       inverseOpenPositionOnCreation = invOpenPosEval.openPositionOnCreation;
       inverseOpenPositionOnCreationReason = invOpenPosEval.reason;
+      const invTpSl = computeDynamicTpSlPlan({
+        asset: this.assetSpec.asset,
+        botType: invBotType,
+        direction: invDirection,
+        currentPrice: safePrice,
+        minPx: invRange.minPx,
+        maxPx: invRange.maxPx,
+        gridNum: invRange.gridNum,
+        gridStepUSD: invRange.gridStepUSD,
+        marginUSD: simMarginUSD,
+        leverage: simLeverage,
+        volLeverageCap: volLevCap,
+        sizingSource: 'USER_CONFIG',
+        openPositionOnCreation: invOpenPosEval.openPositionOnCreation,
+        atr1hPct,
+        atr15mPct,
+        makerFeeRate: feeRates.makerFeeRate,
+        takerFeeRate: feeRates.takerFeeRate,
+        spreadBps,
+        fundingRate8hPct: fundingRatePct,
+        trailingPullbackPp,
+        closedRecords: closedArchive,
+        minPerGridNotionalUSD: recMinPerGrid,
+      });
       inverseDirectionalCalculation = computeDirectionalGridModel({
         asset: this.assetSpec.asset,
         botType: invBotType,
@@ -3867,8 +3933,8 @@ export class BtcXPerpSignalMonitor {
         maxPx: invRange.maxPx,
         marginUSD: simMarginUSD,
         leverage: simLeverage,
-        slMarginPct: calibratedSlMarginPct,
-        tpMarginPct: rec.tpMarginPct || BTC_TP_MARGIN_PCT,
+        slMarginPct: invTpSl.recommendedSlPct,
+        tpMarginPct: invTpSl.recommendedTpPct,
         openPositionOnCreation: invOpenPosEval.openPositionOnCreation,
         makerFeeRate: feeRates.makerFeeRate,
         takerFeeRate: feeRates.takerFeeRate,
@@ -3918,7 +3984,9 @@ export class BtcXPerpSignalMonitor {
       recommendedLeverage: sizing.recommendedLeverage,
       minMarginForFullGridsUSD: sizing.minMarginForFullGridsUSD,
       sizingNote: sizing.sizingNote,
+      tpMarginPct: calibratedTpMarginPct,
       slMarginPct: calibratedSlMarginPct,
+      dynamicTpSl,
       chosenDirectionProbabilityPct,
       probabilityEdgePct,
       initialScore,
@@ -10572,14 +10640,8 @@ export class BtcXPerpSignalMonitor {
         ctMult: rpiSnapshot?.ctMult,
       });
       const volLevCap = getVolatilityLeverageCap(volatilityRegime.regime);
-      const simMarginUSD =
-        this.assetSpec.asset === 'TOP_MOVER'
-          ? Math.max(rpiCfg.liveMarginUSDT, sizing.recommendedMarginUSD)
-          : rpiCfg.liveMarginUSDT;
-      const simLeverage =
-        this.assetSpec.asset === 'TOP_MOVER'
-          ? Math.min(volLevCap, Math.max(rpiCfg.liveLeverage, sizing.recommendedLeverage))
-          : Math.min(volLevCap, rpiCfg.liveLeverage);
+      const simMarginUSD = rpiCfg.liveMarginUSDT;
+      const simLeverage = Math.min(volLevCap, rpiCfg.liveLeverage);
 
       const eligibilityEval = evaluateLiveEligibility({
         recommendation: {
@@ -10631,7 +10693,52 @@ export class BtcXPerpSignalMonitor {
         finalScore,
       });
 
-      const slStressTest = computeSlStressTest({
+      const feeRates = this.okxPort.getFeeRates?.() ??
+        this.trailingControlPort?.getFeeRates?.() ?? {
+          makerFeeRate: 0.0002,
+          takerFeeRate: this.trailingControlPort?.getTakerFeeRate?.() ?? 0.0005,
+        };
+      const trailingPullbackPp = this.state.config.autoManagement?.defaultTrailingPullbackPp ?? 1.0;
+      const recCtMult = rpiSnapshot?.ctMult && rpiSnapshot.ctMult > 0 ? rpiSnapshot.ctMult : 1;
+      const recContractNotional =
+        rpiSnapshot?.ctVal && rpiSnapshot.ctVal > 0
+          ? currentPrice * rpiSnapshot.ctVal * recCtMult
+          : 0;
+      const recMinPerGrid =
+        recContractNotional > 0 && recContractNotional < 200
+          ? Math.max(5.5, Number((recContractNotional * 1.05).toFixed(2)))
+          : 5.5;
+      const closedArchive =
+        this.getCombinedAttributionArchive?.() ?? this.state.attributionArchive ?? [];
+
+      const dynamicTpSl = computeDynamicTpSlPlan({
+        asset: this.assetSpec.asset,
+        botType: botTypeEval.botType,
+        direction,
+        currentPrice,
+        minPx: effMinPx,
+        maxPx: effMaxPx,
+        gridNum: effGridNum,
+        gridStepUSD: effGridStepUSD,
+        marginUSD: simMarginUSD,
+        leverage: simLeverage,
+        volLeverageCap: volLevCap,
+        sizingSource: 'USER_CONFIG',
+        openPositionOnCreation: openPosEval.openPositionOnCreation,
+        atr1hPct: atr1h.atrPct,
+        atr15mPct: atr15m.atrPct,
+        makerFeeRate: feeRates.makerFeeRate,
+        takerFeeRate: feeRates.takerFeeRate,
+        spreadBps: extras.spreadBps,
+        fundingRate8hPct: extras.fundingRatePct,
+        trailingPullbackPp,
+        closedRecords: closedArchive,
+        minPerGridNotionalUSD: recMinPerGrid,
+      });
+      const calibratedSlMarginPct = dynamicTpSl.recommendedSlPct;
+      const calibratedTpMarginPct = dynamicTpSl.recommendedTpPct;
+
+      const rawSlStressTest = computeSlStressTest({
         asset: this.assetSpec.asset,
         currentPrice,
         minPx: effMinPx,
@@ -10644,13 +10751,12 @@ export class BtcXPerpSignalMonitor {
         atr1hPct: atr1h.atrPct,
         atr15mPct: atr15m.atrPct,
       });
-      const calibratedSlMarginPct = slStressTest.recommendedSlPct || BTC_SL_MARGIN_PCT;
+      const slStressTest = {
+        ...rawSlStressTest,
+        recommendedSlPct: calibratedSlMarginPct,
+        recommendedSlTriggerMovePct: parseFloat((calibratedSlMarginPct / Math.max(1, simLeverage)).toFixed(2)),
+      };
 
-      const feeRates = this.okxPort.getFeeRates?.() ??
-        this.trailingControlPort?.getFeeRates?.() ?? {
-          makerFeeRate: 0.0002,
-          takerFeeRate: this.trailingControlPort?.getTakerFeeRate?.() ?? 0.0005,
-        };
       const preTradeUnitEconomics = computePreTradeUnitEconomics({
         currentPrice,
         gridStepUSD: effGridStepUSD,
@@ -10662,6 +10768,7 @@ export class BtcXPerpSignalMonitor {
         spreadBps: extras.spreadBps,
         fundingRate8hPct: extras.fundingRatePct,
         botType: botTypeEval.botType,
+        targetTpMarginPct: calibratedTpMarginPct,
       });
 
       const gridDec = this.getGridDecimals(currentPrice);
@@ -10676,7 +10783,7 @@ export class BtcXPerpSignalMonitor {
         marginUSD: simMarginUSD,
         leverage: simLeverage,
         slMarginPct: calibratedSlMarginPct,
-        tpMarginPct: BTC_TP_MARGIN_PCT,
+        tpMarginPct: calibratedTpMarginPct,
         openPositionOnCreation: openPosEval.openPositionOnCreation,
         makerFeeRate: feeRates.makerFeeRate,
         takerFeeRate: feeRates.takerFeeRate,
@@ -10684,7 +10791,7 @@ export class BtcXPerpSignalMonitor {
         fundingRate8hPct: extras.fundingRatePct,
         atr1hPct: atr1h.atrPct,
         atr15mPct: atr15m.atrPct,
-        trailingPullbackPp: this.state.config.autoManagement?.defaultTrailingPullbackPp ?? 1.0,
+        trailingPullbackPp,
         priceDecimals: pxDec,
         gridDecimals: gridDec,
       });
@@ -10742,6 +10849,31 @@ export class BtcXPerpSignalMonitor {
         inverseOpenPositionOnCreation = invOpenPosEval.openPositionOnCreation;
         inverseOpenPositionOnCreationReason = invOpenPosEval.reason;
 
+        const invTpSl = computeDynamicTpSlPlan({
+          asset: this.assetSpec.asset,
+          botType: invBotType,
+          direction: invDirection,
+          currentPrice,
+          minPx: invRange.minPx,
+          maxPx: invRange.maxPx,
+          gridNum: invRange.gridNum,
+          gridStepUSD: invRange.gridStepUSD,
+          marginUSD: simMarginUSD,
+          leverage: simLeverage,
+          volLeverageCap: volLevCap,
+          sizingSource: 'USER_CONFIG',
+          openPositionOnCreation: invOpenPosEval.openPositionOnCreation,
+          atr1hPct: atr1h.atrPct,
+          atr15mPct: atr15m.atrPct,
+          makerFeeRate: feeRates.makerFeeRate,
+          takerFeeRate: feeRates.takerFeeRate,
+          spreadBps: extras.spreadBps,
+          fundingRate8hPct: extras.fundingRatePct,
+          trailingPullbackPp,
+          closedRecords: closedArchive,
+          minPerGridNotionalUSD: recMinPerGrid,
+        });
+
         inverseDirectionalCalculation = computeDirectionalGridModel({
           asset: this.assetSpec.asset,
           botType: invBotType,
@@ -10752,8 +10884,8 @@ export class BtcXPerpSignalMonitor {
           maxPx: invRange.maxPx,
           marginUSD: simMarginUSD,
           leverage: simLeverage,
-          slMarginPct: calibratedSlMarginPct,
-          tpMarginPct: BTC_TP_MARGIN_PCT,
+          slMarginPct: invTpSl.recommendedSlPct,
+          tpMarginPct: invTpSl.recommendedTpPct,
           openPositionOnCreation: invOpenPosEval.openPositionOnCreation,
           makerFeeRate: feeRates.makerFeeRate,
           takerFeeRate: feeRates.takerFeeRate,
@@ -10761,7 +10893,7 @@ export class BtcXPerpSignalMonitor {
           fundingRate8hPct: extras.fundingRatePct,
           atr1hPct: atr1h.atrPct,
           atr15mPct: atr15m.atrPct,
-          trailingPullbackPp: this.state.config.autoManagement?.defaultTrailingPullbackPp ?? 1.0,
+          trailingPullbackPp,
           priceDecimals: pxDec,
           gridDecimals: gridDec,
         });
@@ -10807,9 +10939,10 @@ export class BtcXPerpSignalMonitor {
         recommendedLeverage: sizing.recommendedLeverage,
         minMarginForFullGridsUSD: sizing.minMarginForFullGridsUSD,
         sizingNote: sizing.sizingNote,
-        tpMarginPct: BTC_TP_MARGIN_PCT,
+        tpMarginPct: calibratedTpMarginPct,
         slMarginPct: calibratedSlMarginPct,
         tpSlBasis: 'INVESTED_MARGIN',
+        dynamicTpSl,
         probabilityStatus: calibration.status,
         longProbabilityPct: calibration.longProbabilityPct,
         shortProbabilityPct: calibration.shortProbabilityPct,
@@ -11301,12 +11434,16 @@ export class BtcXPerpSignalMonitor {
       ? ` | Fade ${inv.direction}: $${inv.minPx.toFixed(gridDec)}–$${inv.maxPx.toFixed(gridDec)}`
       : '';
 
+    const rrNote = rec.dynamicTpSl
+      ? ` (R:R Net ${rec.dynamicTpSl.netRiskRewardRatio.toFixed(2)}:1)`
+      : '';
+
     return (
       `${header}\n` +
       `Tip: ${rec.recommendedBotType || 'Neutral Grid'} · Open a position on creation: ${rec.openPositionOnCreation ? 'DA (ON)' : 'NU (OFF)'}\n` +
       `Interval: $${rec.minPx.toFixed(gridDec)}–$${rec.maxPx.toFixed(gridDec)} | ${rec.gridNum} grile (pas $${rec.gridStepUSD.toFixed(stepDec)}${rec.gridStepPct ? ` / ${rec.gridStepPct.toFixed(2)}%` : ''})\n` +
       sizingLine +
-      `Preț: $${rec.currentPrice.toFixed(pxDec)} | TP ${rec.tpMarginPct}% / SL ${rec.slMarginPct}% marjă\n` +
+      `Preț: $${rec.currentPrice.toFixed(pxDec)} | TP ${rec.tpMarginPct}% / SL ${rec.slMarginPct}% marjă${rrNote}\n` +
       `Trailing: ${trailingLine}${fadeSuffix}\n` +
       `Scor: ${scoreStr} (RPI ${rpiAdjStr}) | Prob: ${probStr}` +
       riskLine

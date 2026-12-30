@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import {
   BtcSignalsFullStatus,
   BtcSignalsStatusSummary,
+  BtcSignalRecommendation,
   BtcTelegramPreferences,
   BtcMonitoredBot,
   BtcSignalHistoryEntry,
@@ -76,6 +77,15 @@ import {
   volatilityRegimeBadgeClass,
 } from './xPerpUiHelpers';
 import { ConfirmActionModal, PendingConfirmAction } from './ConfirmActionModal';
+import {
+  computeDirectionalGridModel,
+  computeDynamicTpSlPlan,
+  computePreTradeUnitEconomics,
+  computeSlStressTest,
+} from '../server/engine/grid/xPerpAnalytics';
+
+const getUiVolLeverageCap = (regime?: string): number =>
+  regime === 'EXTREME' ? 5 : regime === 'HIGH' ? 6 : 20;
 
 export interface XPerpBuilderParams {
   asset?: XPerpAssetKey;
@@ -230,6 +240,244 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
     topMoverSummary?.baseSymbol ||
     (statusByAsset.TOP_MOVER?.baseSymbol ?? 'TOP 24H');
   const selectedShortLabel = shortAssetLabelFor(selectedAsset, effectiveSelectedSum, status);
+
+  const rawRec = status?.activeRecommendation || null;
+  const savedUserMarginUSD = Math.max(
+    5,
+    Math.min(10_000, Number(rpiConfig?.liveMarginUSDT ?? status?.config?.rpi?.liveMarginUSDT) || 25)
+  );
+  const savedUserLeverage = Math.max(
+    1,
+    Math.min(20, Math.round(Number(rpiConfig?.liveLeverage ?? status?.config?.rpi?.liveLeverage) || 3))
+  );
+  const parsedMarginInput = Number(liveMarginInput);
+  const parsedLevInput = Number(liveLeverageInput);
+  const effectiveMarginUSD =
+    liveMarginInput.trim() !== '' && Number.isFinite(parsedMarginInput)
+      ? Math.max(5, Math.min(10_000, parsedMarginInput))
+      : savedUserMarginUSD;
+  const effectiveLeverage =
+    liveLeverageInput.trim() !== '' && Number.isFinite(parsedLevInput)
+      ? Math.max(1, Math.min(20, Math.round(parsedLevInput)))
+      : savedUserLeverage;
+  const hasUnsavedSizingChanges =
+    Math.abs(effectiveMarginUSD - savedUserMarginUSD) >= 0.01 ||
+    effectiveLeverage !== savedUserLeverage;
+
+  const effectiveRec = useMemo<BtcSignalRecommendation | null>(() => {
+    if (!rawRec) return null;
+
+    const closedRecords =
+      combinedAttributionRecords.length > 0
+        ? combinedAttributionRecords
+        : status?.attributionRecords ?? [];
+    const volLevCap = getUiVolLeverageCap(rawRec.volatilityRegime?.regime);
+    const simMarginUSD = effectiveMarginUSD;
+    const simLeverage = hasUnsavedSizingChanges
+      ? effectiveLeverage
+      : Math.min(volLevCap, effectiveLeverage);
+
+    const ctMult =
+      rawRec.rpiSnapshot?.ctMult && rawRec.rpiSnapshot.ctMult > 0
+        ? rawRec.rpiSnapshot.ctMult
+        : 1;
+    const contractNotional =
+      rawRec.rpiSnapshot?.ctVal && rawRec.rpiSnapshot.ctVal > 0
+        ? rawRec.currentPrice * rawRec.rpiSnapshot.ctVal * ctMult
+        : 0;
+    const minPerGridNotionalUSD =
+      contractNotional > 0 && contractNotional < 200
+        ? Math.max(5.5, Number((contractNotional * 1.05).toFixed(2)))
+        : 5.5;
+
+    const matchesOptim =
+      rawRec.recommendedMarginUSD !== undefined &&
+      rawRec.recommendedLeverage !== undefined &&
+      Math.abs(simMarginUSD - rawRec.recommendedMarginUSD) < 0.5 &&
+      simLeverage === rawRec.recommendedLeverage;
+    const sizingSource: 'USER_CONFIG' | 'USER_INPUT' | 'OPTIM_PRESET' = !hasUnsavedSizingChanges
+      ? 'USER_CONFIG'
+      : matchesOptim
+      ? 'OPTIM_PRESET'
+      : 'USER_INPUT';
+
+    const botType = rawRec.recommendedBotType || 'Neutral Grid';
+    const atr1hPct = rawRec.indicators?.atr1hPct ?? 1.5;
+    const atr15mPct = rawRec.indicators?.atr15mPct ?? atr1hPct * 0.45;
+    const makerFeeRate = rawRec.preTradeUnitEconomics
+      ? rawRec.preTradeUnitEconomics.makerFeeRatePct / 100
+      : 0.0002;
+    const takerFeeRate = rawRec.preTradeUnitEconomics
+      ? rawRec.preTradeUnitEconomics.takerFeeRatePct / 100
+      : 0.0005;
+    const spreadBps =
+      rawRec.preTradeUnitEconomics?.spreadBps ?? rawRec.indicators?.spreadBps ?? 1.5;
+    const fundingRate8hPct =
+      rawRec.preTradeUnitEconomics?.fundingRate8hPct ?? rawRec.indicators?.fundingRatePct ?? 0;
+    const trailingPullbackPp = status?.config?.autoManagement?.defaultTrailingPullbackPp ?? 1.0;
+
+    const dynamicTpSl = computeDynamicTpSlPlan({
+      asset: rawRec.asset,
+      botType,
+      direction: rawRec.direction,
+      currentPrice: rawRec.currentPrice,
+      minPx: rawRec.minPx,
+      maxPx: rawRec.maxPx,
+      gridNum: rawRec.gridNum,
+      gridStepUSD: rawRec.gridStepUSD,
+      marginUSD: simMarginUSD,
+      leverage: simLeverage,
+      volLeverageCap: volLevCap,
+      sizingSource,
+      openPositionOnCreation: Boolean(rawRec.openPositionOnCreation),
+      atr1hPct,
+      atr15mPct,
+      makerFeeRate,
+      takerFeeRate,
+      spreadBps,
+      fundingRate8hPct,
+      trailingPullbackPp,
+      closedRecords,
+      calibration: closedRecords.length === 0 ? rawRec.dynamicTpSl?.calibration : undefined,
+      minPerGridNotionalUSD,
+    });
+
+    const rawSlStressTest = computeSlStressTest({
+      asset: rawRec.asset,
+      currentPrice: rawRec.currentPrice,
+      minPx: rawRec.minPx,
+      maxPx: rawRec.maxPx,
+      gridNum: rawRec.gridNum,
+      botType,
+      openPositionOnCreation: Boolean(rawRec.openPositionOnCreation),
+      marginUSD: simMarginUSD,
+      leverage: simLeverage,
+      atr1hPct,
+      atr15mPct,
+    });
+    const slStressTest = {
+      ...rawSlStressTest,
+      recommendedSlPct: dynamicTpSl.recommendedSlPct,
+      recommendedSlTriggerMovePct: parseFloat(
+        (dynamicTpSl.recommendedSlPct / simLeverage).toFixed(2)
+      ),
+    };
+
+    const preTradeUnitEconomics = computePreTradeUnitEconomics({
+      currentPrice: rawRec.currentPrice,
+      gridStepUSD: rawRec.gridStepUSD,
+      gridNum: rawRec.gridNum,
+      marginUSD: simMarginUSD,
+      leverage: simLeverage,
+      makerFeeRate,
+      takerFeeRate,
+      spreadBps,
+      fundingRate8hPct,
+      botType,
+      targetTpMarginPct: dynamicTpSl.recommendedTpPct,
+    });
+
+    const pxDec = computeAdaptivePriceDecimals(rawRec.currentPrice, rawRec.asset);
+    const gridDec = computeAdaptiveGridDecimals(rawRec.currentPrice, rawRec.asset);
+
+    const directionalCalculation = rawRec.directionalCalculation
+      ? computeDirectionalGridModel({
+          asset: rawRec.asset,
+          botType,
+          openPrice: rawRec.currentPrice,
+          rangeSpanUSD: rawRec.rangeSpanUSD,
+          gridNum: rawRec.gridNum,
+          minPx: rawRec.minPx,
+          maxPx: rawRec.maxPx,
+          marginUSD: simMarginUSD,
+          leverage: simLeverage,
+          slMarginPct: dynamicTpSl.recommendedSlPct,
+          tpMarginPct: dynamicTpSl.recommendedTpPct,
+          openPositionOnCreation: Boolean(rawRec.openPositionOnCreation),
+          makerFeeRate,
+          takerFeeRate,
+          spreadBps,
+          fundingRate8hPct,
+          atr1hPct,
+          atr15mPct,
+          trailingPullbackPp,
+          priceDecimals: pxDec,
+          gridDecimals: gridDec,
+        })
+      : undefined;
+
+    let inverseDirectionalCalculation = rawRec.inverseDirectionalCalculation;
+    if (rawRec.inverseDirectionalCalculation) {
+      const invModel = rawRec.inverseDirectionalCalculation;
+      const invDyn = computeDynamicTpSlPlan({
+        asset: rawRec.asset,
+        botType: invModel.strategyType,
+        direction: invModel.direction,
+        currentPrice: rawRec.currentPrice,
+        minPx: invModel.minPx,
+        maxPx: invModel.maxPx,
+        gridNum: invModel.gridNum,
+        gridStepUSD: invModel.gridStepUSD,
+        marginUSD: simMarginUSD,
+        leverage: simLeverage,
+        volLeverageCap: volLevCap,
+        sizingSource,
+        openPositionOnCreation: Boolean(rawRec.inverseOpenPositionOnCreation),
+        atr1hPct,
+        atr15mPct,
+        makerFeeRate,
+        takerFeeRate,
+        spreadBps,
+        fundingRate8hPct,
+        trailingPullbackPp,
+        closedRecords,
+        calibration: closedRecords.length === 0 ? rawRec.dynamicTpSl?.calibration : undefined,
+        minPerGridNotionalUSD,
+      });
+      inverseDirectionalCalculation = computeDirectionalGridModel({
+        asset: rawRec.asset,
+        botType: invModel.strategyType,
+        openPrice: rawRec.currentPrice,
+        rangeSpanUSD: invModel.rangeSpanUSD,
+        gridNum: invModel.gridNum,
+        minPx: invModel.minPx,
+        maxPx: invModel.maxPx,
+        marginUSD: simMarginUSD,
+        leverage: simLeverage,
+        slMarginPct: invDyn.recommendedSlPct,
+        tpMarginPct: invDyn.recommendedTpPct,
+        openPositionOnCreation: Boolean(rawRec.inverseOpenPositionOnCreation),
+        makerFeeRate,
+        takerFeeRate,
+        spreadBps,
+        fundingRate8hPct,
+        atr1hPct,
+        atr15mPct,
+        trailingPullbackPp,
+        priceDecimals: pxDec,
+        gridDecimals: gridDec,
+      });
+    }
+
+    return {
+      ...rawRec,
+      tpMarginPct: dynamicTpSl.recommendedTpPct,
+      slMarginPct: dynamicTpSl.recommendedSlPct,
+      dynamicTpSl,
+      slStressTest,
+      preTradeUnitEconomics,
+      directionalCalculation,
+      inverseDirectionalCalculation,
+    };
+  }, [
+    rawRec,
+    effectiveMarginUSD,
+    effectiveLeverage,
+    hasUnsavedSizingChanges,
+    combinedAttributionRecords,
+    status?.attributionRecords,
+    status?.config?.autoManagement?.defaultTrailingPullbackPp,
+  ]);
 
   const applyServerOverview = useCallback((data: any) => {
     if (data?.summaries) {
@@ -707,6 +955,8 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
               }.`
             : patch.cooldownMinutes !== undefined
             ? `Cooldown după oprire la contra-semnal (${targetAsset}) setat la ${patch.cooldownMinutes} min.`
+            : patch.rpi?.liveMarginUSDT !== undefined || patch.rpi?.liveLeverage !== undefined
+            ? `Marjă & Levier salvate (${patch.rpi?.liveMarginUSDT ?? effectiveMarginUSD} USDC @ ${patch.rpi?.liveLeverage ?? effectiveLeverage}x) — calcule TP/SL actualizate.`
             : `Preferințele ${targetAsset} / Automatizare au fost salvate.`;
         onNotify({ type: 'success', text: notifyMsg });
         if (patch.topMoverSelection !== undefined && targetAsset === 'TOP_MOVER') {
@@ -963,10 +1213,11 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
   };
 
   const handleCopyManualParams = () => {
-    const rec = status?.activeRecommendation;
-    if (!rec) return;
-    const tr = rec.trailingRecommendation;
-    const dc = rec.directionalCalculation;
+    const recToCopy = effectiveRec || status?.activeRecommendation;
+    if (!recToCopy) return;
+    const tr = recToCopy.trailingRecommendation;
+    const dc = recToCopy.directionalCalculation;
+    const dyn = recToCopy.dynamicTpSl;
     const extSuffix = tr?.favorableExtensionGrids ? ` (+${tr.favorableExtensionGrids} grile)` : '';
     const trailingCopyText = !tr
       ? '—'
@@ -983,7 +1234,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
       : tr.adverseTrailingThresholdPx
       ? `Prag advers: ${formatPlainNumber(tr.adverseTrailingThresholdPx, gridBoundDecimals)}`
       : '—';
-    const inv = rec.inverseDirectionalCalculation;
+    const inv = recToCopy.inverseDirectionalCalculation;
     const directionalExtra = dc
       ? [
           `Model asimetric ${dc.strategyType}: Favorabil ${dc.favorableRoomPctOfBand}% (${formatPlainNumber(dc.favorableRoomUSD, gridBoundDecimals)}) / Advers ${dc.adverseRoomPctOfBand}% (${formatPlainNumber(dc.adverseRoomUSD, gridBoundDecimals)}, prag ${dc.effectiveAdverseOffsetPct}%)`,
@@ -993,7 +1244,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
             ? [
                 `--- FADE (Direcție inversă: ${inv.strategyType} · ${inv.direction}) ---`,
                 `Fade Preț minim: ${formatPlainNumber(inv.minPx, gridBoundDecimals)} · Preț maxim: ${formatPlainNumber(inv.maxPx, gridBoundDecimals)} · ${inv.gridNum} grile (pas ${formatPlainNumber(inv.gridStepUSD, stepDecimals)}, lățime ${formatPlainNumber(inv.rangeSpanUSD, gridBoundDecimals)})`,
-                `Fade Open position on creation: ${rec.inverseOpenPositionOnCreation ? 'DA (ON)' : 'NU (OFF)'}`,
+                `Fade Open position on creation: ${recToCopy.inverseOpenPositionOnCreation ? 'DA (ON)' : 'NU (OFF)'}`,
                 `Fade Trailing ${inv.direction === 'SHORT' ? 'Down' : 'Up'} (+${inv.favorableExtensionGrids}g): ${formatPlainNumber(inv.favorableTrailingTargetPx, gridBoundDecimals)} (Bandă ${formatPlainNumber(inv.shiftedBandAfterExtension.minPx, gridBoundDecimals)}–${formatPlainNumber(inv.shiftedBandAfterExtension.maxPx, gridBoundDecimals)}) · Prag advers: ${formatPlainNumber(inv.adverseTrailingThresholdPx, gridBoundDecimals)}`,
                 `Fade SL -${inv.slMarginPct}% (-${inv.slLossUSD} USDC @ ${formatPlainNumber(inv.slPriceEffectiveExposure, priceDecimals)}) | TP +${inv.tpMarginPct}% (+${inv.netEstimatedProfitUSD.toFixed(2)} USDC net) · R:R net ${inv.netRiskRewardRatio}:1`,
               ]
@@ -1001,22 +1252,32 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
         ]
       : [];
     const text = [
-      `Instrument: ${displayInstrument} (${rec.instId})`,
-      `Tip bot recomandat: ${rec.recommendedBotType || 'Neutral Grid'}`,
-      `Direcție: ${rec.direction}`,
-      `Open a position on creation: ${rec.openPositionOnCreation ? 'DA (ON)' : 'NU (OFF)'}${rec.openPositionOnCreationReason ? ` — ${rec.openPositionOnCreationReason}` : ''}`,
+      `Instrument: ${displayInstrument} (${recToCopy.instId})`,
+      `Tip bot recomandat: ${recToCopy.recommendedBotType || 'Neutral Grid'}`,
+      `Direcție: ${recToCopy.direction}`,
+      `Open a position on creation: ${recToCopy.openPositionOnCreation ? 'DA (ON)' : 'NU (OFF)'}${recToCopy.openPositionOnCreationReason ? ` — ${recToCopy.openPositionOnCreationReason}` : ''}`,
       `Trailing Up/Down: ${trailingCopyText}`,
-      `Scor: ${rec.finalScore ?? '—'} (Inițial ${rec.initialScore ?? '—'}, RPI ${rec.rpiAdjustment !== undefined ? (rec.rpiAdjustment >= 0 ? `+${rec.rpiAdjustment}` : rec.rpiAdjustment) : '0'})`,
-      `Preț minim: ${formatPlainNumber(rec.minPx, gridBoundDecimals)}`,
-      `Preț maxim: ${formatPlainNumber(rec.maxPx, gridBoundDecimals)}`,
-      `Număr grile: ${rec.gridNum} (pas ${formatPlainNumber(rec.gridStepUSD, stepDecimals)}${rec.gridStepPct ? ` / ${rec.gridStepPct.toFixed(2)}%` : ''})`,
-      ...(rec.recommendedMarginUSD && rec.recommendedLeverage
+      `Scor: ${recToCopy.finalScore ?? '—'} (Inițial ${recToCopy.initialScore ?? '—'}, RPI ${recToCopy.rpiAdjustment !== undefined ? (recToCopy.rpiAdjustment >= 0 ? `+${recToCopy.rpiAdjustment}` : recToCopy.rpiAdjustment) : '0'})`,
+      `Preț minim: ${formatPlainNumber(recToCopy.minPx, gridBoundDecimals)}`,
+      `Preț maxim: ${formatPlainNumber(recToCopy.maxPx, gridBoundDecimals)}`,
+      `Număr grile: ${recToCopy.gridNum} (pas ${formatPlainNumber(recToCopy.gridStepUSD, stepDecimals)}${recToCopy.gridStepPct ? ` / ${recToCopy.gridStepPct.toFixed(2)}%` : ''})`,
+      ...(dyn
         ? [
-            `Sizing optim recomandat: ${rec.recommendedMarginUSD} USDC @ ${rec.recommendedLeverage}x (min pt. ${rec.gridNum} grile: ${rec.minMarginForFullGridsUSD ?? rec.recommendedMarginUSD} USDC)`,
+            `Sizing activ (calcule): ${dyn.simulatedMarginUSD} USDC @ ${dyn.simulatedLeverage}x (max ~${dyn.maxAffordableGridsAtSizing}/${recToCopy.gridNum} grile)`,
           ]
         : []),
-      `Take Profit: ${rec.tpMarginPct}% din invested margin`,
-      `Stop Loss: ${rec.slMarginPct}% din invested margin`,
+      ...(recToCopy.recommendedMarginUSD && recToCopy.recommendedLeverage
+        ? [
+            `Sizing optim recomandat: ${recToCopy.recommendedMarginUSD} USDC @ ${recToCopy.recommendedLeverage}x (min pt. ${recToCopy.gridNum} grile: ${recToCopy.minMarginForFullGridsUSD ?? recToCopy.recommendedMarginUSD} USDC)`,
+          ]
+        : []),
+      `Take Profit: ${recToCopy.tpMarginPct}% din invested margin`,
+      `Stop Loss: ${recToCopy.slMarginPct}% din invested margin`,
+      ...(dyn
+        ? [
+            `Calibrare TP/SL: ${dyn.basisLabel} · R:R Net ${dyn.netRiskRewardRatio.toFixed(2)}:1 (Capăt Min -${dyn.bandEdgeLossAtMinPct}% / Max -${dyn.bandEdgeLossAtMaxPct}% · ATR ≥${dyn.atrSlFloorPct}% · SL preț ~${formatPlainNumber(dyn.slTriggerPxApprox, priceDecimals)})`,
+          ]
+        : []),
       ...directionalExtra,
     ].join('\n');
     try {
@@ -1177,7 +1438,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
     }
   };
 
-  const rec = status?.activeRecommendation || null;
+  const rec = effectiveRec;
   const rpiSnap = status?.rpiSnapshot || rec?.rpiSnapshot || null;
   const ind = rec?.indicators || null;
   const cal = rec?.calibration || null;
@@ -1489,7 +1750,9 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                 </div>
               </div>
               <div className="bg-zinc-950 border border-zinc-800 rounded p-2">
-                <div className="text-[10px] text-zinc-400">SL -2.5% Marjă</div>
+                <div className="text-[10px] text-zinc-400">
+                  SL -{rec.directionalCalculation.slMarginPct}% Marjă
+                </div>
                 <div className="text-rose-400 font-bold">
                   -${rec.directionalCalculation.slLossUSD.toFixed(2)} @{' '}
                   {formatPlainNumber(rec.directionalCalculation.slPriceEffectiveExposure, priceDecimals)}
@@ -1500,7 +1763,9 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                 </div>
               </div>
               <div className="bg-zinc-950 border border-zinc-800 rounded p-2">
-                <div className="text-[10px] text-zinc-400">TP +5% Net Est.</div>
+                <div className="text-[10px] text-zinc-400">
+                  TP +{rec.directionalCalculation.tpMarginPct}% Net Est.
+                </div>
                 <div className="text-emerald-400 font-bold">
                   +${rec.directionalCalculation.netEstimatedProfitUSD.toFixed(2)} (+
                   {rec.directionalCalculation.netEstimatedProfitMarginPct.toFixed(2)}%)
@@ -1563,7 +1828,9 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                     </div>
                   </div>
                   <div className="bg-zinc-950 border border-zinc-800 rounded p-2">
-                    <div className="text-[10px] text-zinc-400">Fade SL -2.5% Marjă</div>
+                    <div className="text-[10px] text-zinc-400">
+                      Fade SL -{rec.inverseDirectionalCalculation.slMarginPct}% Marjă
+                    </div>
                     <div className="text-rose-400 font-bold">
                       -${rec.inverseDirectionalCalculation.slLossUSD.toFixed(2)} @{' '}
                       {formatPlainNumber(rec.inverseDirectionalCalculation.slPriceEffectiveExposure, priceDecimals)}
@@ -1574,7 +1841,9 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                     </div>
                   </div>
                   <div className="bg-zinc-950 border border-zinc-800 rounded p-2">
-                    <div className="text-[10px] text-zinc-400">Fade TP +5% Net &amp; R:R</div>
+                    <div className="text-[10px] text-zinc-400">
+                      Fade TP +{rec.inverseDirectionalCalculation.tpMarginPct}% Net &amp; R:R
+                    </div>
                     <div className="text-emerald-400 font-bold">
                       +${rec.inverseDirectionalCalculation.netEstimatedProfitUSD.toFixed(2)} · Net{' '}
                       {rec.inverseDirectionalCalculation.netRiskRewardRatio.toFixed(2)} : 1
@@ -1662,7 +1931,8 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                 <div className="bg-zinc-950 border border-zinc-800 rounded p-2">
                   <div className="text-[10px] text-zinc-400">Break-Even Cicluri</div>
                   <div className="text-white font-bold">
-                    Fee: {rec.preTradeUnitEconomics.breakEvenFeeCoverCycles ?? '—'} · TP5%:{' '}
+                    Fee: {rec.preTradeUnitEconomics.breakEvenFeeCoverCycles ?? '—'} · TP{' '}
+                    {rec.tpMarginPct}%:{' '}
                     {rec.preTradeUnitEconomics.breakEvenCyclesForTp5 ?? '—'}
                   </div>
                   <div className="text-[10px] text-zinc-500">
@@ -3129,18 +3399,38 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                     className="w-14 bg-transparent font-mono text-white text-right focus:outline-none"
                   />
                 </label>
-                <label className="flex items-center gap-1 bg-black border border-zinc-700 rounded px-2 py-1">
-                  <span className="text-[11px] text-zinc-400">Lev</span>
-                  <input
-                    type="number"
-                    min={1}
-                    max={20}
-                    value={liveLeverageInput}
-                    onChange={(e) => setLiveLeverageInput(e.target.value)}
-                    className="w-10 bg-transparent font-mono text-white text-right focus:outline-none"
-                  />
-                  <span className="text-[11px] text-zinc-400">x</span>
-                </label>
+                <div className="flex items-center gap-1 bg-black border border-zinc-700 rounded px-2 py-1">
+                  <label className="flex items-center gap-1">
+                    <span className="text-[11px] text-zinc-400">Lev</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={20}
+                      value={liveLeverageInput}
+                      onChange={(e) => setLiveLeverageInput(e.target.value)}
+                      className="w-10 bg-transparent font-mono text-white text-right focus:outline-none"
+                    />
+                    <span className="text-[11px] text-zinc-400">x</span>
+                  </label>
+                  {hasUnsavedSizingChanges && (
+                    <button
+                      type="button"
+                      disabled={isSavingConfig}
+                      onClick={() =>
+                        void handleUpdateConfig({
+                          rpi: {
+                            liveMarginUSDT: effectiveMarginUSD,
+                            liveLeverage: effectiveLeverage,
+                          },
+                        })
+                      }
+                      title="Salvează Marja și Levierul în configurația activă și sincronizează serverul"
+                      className="px-1.5 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 font-bold text-[10px] cursor-pointer disabled:opacity-40 whitespace-nowrap"
+                    >
+                      Salvează
+                    </button>
+                  )}
+                </div>
                 <div className="flex items-center gap-1 bg-black border border-zinc-700 rounded px-2 py-1">
                   <span className="text-[11px] text-zinc-400">Grile</span>
                   <input
@@ -3432,8 +3722,26 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                         ).toFixed(2)}
                         %/g
                       </div>
+                      {rec.dynamicTpSl && (
+                        <div className="text-[10px] font-mono text-zinc-300 mt-0.5 leading-tight">
+                          Activ:{' '}
+                          <strong className="text-white">
+                            {rec.dynamicTpSl.simulatedMarginUSD} USDC @ {rec.dynamicTpSl.simulatedLeverage}x
+                          </strong>{' '}
+                          (~
+                          {(
+                            (rec.dynamicTpSl.simulatedMarginUSD * rec.dynamicTpSl.simulatedLeverage) /
+                            Math.max(2, rec.gridNum)
+                          ).toFixed(1)}{' '}
+                          USDC/g ·{' '}
+                          {rec.dynamicTpSl.maxAffordableGridsAtSizing >= rec.gridNum
+                            ? `toate ${rec.gridNum}g`
+                            : `max ~${rec.dynamicTpSl.maxAffordableGridsAtSizing}g`}
+                          )
+                        </div>
+                      )}
                       {rec.sizingNote && (
-                        <div className="text-[10px] text-cyan-300/90 mt-0.5 leading-tight">
+                        <div className="text-[10px] text-cyan-300/80 mt-0.5 leading-tight">
                           {rec.sizingNote}
                         </div>
                       )}
@@ -3449,22 +3757,75 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                   </div>
 
                   <div className="bg-black/60 border border-zinc-800 rounded p-2.5 flex flex-col justify-between">
-                    <div>
+                    <div className="space-y-0.5">
                       <div className="text-[11px] text-zinc-400">TP / SL (Invested Margin)</div>
-                      <div className="font-mono font-bold text-sm mt-0.5">
+                      <div className="font-mono font-bold text-sm">
                         <span className="text-emerald-400">TP {rec.tpMarginPct}%</span>
                         <span className="text-zinc-600"> / </span>
                         <span className="text-rose-400">SL {rec.slMarginPct}%</span>
                       </div>
-                      <div className="text-[10px] text-zinc-500 mt-0.5 font-mono">
-                        {rec.directionalCalculation
-                          ? `R:R Net ${rec.directionalCalculation.netRiskRewardRatio.toFixed(2)}:1`
-                          : 'tpRatio / slRatio'}
-                      </div>
+                      {rec.dynamicTpSl ? (
+                        <>
+                          <div className="text-[10px] font-mono text-zinc-300">
+                            <span
+                              className={
+                                rec.dynamicTpSl.netRiskRewardRatio >= 0.9
+                                  ? 'text-emerald-300 font-bold'
+                                  : rec.dynamicTpSl.netRiskRewardRatio >= 0.7
+                                  ? 'text-cyan-300 font-bold'
+                                  : 'text-amber-300 font-bold'
+                              }
+                            >
+                              R:R Net {rec.dynamicTpSl.netRiskRewardRatio.toFixed(2)}:1
+                            </span>
+                            <span className="text-zinc-500">
+                              {' '}
+                              · {rec.dynamicTpSl.simulatedMarginUSD} USDC @ {rec.dynamicTpSl.simulatedLeverage}x
+                            </span>
+                          </div>
+                          <div className="text-[10px] font-mono text-zinc-400 leading-tight">
+                            Capăt Min -{rec.dynamicTpSl.bandEdgeLossAtMinPct.toFixed(1)}% / Max -
+                            {rec.dynamicTpSl.bandEdgeLossAtMaxPct.toFixed(1)}% · ATR ≥
+                            {rec.dynamicTpSl.atrSlFloorPct}% · SL ~
+                            {formatPlainNumber(rec.dynamicTpSl.slTriggerPxApprox, priceDecimals)}
+                          </div>
+                          <div className="text-[10px] text-zinc-500 leading-tight">
+                            {rec.dynamicTpSl.basisLabel}
+                            {rec.dynamicTpSl.calibration.status === 'ACTIVE'
+                              ? ` · Win ${rec.dynamicTpSl.calibration.winRatePct}%`
+                              : ''}
+                            {' · '}Trail +{rec.dynamicTpSl.trailingTpTriggerPct}%
+                          </div>
+                          {rec.dynamicTpSl.sizingWarnings.length > 0 && (
+                            <div className="pt-1 mt-1 border-t border-zinc-800/80 space-y-0.5 text-[10px] leading-tight">
+                              {rec.dynamicTpSl.sizingWarnings.map((warn, idx) => (
+                                <div
+                                  key={idx}
+                                  className={
+                                    rec.dynamicTpSl!.isAggressiveHighRiskSl
+                                      ? 'text-rose-300'
+                                      : 'text-amber-300'
+                                  }
+                                >
+                                  ⚠ {warn}
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </>
+                      ) : (
+                        <div className="text-[10px] text-zinc-500 mt-0.5 font-mono">
+                          {rec.directionalCalculation
+                            ? `R:R Net ${rec.directionalCalculation.netRiskRewardRatio.toFixed(2)}:1`
+                            : 'tpRatio / slRatio'}
+                        </div>
+                      )}
                     </div>
                     {rec.inverseDirectionalCalculation && (
                       <div className="mt-1.5 pt-1.5 border-t border-zinc-800/80 text-[10px] font-mono text-cyan-300">
-                        Fade {rec.inverseDirectionalCalculation.direction}: R:R Net{' '}
+                        Fade {rec.inverseDirectionalCalculation.direction}: TP{' '}
+                        {rec.inverseDirectionalCalculation.tpMarginPct}% / SL{' '}
+                        {rec.inverseDirectionalCalculation.slMarginPct}% · R:R Net{' '}
                         {rec.inverseDirectionalCalculation.netRiskRewardRatio.toFixed(2)}:1 (+$
                         {rec.inverseDirectionalCalculation.netEstimatedProfitUSD.toFixed(2)})
                       </div>
@@ -3875,11 +4236,17 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                 {renderDirectionalAndStressCards()}
                 {renderExplanationsBlock()}
 
-                <div className="text-[11px] text-zinc-400 bg-black/50 border border-zinc-800 rounded p-2.5 leading-relaxed">
-                  În OKX Native Futures Grid, <strong className="text-zinc-200">TP 5%</strong> și{' '}
-                  <strong className="text-zinc-200">SL 2.5%</strong> se setează pe profit/pierdere față de{' '}
-                  <strong className="text-zinc-200">invested margin</strong> (<code className="text-cyan-300">tpRatio=0.05</code>,{' '}
-                  <code className="text-cyan-300">slRatio=0.025</code>), indiferent de levier.
+                <div className="text-[11px] text-zinc-400 bg-black/50 border border-zinc-800 rounded p-2.5 leading-relaxed tabular-nums">
+                  Valorile dinamice curente (<strong className="text-emerald-300">TP {rec.tpMarginPct}%</strong> /{' '}
+                  <strong className="text-rose-300">SL {rec.slMarginPct}%</strong> față de{' '}
+                  <strong className="text-zinc-200">invested margin</strong>:{' '}
+                  <code className="text-cyan-300">tpRatio={(rec.tpMarginPct / 100).toFixed(3)}</code>,{' '}
+                  <code className="text-cyan-300">slRatio={(rec.slMarginPct / 100).toFixed(3)}</code>) sunt
+                  calculate din geometria benzii, ATR 15m/1H și istoricul boților închiși pentru sizing-ul selectat
+                  {rec.dynamicTpSl
+                    ? ` (${rec.dynamicTpSl.simulatedMarginUSD} USDC @ ${rec.dynamicTpSl.simulatedLeverage}x · ${rec.dynamicTpSl.basisLabel})`
+                    : ''}
+                  .
                 </div>
               </div>
             )}
