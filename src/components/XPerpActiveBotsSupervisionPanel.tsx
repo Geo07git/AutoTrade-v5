@@ -135,6 +135,22 @@ export const XPerpActiveBotsSupervisionPanel: React.FC<XPerpActiveBotsSupervisio
   } | null>(null);
   const [reversingAlgoId, setReversingAlgoId] = useState<string | null>(null);
   const [chartTarget, setChartTarget] = useState<LiveChartTarget | null>(null);
+  const [splitChartLayout, setSplitChartLayout] = useState<boolean>(() => {
+    try {
+      const raw = window.localStorage.getItem('tb5_supervision_split_chart_layout');
+      return raw === null ? true : raw === '1' || raw === 'true';
+    } catch {
+      return true;
+    }
+  });
+  const toggleSplitChartLayout = (nextVal: boolean) => {
+    setSplitChartLayout(nextVal);
+    try {
+      window.localStorage.setItem('tb5_supervision_split_chart_layout', nextVal ? '1' : '0');
+    } catch {
+      // ignore storage errors
+    }
+  };
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmAction | null>(null);
   const [candlesByInstId, setCandlesByInstId] = useState<Record<string, Kline[]>>({});
   const lastCandleFetchRef = useRef<Record<string, number>>({});
@@ -727,6 +743,586 @@ export const XPerpActiveBotsSupervisionPanel: React.FC<XPerpActiveBotsSupervisio
     }
   };
 
+  const isSplitLayoutActive = Boolean(chartTarget) && splitChartLayout;
+  const splitOrderedBots = isSplitLayoutActive && activeChartBot
+    ? [
+        ...visibleActiveBots.filter((b) => b.algoId === activeChartBot.algoId),
+        ...visibleActiveBots.filter((b) => b.algoId !== activeChartBot.algoId),
+      ]
+    : visibleActiveBots;
+  const hasAnyExpandedDetailInView = visibleActiveBots.some(
+    (b) => Boolean(expandedBotDetails[`${b.asset}-${b.algoId}`])
+  );
+
+  const computeBotViewMeta = (bot: XPerpActiveBotEntry) => {
+    const botPriceDecimals = computeAdaptivePriceDecimals(bot.currentPx, bot.asset);
+    const botBoundDecimals = computeAdaptiveGridDecimals(bot.minPx || bot.currentPx, bot.asset);
+    const botShortLabel =
+      bot.asset === 'TOP_MOVER'
+        ? extractBaseSymbolFromXPerp(bot.instId) || topMoverBaseLabel
+        : bot.asset;
+    const isFocusedAsset = bot.asset === selectedAsset;
+    const rowKey = `${bot.asset}-${bot.algoId}`;
+    const isDetailOpen = Boolean(expandedBotDetails[rowKey]);
+    const isBotChartOpen =
+      Boolean(chartTarget) &&
+      chartTarget?.instId === bot.instId &&
+      (chartTarget?.algoId || '') === bot.algoId;
+
+    const t = bot.trailingTp;
+    const isTrailingEnabled = Boolean(t?.enabled);
+    const isSavingThisTrailing = savingTrailingAlgoId === bot.algoId;
+    const trailingDraft = trailingDrafts[bot.algoId];
+    const tpInputVal =
+      trailingDraft?.initialTpPct ?? String(t?.initialTpPct ?? bot.tpMarginPct ?? 5);
+    const pullbackInputVal = trailingDraft?.pullbackPp ?? String(t?.pullbackPp ?? 1);
+    const trailingStatusColor =
+      t?.status === 'ARMED'
+        ? 'text-emerald-300'
+        : t?.status === 'WAITING'
+        ? 'text-cyan-300'
+        : t?.status === 'CLOSING'
+        ? 'text-amber-300'
+        : t?.status === 'ERROR'
+        ? 'text-rose-300'
+        : 'text-zinc-400';
+    const trailingStatusLabel =
+      !isTrailingEnabled || !t || t.status === 'INACTIVE'
+        ? 'Inactiv'
+        : t.status === 'ARMED'
+        ? 'Armat'
+        : t.status === 'WAITING'
+        ? `Așteaptă +${t.initialTpPct}%`
+        : t.status === 'CLOSING'
+        ? 'Se închide...'
+        : t.status === 'CLOSED'
+        ? 'Închis'
+        : 'Eroare';
+
+    const rawInstCandles = candlesByInstId[bot.instId];
+    let stAdvisory: BotSuperTrendAdvisory | null = null;
+    if (rawInstCandles && rawInstCandles.length >= 10) {
+      const patchedCandles = rawInstCandles.slice();
+      if (bot.currentPx > 0) {
+        const lastC = patchedCandles[patchedCandles.length - 1];
+        patchedCandles[patchedCandles.length - 1] = {
+          ...lastC,
+          close: bot.currentPx,
+          high: Math.max(lastC.high, bot.currentPx),
+          low: Math.min(lastC.low, bot.currentPx),
+        };
+      }
+      const stPoints = computeSuperTrend(patchedCandles, 10, 3);
+      stAdvisory = evaluateBotSuperTrendRisk({
+        direction: bot.direction,
+        currentPx: bot.currentPx,
+        minPx: bot.minPx,
+        maxPx: bot.maxPx,
+        bandPositionPct: bot.bandPositionPct,
+        limitStatus: bot.limitStatus,
+        floatProfitUSD: bot.floatProfitUSD,
+        ipi: bot.inventoryAdvisory?.ipi ?? null,
+        superTrendPoints: stPoints,
+        alternationLookbackBars: 75,
+      });
+    }
+    const botStCorr = bot.inventoryAdvisory?.superTrendCorrelation;
+    const botStState = botStCorr?.state ?? 'DATA_UNAVAILABLE';
+
+    return {
+      botPriceDecimals,
+      botBoundDecimals,
+      botShortLabel,
+      isFocusedAsset,
+      rowKey,
+      isDetailOpen,
+      isBotChartOpen,
+      t,
+      isTrailingEnabled,
+      isSavingThisTrailing,
+      tpInputVal,
+      pullbackInputVal,
+      trailingStatusColor,
+      trailingStatusLabel,
+      stAdvisory,
+      botStCorr,
+      botStState,
+    };
+  };
+
+  const renderBotSidebarCard = (bot: XPerpActiveBotEntry) => {
+    const {
+      botPriceDecimals,
+      botBoundDecimals,
+      botShortLabel,
+      isFocusedAsset,
+      rowKey,
+      isDetailOpen,
+      isBotChartOpen,
+      t,
+      isTrailingEnabled,
+      isSavingThisTrailing,
+      tpInputVal,
+      pullbackInputVal,
+      trailingStatusColor,
+      trailingStatusLabel,
+      stAdvisory,
+      botStCorr,
+      botStState,
+    } = computeBotViewMeta(bot);
+
+    return (
+      <div
+        key={`sidebar-${rowKey}`}
+        className={`px-2.5 py-2 space-y-1.5 transition-colors hover:bg-zinc-900/40 tabular-nums overflow-hidden ${
+          isFocusedAsset ? 'bg-amber-500/[0.04]' : ''
+        }`}
+      >
+        {/* Identitate + Acțiuni compacte */}
+        <div className="flex flex-wrap items-center justify-between gap-1 text-[11px]">
+          <div className="flex items-center gap-1 min-w-0">
+            <button
+              type="button"
+              onClick={() => handleSelectAsset(bot.asset)}
+              className={`px-1.5 py-0.5 rounded text-[10px] font-black cursor-pointer border shrink-0 ${
+                isFocusedAsset
+                  ? 'bg-amber-400 text-black border-amber-300'
+                  : 'bg-zinc-900 text-cyan-300 border-zinc-700 hover:border-amber-400'
+              }`}
+              title={`Selectează ${botShortLabel}`}
+            >
+              {botShortLabel}
+            </button>
+            <span className={`font-black uppercase text-[11px] shrink-0 ${directionTextClass(bot.direction)}`}>
+              {bot.direction}
+            </span>
+            <span className="text-[10px] text-emerald-300 font-semibold shrink-0">· {bot.state}</span>
+            <span className="font-mono text-[9px] text-zinc-500 truncate" title={`#${bot.algoId}`}>
+              #{bot.algoId.slice(-6)}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={() =>
+                toggleChartForTarget({
+                  instId: bot.instId,
+                  asset: bot.asset,
+                  label: bot.displayInstrument || botShortLabel,
+                  algoId: bot.algoId,
+                })
+              }
+              className={`px-1.5 py-0.5 rounded border text-[10px] font-bold cursor-pointer inline-flex items-center gap-1 whitespace-nowrap ${
+                isBotChartOpen
+                  ? 'bg-cyan-500 hover:bg-cyan-400 border-cyan-400 text-black'
+                  : 'bg-black hover:bg-zinc-900 border-cyan-500/40 text-cyan-300'
+              }`}
+              title={isBotChartOpen ? 'Închide graficul' : 'Afișează graficul acestui bot'}
+            >
+              <BarChart2 className="w-3 h-3" />
+              <span>{isBotChartOpen ? 'Activ' : 'Chart'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                setExpandedBotDetails((prev) => ({ ...prev, [rowKey]: !prev[rowKey] }))
+              }
+              className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold cursor-pointer inline-flex items-center gap-0.5 whitespace-nowrap ${
+                isDetailOpen
+                  ? 'bg-cyan-500/20 border-cyan-400/60 text-cyan-200'
+                  : 'bg-black hover:bg-zinc-900 border-zinc-800 text-zinc-300'
+              }`}
+              title="Afișează / ascunde detaliile complete sub grafic și telemetrie"
+            >
+              {isDetailOpen ? (
+                <ChevronDown className="w-3 h-3" />
+              ) : (
+                <ChevronRight className="w-3 h-3" />
+              )}
+              <span>Detalii</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Preț Live + Lichidare + PnL proeminent */}
+        <div className="flex flex-wrap items-center justify-between gap-1.5 pt-1 border-t border-zinc-900/90 font-mono">
+          <div className="min-w-0">
+            <div className="font-bold text-white text-base leading-tight" style={{ fontSize: '16px' }}>
+              {bot.currentPx > 0 ? formatUsd(bot.currentPx, botPriceDecimals) : '—'}
+            </div>
+            {bot.liqPx ? (
+              <div className="text-[10px] text-amber-300 whitespace-nowrap">
+                Liq: {formatUsd(bot.liqPx, botPriceDecimals)}
+                {bot.withdrawAdvisory?.liqDistancePct != null
+                  ? ` (${bot.withdrawAdvisory.liqDistancePct}%)`
+                  : ''}
+              </div>
+            ) : null}
+          </div>
+
+          <div
+            className={`inline-flex items-center px-1.5 py-0.5 rounded border text-[11px] font-black whitespace-nowrap ${
+              (bot.totalPnlUSD ?? 0) >= 0
+                ? 'bg-emerald-950/70 border-emerald-400/80 text-emerald-300'
+                : 'bg-rose-950/70 border-rose-400/80 text-rose-300'
+            }`}
+          >
+            <span>
+              {(bot.totalPnlUSD ?? 0) >= 0 ? '+' : ''}
+              {(bot.totalPnlUSD ?? 0).toFixed(4)}
+            </span>
+            <span
+              className={`ml-1 px-1 py-0.5 rounded text-[10px] font-black border ${
+                (bot.totalPnlUSD ?? 0) >= 0
+                  ? 'bg-emerald-500/25 text-emerald-200 border-emerald-400/50'
+                  : 'bg-rose-500/25 text-rose-200 border-rose-400/50'
+              }`}
+            >
+              {(bot.totalPnlPct ?? 0) >= 0 ? '+' : ''}
+              {(bot.totalPnlPct ?? 0).toFixed(2)}%
+            </span>
+          </div>
+        </div>
+
+        {/* Grid / Unpaired / Arbitraje */}
+        <div className="px-1.5 py-1 rounded bg-amber-300/15 border border-amber-400/35 text-amber-200 font-mono font-bold text-[10px] flex flex-wrap items-center justify-between gap-x-2">
+          <span>
+            G:{(bot.gridProfitUSD ?? 0) >= 0 ? '+' : ''}
+            {(bot.gridProfitUSD ?? 0).toFixed(4)} · U:{(bot.floatProfitUSD ?? 0) >= 0 ? '+' : ''}
+            {(bot.floatProfitUSD ?? 0).toFixed(4)}
+          </span>
+          <span className="text-amber-100">{bot.arbitrageNum ?? 0}arb</span>
+        </div>
+
+        {/* Interval, Grile, Marjă & TP/SL Progress */}
+        <div className="space-y-1 font-mono text-[10px] pt-0.5">
+          <div className="flex items-center justify-between gap-1 text-zinc-200">
+            <span className="truncate">
+              {formatUsd(bot.minPx, botBoundDecimals)} – {formatUsd(bot.maxPx, botBoundDecimals)}
+            </span>
+            <span className="text-zinc-400 shrink-0">
+              {bot.bandPositionPct !== null ? `${bot.bandPositionPct}%` : '—'}
+            </span>
+          </div>
+          <div className="w-full h-1.5 bg-zinc-900 rounded overflow-hidden">
+            <div className="h-full bg-cyan-400" style={{ width: `${bot.bandPositionPct ?? 0}%` }} />
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-1 text-zinc-300">
+            <span>
+              {bot.gridNum}g · {bot.lever}x
+              {bot.actualLever !== undefined && bot.actualLever > bot.lever * 1.25 && (
+                <span className="text-amber-300 font-bold ml-1">(Ef:{bot.actualLever.toFixed(1)}x)</span>
+              )}
+            </span>
+            <span className="font-bold text-amber-300">
+              {bot.investedMarginUSD.toFixed(2)} {bot.investmentCcy || 'USDC'}
+            </span>
+          </div>
+          <div className="flex items-center justify-between gap-2 text-[10px]">
+            <span className="inline-flex items-center gap-1 text-emerald-400 flex-1">
+              <span className="whitespace-nowrap">TP {bot.tpProgressPct ?? 0}%</span>
+              <span className="flex-1 h-1 bg-zinc-900 rounded overflow-hidden inline-block">
+                <span
+                  className="block h-full bg-emerald-500"
+                  style={{ width: `${Math.max(0, Math.min(100, bot.tpProgressPct || 0))}%` }}
+                />
+              </span>
+            </span>
+            <span className="inline-flex items-center gap-1 text-rose-400 flex-1">
+              <span className="whitespace-nowrap">
+                SL {bot.slProgressPct !== null ? `${bot.slProgressPct}%` : '—'}
+              </span>
+              <span className="flex-1 h-1 bg-zinc-900 rounded overflow-hidden inline-block">
+                <span
+                  className="block h-full bg-rose-500"
+                  style={{ width: `${Math.max(0, Math.min(100, bot.slProgressPct || 0))}%` }}
+                />
+              </span>
+            </span>
+          </div>
+        </div>
+
+        {/* Diagnostic Badges compact */}
+        <div className="flex flex-wrap items-center gap-1 text-[9.5px] font-mono pt-0.5 max-w-full">
+          {bot.unitEconomics?.isStagnant && (
+            <span className="text-amber-300 font-bold max-w-full">
+              Stagnant {bot.unitEconomics.stagnantMinutes}m
+            </span>
+          )}
+          {bot.withdrawAdvisory?.status === 'RECOMMENDED' && (
+            <span className="text-emerald-300 font-bold max-w-full">
+              Retragere ~${bot.withdrawAdvisory.estimatedSafeUSD.toFixed(2)}
+            </span>
+          )}
+          {bot.inventoryAdvisory && (
+            <span
+              className={`inline-flex items-center gap-0.5 px-1 py-0.5 rounded border font-bold max-w-full leading-tight ${inventoryActionBadgeClass(
+                bot.inventoryAdvisory.action
+              )}`}
+              title={bot.inventoryAdvisory.reason}
+            >
+              IPI {bot.inventoryAdvisory.ipi.toFixed(0)} · {shortInventoryActionLabel(bot.inventoryAdvisory.action)}
+            </span>
+          )}
+          {bot.capitalEfficiency && (
+            <span
+              className={`inline-flex items-center gap-0.5 px-1 py-0.5 rounded border font-bold max-w-full leading-tight ${cemBadgeClass(
+                bot.capitalEfficiency.recommendation
+              )}`}
+              title={bot.capitalEfficiency.reason}
+            >
+              CEM {bot.capitalEfficiency.recommendation}{' '}
+              {bot.capitalEfficiency.efficiencyScore !== null
+                ? `${bot.capitalEfficiency.efficiencyScore}/100`
+                : 'N/A'}
+            </span>
+          )}
+          {bot.monitoringTelemetry && (
+            <>
+              <span
+                className={`inline-flex items-center px-1 py-0.5 rounded border font-bold max-w-full leading-tight ${integrityBadgeClass(
+                  bot.monitoringTelemetry.overallIntegrityStatus
+                )}`}
+              >
+                {bot.monitoringTelemetry.overallIntegrityStatus}
+              </span>
+              <span
+                className={`inline-flex items-center gap-0.5 px-1 py-0.5 rounded border font-bold max-w-full leading-tight ${recoveryTrendBadgeClass(
+                  bot.monitoringTelemetry.economicRecovery.recoveryTrend
+                )}`}
+              >
+                Rec:{' '}
+                {bot.monitoringTelemetry.economicRecovery.recoveryRatioState === 'AVAILABLE' &&
+                bot.monitoringTelemetry.economicRecovery.recoveryRatioPct !== null
+                  ? `${bot.monitoringTelemetry.economicRecovery.recoveryRatioPct.toFixed(1)}%`
+                  : bot.monitoringTelemetry.economicRecovery.recoveryRatioState === 'NO_UNPAIRED_LOSS'
+                  ? 'No Loss'
+                  : 'N/A'}{' '}
+                · {bot.monitoringTelemetry.economicRecovery.recoveryTrend}
+              </span>
+            </>
+          )}
+          {stAdvisory && (
+            <span
+              className={`inline-flex items-center gap-0.5 px-1 py-0.5 rounded border font-bold max-w-full break-words leading-tight ${superTrendBadgeClass(
+                stAdvisory.severity
+              )}`}
+              title={stAdvisory.detail}
+            >
+              {stAdvisory.shortLabel}
+            </span>
+          )}
+          <span
+            className={`inline-flex items-center gap-0.5 px-1 py-0.5 rounded border font-bold max-w-full break-words leading-tight ${superTrendCorrelationBadgeClass(
+              botStState
+            )}`}
+            title={botStCorr?.reason}
+          >
+            ST×Inv: {superTrendCorrelationStateLabel(botStState)}
+          </span>
+        </div>
+
+        {/* Corelare ST(10,3) × Inventar OKX (compactă pentru coloana 1/4) */}
+        <div
+          className={`rounded border px-2 py-1 text-[10px] font-mono space-y-0.5 ${
+            botStState === 'COUNTER_TREND_ACCUMULATION'
+              ? 'bg-rose-950/25 border-rose-500/40 text-zinc-200'
+              : botStState === 'RISK_REDUCTION'
+              ? 'bg-cyan-950/20 border-cyan-500/35 text-zinc-200'
+              : botStState === 'FAVORABLE'
+              ? 'bg-emerald-950/15 border-emerald-500/30 text-zinc-200'
+              : 'bg-black/40 border-zinc-800/80 text-zinc-300'
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-x-2">
+            <span>
+              ST({botStCorr?.timeframe || '1m'}):{' '}
+              <strong
+                className={
+                  botStCorr?.stDirection === 'UP'
+                    ? 'text-emerald-300'
+                    : botStCorr?.stDirection === 'DOWN'
+                    ? 'text-rose-300'
+                    : 'text-zinc-400'
+                }
+              >
+                {botStCorr?.stDirection === 'UP'
+                  ? 'BULL'
+                  : botStCorr?.stDirection === 'DOWN'
+                  ? 'BEAR'
+                  : 'N/A'}
+              </strong>
+              {botStCorr?.isChoppyLateral && botStCorr.stFlipCountRecent !== null && (
+                <span className="text-amber-300 ml-1">({botStCorr.stFlipCountRecent}× flip)</span>
+              )}
+            </span>
+            <span>
+              Inv:{' '}
+              <strong className={directionTextClass(botStCorr?.inventorySide)}>
+                {botStCorr?.inventorySide || 'N/A'}
+              </strong>
+              {botStCorr?.exactPosContracts !== null &&
+                botStCorr?.exactPosContracts !== undefined && (
+                  <span className="text-zinc-400 ml-0.5">
+                    ({botStCorr.exactPosContracts >= 0 ? '+' : ''}
+                    {botStCorr.exactPosContracts})
+                  </span>
+                )}
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-x-2 text-zinc-300">
+            <span>
+              Var:{' '}
+              <strong className="text-zinc-100">
+                {inventoryTrajectoryLabel(botStCorr?.inventoryTrajectory)}
+              </strong>
+              {botStCorr?.deltaContracts !== null &&
+                botStCorr?.deltaContracts !== undefined && (
+                  <span className="text-zinc-400 ml-0.5">
+                    ({botStCorr.deltaContracts >= 0 ? '+' : ''}
+                    {botStCorr.deltaContracts}ctr)
+                  </span>
+                )}
+            </span>
+            <span>
+              Viteză:{' '}
+              <strong className="text-zinc-100">
+                {botStCorr?.contractsRatePerHour !== null &&
+                botStCorr?.contractsRatePerHour !== undefined
+                  ? `${botStCorr.contractsRatePerHour >= 0 ? '+' : ''}${botStCorr.contractsRatePerHour.toFixed(1)}/h`
+                  : 'N/A'}
+              </strong>
+            </span>
+          </div>
+
+          <div className="text-[9.5px] leading-snug text-zinc-300" title={botStCorr?.reason}>
+            <span className="text-zinc-500 font-semibold">Motiv: </span>
+            <span>
+              {botStCorr?.reason ||
+                'DATA_UNAVAILABLE: Poziția exactă OKX sau lumânările 1m sunt indisponibile.'}
+            </span>
+          </div>
+        </div>
+
+        {/* Trailing TP (TB5) compact */}
+        <div className="pt-1 border-t border-zinc-900/90 text-[10px] font-mono space-y-1">
+          <div className="flex flex-wrap items-center justify-between gap-1">
+            <div className="flex items-center gap-1.5">
+              <span className="text-zinc-400 font-semibold">Trailing:</span>
+              <span className={`font-bold ${trailingStatusColor}`}>{trailingStatusLabel}</span>
+            </div>
+            <button
+              type="button"
+              disabled={isSavingThisTrailing || bot.state !== 'running'}
+              onClick={() => {
+                const nextEnabled = !isTrailingEnabled;
+                setPendingConfirm({
+                  title: `${nextEnabled ? 'Activează' : 'Dezactivează'} Trailing TP (TB5)`,
+                  description: `${nextEnabled ? 'Activezi' : 'Dezactivezi'} protecția Trailing TP (TB5) pe botul ${botShortLabel} #${bot.algoId}?`,
+                  details: [
+                    `Bot: ${botShortLabel} (${bot.instId}) #${bot.algoId}`,
+                    `TP inițial: +${tpInputVal}% · Retragere (pullback): ${pullbackInputVal} pp`,
+                  ],
+                  confirmLabel: nextEnabled ? 'Activează Trailing TP' : 'Dezactivează Trailing TP',
+                  tone: nextEnabled ? 'info' : 'warning',
+                  onConfirm: () => handleConfigureTrailingTp(bot, nextEnabled),
+                });
+              }}
+              className={`px-1.5 py-0.5 rounded font-bold cursor-pointer disabled:opacity-40 whitespace-nowrap ${
+                isTrailingEnabled
+                  ? 'bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border border-zinc-600'
+                  : 'bg-emerald-500 hover:bg-emerald-400 text-black'
+              }`}
+            >
+              {isSavingThisTrailing ? '...' : isTrailingEnabled ? 'Dezactivează' : 'Activează'}
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1">
+            <label className="flex items-center gap-0.5 bg-black border border-zinc-800 rounded px-1 py-0.5">
+              <span className="text-zinc-500">TP%</span>
+              <input
+                type="number"
+                step="0.5"
+                min={0.5}
+                max={100}
+                value={tpInputVal}
+                onChange={(e) =>
+                  setTrailingDrafts((prev) => ({
+                    ...prev,
+                    [bot.algoId]: {
+                      initialTpPct: e.target.value,
+                      pullbackPp: pullbackInputVal,
+                    },
+                  }))
+                }
+                className="w-8 bg-transparent text-white text-right focus:outline-none"
+              />
+            </label>
+            <label className="flex items-center gap-0.5 bg-black border border-zinc-800 rounded px-1 py-0.5">
+              <span className="text-zinc-500">-pp</span>
+              <input
+                type="number"
+                step="0.1"
+                min={0.1}
+                max={50}
+                value={pullbackInputVal}
+                onChange={(e) =>
+                  setTrailingDrafts((prev) => ({
+                    ...prev,
+                    [bot.algoId]: {
+                      initialTpPct: tpInputVal,
+                      pullbackPp: e.target.value,
+                    },
+                  }))
+                }
+                className="w-8 bg-transparent text-white text-right focus:outline-none"
+              />
+            </label>
+            {isTrailingEnabled && (
+              <button
+                type="button"
+                disabled={isSavingThisTrailing}
+                onClick={() =>
+                  setPendingConfirm({
+                    title: `Actualizează Parametrii Trailing TP`,
+                    description: `Aplici noile praguri Trailing TP pentru ${botShortLabel} #${bot.algoId}?`,
+                    details: [
+                      `TP inițial: +${tpInputVal}%`,
+                      `Retragere (pullback): ${pullbackInputVal} pp`,
+                    ],
+                    confirmLabel: 'Salvează Trailing TP',
+                    tone: 'warning',
+                    onConfirm: () => handleConfigureTrailingTp(bot, true),
+                  })
+                }
+                className="px-1.5 py-0.5 rounded bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 text-cyan-300 font-bold cursor-pointer"
+                title="Salvează TP inițial și retragerea"
+              >
+                OK
+              </button>
+            )}
+            {isTrailingEnabled && t && (
+              <span className="text-[9.5px] text-zinc-400 ml-auto">
+                Pk:<strong className="text-emerald-300">{t.peakPnlPct !== null ? `+${t.peakPnlPct.toFixed(1)}%` : '—'}</strong>{' '}
+                Pr:<strong className="text-amber-300">{t.floorPnlPct !== null ? `${t.floorPnlPct >= 0 ? '+' : ''}${t.floorPnlPct.toFixed(1)}%` : '—'}</strong>
+              </span>
+            )}
+          </div>
+          {isTrailingEnabled && t?.lastError && (
+            <div className={`text-[9.5px] ${t.reserveTpAmendFailed ? 'text-amber-300/90' : 'text-rose-300'}`}>
+              {t.reserveTpAmendFailed ? 'ℹ ' : '⚠ '}
+              {t.lastError}
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  };
+
   return (
     <section className="bg-zinc-950 border border-zinc-800 rounded p-4 space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 pb-2.5">
@@ -858,6 +1454,32 @@ export const XPerpActiveBotsSupervisionPanel: React.FC<XPerpActiveBotsSupervisio
             <span>{chartTarget ? 'Unview Chart' : 'View Chart'}</span>
           </button>
 
+          {chartTarget && (
+            <div
+              className="hidden md:inline-flex bg-black border border-zinc-800 rounded p-0.5 text-[10px] font-bold"
+              title="Mod TikTok Live (3/4 Chart + 1/4 Telemetrie pe desktop/tablet) cu revenire instantanee la modul Clasic stivuit"
+            >
+              <button
+                type="button"
+                onClick={() => toggleSplitChartLayout(true)}
+                className={`px-2 py-1 rounded cursor-pointer whitespace-nowrap ${
+                  splitChartLayout ? 'bg-cyan-500 text-black' : 'text-zinc-400 hover:text-white'
+                }`}
+              >
+                Live View
+              </button>
+              <button
+                type="button"
+                onClick={() => toggleSplitChartLayout(false)}
+                className={`px-2 py-1 rounded cursor-pointer whitespace-nowrap ${
+                  !splitChartLayout ? 'bg-zinc-700 text-white' : 'text-zinc-400 hover:text-white'
+                }`}
+              >
+                Clasic
+              </button>
+            </div>
+          )}
+
           <button
             type="button"
             onClick={() => setShowPinBotForm((prev) => !prev)}
@@ -871,7 +1493,37 @@ export const XPerpActiveBotsSupervisionPanel: React.FC<XPerpActiveBotsSupervisio
         </div>
       </div>
 
-      {chartTarget && (
+      {chartTarget && isSplitLayoutActive && (
+        <div className="grid grid-cols-1 md:grid-cols-4 gap-3 md:items-stretch">
+          <div className="md:col-span-3 flex flex-col min-w-0">
+            <LiveCandleChartPanel
+              target={chartTarget}
+              bot={activeChartBot}
+              onClose={() => setChartTarget(null)}
+              fillHeight
+            />
+          </div>
+          <div className="md:col-span-1 min-w-0 flex flex-col">
+            {splitOrderedBots.length === 0 ? (
+              <div className="flex-1 bg-black/50 border border-zinc-800 rounded p-3 flex items-center justify-center text-center text-xs text-zinc-400">
+                {botsFilter === 'ALL'
+                  ? 'Niciun bot activ detectat momentan pe BTC, ETH, ZEC sau TOP 24H.'
+                  : `Niciun bot activ detectat momentan pe ${displayInstrument}.`}
+              </div>
+            ) : (
+              <div
+                className={`flex-1 border border-zinc-800 rounded bg-black/40 divide-y divide-zinc-800/90 ${
+                  splitOrderedBots.length > 1 ? 'md:max-h-[540px] md:overflow-y-auto' : ''
+                }`}
+              >
+                {splitOrderedBots.map((bot) => renderBotSidebarCard(bot))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {chartTarget && !isSplitLayoutActive && (
         <LiveCandleChartPanel
           target={chartTarget}
           bot={activeChartBot}
@@ -1053,88 +1705,38 @@ export const XPerpActiveBotsSupervisionPanel: React.FC<XPerpActiveBotsSupervisio
         </div>
       )}
 
-      {visibleActiveBots.length === 0 ? (
+      {!isSplitLayoutActive && visibleActiveBots.length === 0 ? (
         <div className="bg-black/50 border border-zinc-800 rounded p-4 text-center text-xs text-zinc-400">
           {botsFilter === 'ALL'
             ? 'Niciun bot activ detectat momentan pe BTC, ETH, ZEC sau TOP 24H.'
             : `Niciun bot activ detectat momentan pe ${displayInstrument}.`}
         </div>
-      ) : (
+      ) : (!isSplitLayoutActive || hasAnyExpandedDetailInView) ? (
         <div className="border border-zinc-800 rounded bg-black/40 divide-y divide-zinc-800/90">
-          {visibleActiveBots.map((bot) => {
-            const botPriceDecimals = computeAdaptivePriceDecimals(bot.currentPx, bot.asset);
-            const botBoundDecimals = computeAdaptiveGridDecimals(bot.minPx || bot.currentPx, bot.asset);
-            const botShortLabel =
-              bot.asset === 'TOP_MOVER'
-                ? extractBaseSymbolFromXPerp(bot.instId) || topMoverBaseLabel
-                : bot.asset;
-            const isFocusedAsset = bot.asset === selectedAsset;
-            const rowKey = `${bot.asset}-${bot.algoId}`;
-            const isDetailOpen = Boolean(expandedBotDetails[rowKey]);
-            const isBotChartOpen =
-              Boolean(chartTarget) &&
-              chartTarget?.instId === bot.instId &&
-              (chartTarget?.algoId || '') === bot.algoId;
+          {(isSplitLayoutActive ? splitOrderedBots : visibleActiveBots).map((bot) => {
+            const {
+              botPriceDecimals,
+              botBoundDecimals,
+              botShortLabel,
+              isFocusedAsset,
+              rowKey,
+              isDetailOpen,
+              isBotChartOpen,
+              t,
+              isTrailingEnabled,
+              isSavingThisTrailing,
+              tpInputVal,
+              pullbackInputVal,
+              trailingStatusColor,
+              trailingStatusLabel,
+              stAdvisory,
+              botStCorr,
+              botStState,
+            } = computeBotViewMeta(bot);
 
-            const t = bot.trailingTp;
-            const isTrailingEnabled = Boolean(t?.enabled);
-            const isSavingThisTrailing = savingTrailingAlgoId === bot.algoId;
-            const trailingDraft = trailingDrafts[bot.algoId];
-            const tpInputVal =
-              trailingDraft?.initialTpPct ?? String(t?.initialTpPct ?? bot.tpMarginPct ?? 5);
-            const pullbackInputVal = trailingDraft?.pullbackPp ?? String(t?.pullbackPp ?? 1);
-            const trailingStatusColor =
-              t?.status === 'ARMED'
-                ? 'text-emerald-300'
-                : t?.status === 'WAITING'
-                ? 'text-cyan-300'
-                : t?.status === 'CLOSING'
-                ? 'text-amber-300'
-                : t?.status === 'ERROR'
-                ? 'text-rose-300'
-                : 'text-zinc-400';
-            const trailingStatusLabel =
-              !isTrailingEnabled || !t || t.status === 'INACTIVE'
-                ? 'Inactiv'
-                : t.status === 'ARMED'
-                ? 'Armat'
-                : t.status === 'WAITING'
-                ? `Așteaptă +${t.initialTpPct}%`
-                : t.status === 'CLOSING'
-                ? 'Se închide...'
-                : t.status === 'CLOSED'
-                ? 'Închis'
-                : 'Eroare';
-
-            const rawInstCandles = candlesByInstId[bot.instId];
-            let stAdvisory: BotSuperTrendAdvisory | null = null;
-            if (rawInstCandles && rawInstCandles.length >= 10) {
-              const patchedCandles = rawInstCandles.slice();
-              if (bot.currentPx > 0) {
-                const lastC = patchedCandles[patchedCandles.length - 1];
-                patchedCandles[patchedCandles.length - 1] = {
-                  ...lastC,
-                  close: bot.currentPx,
-                  high: Math.max(lastC.high, bot.currentPx),
-                  low: Math.min(lastC.low, bot.currentPx),
-                };
-              }
-              const stPoints = computeSuperTrend(patchedCandles, 10, 3);
-              stAdvisory = evaluateBotSuperTrendRisk({
-                direction: bot.direction,
-                currentPx: bot.currentPx,
-                minPx: bot.minPx,
-                maxPx: bot.maxPx,
-                bandPositionPct: bot.bandPositionPct,
-                limitStatus: bot.limitStatus,
-                floatProfitUSD: bot.floatProfitUSD,
-                ipi: bot.inventoryAdvisory?.ipi ?? null,
-                superTrendPoints: stPoints,
-                alternationLookbackBars: 75,
-              });
+            if (isSplitLayoutActive && !isDetailOpen) {
+              return null;
             }
-            const botStCorr = bot.inventoryAdvisory?.superTrendCorrelation;
-            const botStState = botStCorr?.state ?? 'DATA_UNAVAILABLE';
 
             return (
               <div
@@ -1143,6 +1745,30 @@ export const XPerpActiveBotsSupervisionPanel: React.FC<XPerpActiveBotsSupervisio
                   isFocusedAsset ? 'bg-amber-500/[0.04]' : ''
                 }`}
               >
+                {isSplitLayoutActive ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono tabular-nums">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="px-1.5 py-0.5 rounded bg-cyan-500/15 border border-cyan-500/40 text-cyan-300 text-[10px] font-black">
+                        {botShortLabel}
+                      </span>
+                      <span className={`font-black uppercase ${directionTextClass(bot.direction)}`}>
+                        {bot.direction}
+                      </span>
+                      <span className="text-zinc-400">#{bot.algoId}</span>
+                      <span className="text-zinc-500">· Detalii complete (sub Chart + Telemetrie)</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setExpandedBotDetails((prev) => ({ ...prev, [rowKey]: false }))
+                      }
+                      className="px-2 py-0.5 rounded bg-black hover:bg-zinc-900 border border-zinc-700 text-zinc-300 text-[10px] font-semibold cursor-pointer whitespace-nowrap"
+                    >
+                      Închide Detalii ✕
+                    </button>
+                  </div>
+                ) : (
+                  <>
                 {/* RÂND 1: Identitate Bot · Preț / Liq · Interval & Poziție · Grile/Lev/Marjă/TP-SL · View Chart / Detalii */}
                 <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 text-xs tabular-nums">
                   <div className="flex flex-wrap items-center gap-x-4 gap-y-1 min-w-0">
@@ -1734,6 +2360,8 @@ export const XPerpActiveBotsSupervisionPanel: React.FC<XPerpActiveBotsSupervisio
                     </div>
                   )}
                 </div>
+                  </>
+                )}
 
                 {isDetailOpen && (() => {
                   const mt = bot.monitoringTelemetry;
@@ -3736,7 +4364,7 @@ export const XPerpActiveBotsSupervisionPanel: React.FC<XPerpActiveBotsSupervisio
             );
           })}
         </div>
-      )}
+      ) : null}
       <ConfirmActionModal
         action={pendingConfirm}
         isBusy={

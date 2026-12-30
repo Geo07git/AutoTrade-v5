@@ -16,6 +16,7 @@ interface LiveCandleChartPanelProps {
   target: LiveChartTarget;
   bot?: XPerpActiveBotEntry | null;
   onClose: () => void;
+  fillHeight?: boolean;
 }
 
 type ChartBar = '1m' | '3m' | '5m' | '15m' | '1H';
@@ -24,9 +25,11 @@ export const LiveCandleChartPanel: React.FC<LiveCandleChartPanelProps> = ({
   target,
   bot,
   onClose,
+  fillHeight = false,
 }) => {
   const [bar, setBar] = useState<ChartBar>('1m');
-  const [limit, setLimit] = useState<number>(90);
+  const [limit, setLimit] = useState<number>(fillHeight ? 60 : 90);
+  const hasManualLimitRef = useRef<boolean>(false);
   const [candles, setCandles] = useState<Kline[]>([]);
   const [resolvedInstId, setResolvedInstId] = useState<string>(target.instId);
   const [tickerPrice, setTickerPrice] = useState<number | null>(null);
@@ -47,6 +50,12 @@ export const LiveCandleChartPanel: React.FC<LiveCandleChartPanelProps> = ({
     width: 960,
     height: 310,
   });
+
+  useEffect(() => {
+    if (!hasManualLimitRef.current) {
+      setLimit(fillHeight ? 60 : 90);
+    }
+  }, [fillHeight]);
 
   const decimals = useMemo(() => {
     const samplePx =
@@ -142,7 +151,7 @@ export const LiveCandleChartPanel: React.FC<LiveCandleChartPanelProps> = ({
     const ro = new ResizeObserver(update);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [isFocusModal]);
+  }, [isFocusModal, fillHeight]);
 
   const effectiveCandles = useMemo(() => {
     if (candles.length === 0) return candles;
@@ -666,7 +675,7 @@ export const LiveCandleChartPanel: React.FC<LiveCandleChartPanelProps> = ({
   const panelBody = (
     <div
       className={`bg-zinc-950 border border-cyan-500/50 rounded shadow-[0_0_24px_rgba(6,182,212,0.12)] overflow-hidden ${
-        isFocusModal ? 'w-full h-full flex flex-col' : 'w-full'
+        isFocusModal || fillHeight ? 'w-full h-full flex flex-col' : 'w-full'
       }`}
     >
       {/* Top Bar: Identity + Timeframe + Bot Overlay Metrics + Unview Chart */}
@@ -713,7 +722,10 @@ export const LiveCandleChartPanel: React.FC<LiveCandleChartPanelProps> = ({
               <button
                 key={cnt}
                 type="button"
-                onClick={() => setLimit(cnt)}
+                onClick={() => {
+                  hasManualLimitRef.current = true;
+                  setLimit(cnt);
+                }}
                 className={`px-1.5 py-0.5 rounded font-bold cursor-pointer whitespace-nowrap ${
                   limit === cnt ? 'bg-amber-400 text-black' : 'text-zinc-400 hover:text-white'
                 }`}
@@ -878,7 +890,13 @@ export const LiveCandleChartPanel: React.FC<LiveCandleChartPanelProps> = ({
       {/* Canvas Plot Area */}
       <div
         ref={containerRef}
-        className={`relative w-full bg-[#050608] ${isFocusModal ? 'flex-1 min-h-[320px]' : 'h-[300px] sm:h-[330px]'}`}
+        className={`relative w-full bg-[#050608] ${
+          isFocusModal
+            ? 'flex-1 min-h-[320px]'
+            : fillHeight
+            ? 'flex-1 min-h-[320px] md:min-h-[380px]'
+            : 'h-[300px] sm:h-[330px]'
+        }`}
       >
         <canvas
           ref={canvasRef}
