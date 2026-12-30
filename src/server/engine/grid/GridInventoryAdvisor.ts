@@ -720,26 +720,23 @@ export function evaluateNativeBotInventoryAdvisory(params: {
     );
   }
 
-  // 3b. Exact OKX Inventory Trajectory & SuperTrend(10,3) Correlation (for NEUTRAL bots)
-  const superTrendCorrelation =
-    bot.direction === 'neutral'
-      ? evaluateSuperTrendInventoryCorrelation({
-          bot,
-          market,
-          trajectory: computeExactInventoryTrajectory({
-            bot,
-            samples: trimmedSamples,
-            hasExactPositions,
-            isFreshTelemetry,
-            marginUSD,
-            nowMs,
-          }),
-          unpairedVelocityPctPerHour,
-          isFreshTelemetry,
-          marginUSD,
-          nowMs,
-        })
-      : undefined;
+  // 3b. Exact OKX Inventory Trajectory & SuperTrend(10,3) Correlation (for all bot directions)
+  const superTrendCorrelation = evaluateSuperTrendInventoryCorrelation({
+    bot,
+    market,
+    trajectory: computeExactInventoryTrajectory({
+      bot,
+      samples: trimmedSamples,
+      hasExactPositions,
+      isFreshTelemetry,
+      marginUSD,
+      nowMs,
+    }),
+    unpairedVelocityPctPerHour,
+    isFreshTelemetry,
+    marginUSD,
+    nowMs,
+  });
 
   // 4. Net Grid Efficiency (eta_net)
   const effRef = findReferenceSample(

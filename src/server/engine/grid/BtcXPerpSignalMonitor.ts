@@ -4895,14 +4895,16 @@ export class BtcXPerpSignalMonitor {
           closeReasonLabel = `Take Profit atins pe OKX (+${tpMarginPct || totalPnlPct.toFixed(2)}%)`;
         } else if (ct.includes('sl') || ct === '3' || (slMarginPct && totalPnlPct <= -slMarginPct * 0.9)) {
           closeReasonLabel = `Stop Loss atins pe OKX (-${slMarginPct || Math.abs(totalPnlPct).toFixed(2)}%)`;
-        } else if (trailingState?.status === 'ARMED') {
-          const peak = trailingState.peakPnlPct !== null && trailingState.peakPnlPct !== undefined ? `+${trailingState.peakPnlPct.toFixed(2)}%` : `+${trailingState.initialTpPct}%`;
-          const floor = trailingState.floorPnlPct !== null && trailingState.floorPnlPct !== undefined ? `+${trailingState.floorPnlPct.toFixed(2)}%` : '';
-          closeReasonLabel = `Închis pe OKX cu Trailing TP ARMAT la ${peak}${floor ? ` (Prag ${floor}, retragere ${trailingState.pullbackPp ?? 1} pp)` : ''} · PnL final ${totalPnlPct >= 0 ? '+' : ''}${totalPnlPct.toFixed(2)}%`;
-        } else if (protectState?.breakEvenArmed) {
-          closeReasonLabel = `Închis pe OKX cu Break-Even ARMAT (Prag +${protectState.breakEvenFloorPct ?? 0.5}%) · PnL final ${totalPnlPct >= 0 ? '+' : ''}${totalPnlPct.toFixed(2)}%`;
+        } else if (trailingState?.status === 'ARMED' || trailingState?.initialTpPct !== undefined || trailingState?.status === 'TRIGGERED') {
+          const peak = trailingState.peakPnlPct !== null && trailingState.peakPnlPct !== undefined ? `Peak +${trailingState.peakPnlPct.toFixed(2)}%` : `Start +${trailingState.initialTpPct ?? '—'}%`;
+          const floor = trailingState.floorPnlPct !== null && trailingState.floorPnlPct !== undefined ? `Prag +${trailingState.floorPnlPct.toFixed(2)}%` : '';
+          closeReasonLabel = `Trailing TP / Profit Lock Automat TB5 (${peak}${floor ? ` · ${floor}` : ''} · Retragere ${trailingState.pullbackPp ?? 1} pp) · PnL final ${totalPnlPct >= 0 ? '+' : ''}${totalPnlPct.toFixed(2)}% (okx cancelType 1)`;
+        } else if (protectState?.breakEvenArmed || protectState?.lastAutoAction) {
+          closeReasonLabel = protectState?.lastAutoAction || `Închis pe OKX cu Break-Even ARMAT · PnL final ${totalPnlPct >= 0 ? '+' : ''}${totalPnlPct.toFixed(2)}%`;
         } else if (ct === '1' || ct.includes('manual')) {
-          closeReasonLabel = `Închidere manuală / API pe OKX (cancelType 1 · PnL ${totalPnlPct >= 0 ? '+' : ''}${totalPnlPct.toFixed(2)}%)`;
+          closeReasonLabel = totalPnlPct > 0
+            ? `Închidere API / Automat cu profit pe OKX (cancelType 1 · PnL +${totalPnlPct.toFixed(2)}%${trailingState?.initialTpPct ? ` · Trailing config: +${trailingState.initialTpPct}%` : ''})`
+            : `Închidere manuală / API pe OKX (cancelType 1 · PnL ${totalPnlPct.toFixed(2)}%)`;
         } else if (state === 'no_close_position') {
           closeReasonLabel = 'Oprit fără închidere poziție pe OKX';
         } else if (cancelType) {
@@ -5044,14 +5046,16 @@ export class BtcXPerpSignalMonitor {
         bot.closeReasonLabel = `Take Profit atins pe OKX (+${tpMarginPct || totalPnlPct.toFixed(2)}%)`;
       } else if (ct.includes('sl') || ct === '3' || (slMarginPct && totalPnlPct <= -slMarginPct * 0.9)) {
         bot.closeReasonLabel = `Stop Loss atins pe OKX (-${slMarginPct || Math.abs(totalPnlPct).toFixed(2)}%)`;
-      } else if (trailing?.status === 'ARMED') {
-        const peak = trailing.peakPnlPct !== null && trailing.peakPnlPct !== undefined ? `+${trailing.peakPnlPct.toFixed(2)}%` : `+${trailing.initialTpPct}%`;
-        const floor = trailing.floorPnlPct !== null && trailing.floorPnlPct !== undefined ? `+${trailing.floorPnlPct.toFixed(2)}%` : '';
-        bot.closeReasonLabel = `Închis pe OKX cu Trailing TP ARMAT la ${peak}${floor ? ` (Prag ${floor}, retragere ${trailing.pullbackPp ?? 1} pp)` : ''} · PnL final ${totalPnlPct >= 0 ? '+' : ''}${totalPnlPct.toFixed(2)}%`;
-      } else if (protect?.breakEvenArmed) {
-        bot.closeReasonLabel = `Închis pe OKX cu Break-Even ARMAT (Prag +${protect.breakEvenFloorPct ?? 0.5}%) · PnL final ${totalPnlPct >= 0 ? '+' : ''}${totalPnlPct.toFixed(2)}%`;
+      } else if (trailing && ((trailing as any).status === 'ARMED' || (trailing as any).status === 'CLOSING' || (trailing as any).status === 'CLOSED' || trailing.initialTpPct !== undefined)) {
+        const peak = trailing.peakPnlPct !== null && trailing.peakPnlPct !== undefined ? `Peak +${trailing.peakPnlPct.toFixed(2)}%` : `Start +${trailing.initialTpPct ?? '—'}%`;
+        const floor = trailing.floorPnlPct !== null && trailing.floorPnlPct !== undefined ? `Prag +${trailing.floorPnlPct.toFixed(2)}%` : '';
+        bot.closeReasonLabel = `Trailing TP / Profit Lock Automat TB5 (${peak}${floor ? ` · ${floor}` : ''} · Retragere ${trailing.pullbackPp ?? 1} pp) · PnL final ${totalPnlPct >= 0 ? '+' : ''}${totalPnlPct.toFixed(2)}% (okx cancelType 1)`;
+      } else if (protect?.breakEvenArmed || protect?.lastAutoAction) {
+        bot.closeReasonLabel = protect?.lastAutoAction || `Închis pe OKX cu Break-Even ARMAT · PnL final ${totalPnlPct >= 0 ? '+' : ''}${totalPnlPct.toFixed(2)}%`;
       } else if (ct === '1' || ct.includes('manual')) {
-        bot.closeReasonLabel = `Închidere manuală / API pe OKX (cancelType 1 · PnL ${totalPnlPct >= 0 ? '+' : ''}${totalPnlPct.toFixed(2)}%)`;
+        bot.closeReasonLabel = totalPnlPct > 0
+          ? `Închidere API / Automat cu profit pe OKX (cancelType 1 · PnL +${totalPnlPct.toFixed(2)}%${trailing?.initialTpPct ? ` · Trailing config: +${trailing.initialTpPct}%` : ''})`
+          : `Închidere manuală / API pe OKX (cancelType 1 · PnL ${totalPnlPct.toFixed(2)}%)`;
       } else if (bot.state === 'no_close_position') {
         bot.closeReasonLabel = 'Oprit fără închidere poziție pe OKX';
       }
@@ -5389,23 +5393,22 @@ export class BtcXPerpSignalMonitor {
         }
       }
 
-      // Pre-fetch 1m OKX candles (cached 20s) for running NEUTRAL bots so ST(10,3) correlation uses fresh market bars
-      const neutralInstIdsToRefresh = Array.from(
+      // Pre-fetch 1m OKX candles (cached 20s) for all running bots so ST(10,3) correlation uses fresh market bars
+      const instIdsToRefresh = Array.from(
         new Set(
           activeBots
             .filter(
               (b) =>
                 b.state === 'running' &&
-                b.direction === 'neutral' &&
                 freshTelemetryIds.has(b.algoId) &&
                 Boolean(b.instId)
             )
             .map((b) => b.instId)
         )
       );
-      if (neutralInstIdsToRefresh.length > 0) {
+      if (instIdsToRefresh.length > 0) {
         await Promise.all(
-          neutralInstIdsToRefresh.map((cInst) => this.fetchBotSuperTrendCandlesIfNeeded(cInst, false))
+          instIdsToRefresh.map((cInst) => this.fetchBotSuperTrendCandlesIfNeeded(cInst, false))
         );
       }
 
@@ -6616,9 +6619,7 @@ export class BtcXPerpSignalMonitor {
     if (bot.state !== 'running') return false;
     const prevState = this.state.inventoryAdvisoryStates[bot.algoId];
     const candles1m =
-      bot.direction === 'neutral'
-        ? explicitCandles ?? this.botSuperTrendCandlesCache.get(bot.instId)?.candles ?? null
-        : null;
+      explicitCandles ?? this.botSuperTrendCandlesCache.get(bot.instId)?.candles ?? null;
     const marketCtx = this.buildInventoryMarketContext(bot.instId, candles1m);
     const nowMs = Date.now();
     const evalResult = evaluateNativeBotInventoryAdvisory({
@@ -7531,10 +7532,7 @@ export class BtcXPerpSignalMonitor {
       }
       await this.enrichBotExactOkxPositionsAndOrders(bot);
       this.applyBotLimitAdvisory(bot);
-      const revalCandles =
-        bot.direction === 'neutral'
-          ? await this.fetchBotSuperTrendCandlesIfNeeded(bot.instId, false)
-          : null;
+      const revalCandles = await this.fetchBotSuperTrendCandlesIfNeeded(bot.instId, false);
       this.evaluateInventoryAdvisoryForBot(bot, true, revalCandles);
       return Boolean(
         bot.inventoryAdvisory &&

@@ -2141,7 +2141,7 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
               </span>
             )}
             <span aria-hidden="true">·</span>
-            <span>Mod: <strong className={executionMode === 'LIVE' ? 'text-emerald-400' : 'text-amber-300'}>{executionMode}</strong></span>
+            <span>Mod: <strong style={{ fontSize: '16px' }} className={executionMode === 'LIVE' ? 'text-emerald-400' : 'text-amber-300'}>{executionMode}</strong></span>
             <span aria-hidden="true">·</span>
             <span>Sync: {formatRoTime(status?.lastBotSyncAt)}</span>
             {killSwitchEngaged && (

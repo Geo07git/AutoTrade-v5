@@ -1362,10 +1362,55 @@ test('8) Regression: LONG and SHORT bots remain completely unaffected & SL/Liq o
       nowMs: t0 + 5 * 60_000,
     });
 
-    eq(withoutSt.advisory.superTrendCorrelation, undefined, `${dir}: superTrendCorrelation omitted`);
+    eq(
+      withoutSt.advisory.superTrendCorrelation?.state,
+      'DATA_UNAVAILABLE',
+      `${dir}: superTrendCorrelation present as DATA_UNAVAILABLE without candles`
+    );
+    ok(
+      withStDown.advisory.superTrendCorrelation !== undefined &&
+        withStDown.advisory.superTrendCorrelation.state !== 'DATA_UNAVAILABLE',
+      `${dir}: superTrendCorrelation evaluated when ST DOWN candles provided`
+    );
+    ok(
+      withStUp.advisory.superTrendCorrelation !== undefined &&
+        withStUp.advisory.superTrendCorrelation.state !== 'DATA_UNAVAILABLE',
+      `${dir}: superTrendCorrelation evaluated when ST UP candles provided`
+    );
     eq(withStDown.advisory.ipi, withoutSt.advisory.ipi, `${dir}: IPI identical regardless of ST DOWN candles`);
     eq(withStUp.advisory.ipi, withoutSt.advisory.ipi, `${dir}: IPI identical regardless of ST UP candles`);
     eq(withStDown.advisory.action, withoutSt.advisory.action, `${dir}: action identical`);
+
+    const pxDown = candlesDown[candlesDown.length - 1].close;
+    const pxUp = candlesUp[candlesUp.length - 1].close;
+    const dirDown = evaluateNativeBotInventoryAdvisory({
+      bot: makeBot({
+        ...bot1,
+        currentPx: pxDown,
+      }),
+      market: { ...baseMarket, candles: candlesDown, candlesTimeframe: '1m' },
+      prevState: bPrev,
+      nowMs: t0 + 5 * 60_000,
+    });
+    const dirUp = evaluateNativeBotInventoryAdvisory({
+      bot: makeBot({
+        ...bot1,
+        currentPx: pxUp,
+      }),
+      market: { ...baseMarket, candles: candlesUp, candlesTimeframe: '1m' },
+      prevState: bPrev,
+      nowMs: t0 + 5 * 60_000,
+    });
+    eq(
+      dirDown.advisory.superTrendCorrelation?.state,
+      dir === 'long' ? 'COUNTER_TREND_ACCUMULATION' : 'NEUTRAL',
+      `${dir}: aligned currentPx + ST DOWN produces expected STxInv state`
+    );
+    eq(
+      dirUp.advisory.superTrendCorrelation?.state,
+      dir === 'short' ? 'COUNTER_TREND_ACCUMULATION' : 'NEUTRAL',
+      `${dir}: aligned currentPx + ST UP produces expected STxInv state`
+    );
   }
 
   // Verify nearLiq / nearSlTrigger >= 85 IPI override remains intact even during NEUTRAL RISK_REDUCTION
