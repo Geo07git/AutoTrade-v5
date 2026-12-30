@@ -1456,7 +1456,7 @@ export const XPerpActiveBotsSupervisionPanel: React.FC<XPerpActiveBotsSupervisio
 
           {chartTarget && (
             <div
-              className="hidden min-[560px]:inline-flex bg-black border border-zinc-800 rounded p-0.5 text-[10px] font-bold"
+              className="inline-flex bg-black border border-zinc-800 rounded p-0.5 text-[10px] font-bold"
               title="Mod TikTok Live (Chart stânga + Telemetrie dreapta pe tabletă/desktop) cu revenire instantanee la modul Clasic stivuit"
             >
               <button
@@ -1494,8 +1494,8 @@ export const XPerpActiveBotsSupervisionPanel: React.FC<XPerpActiveBotsSupervisio
       </div>
 
       {chartTarget && isSplitLayoutActive && (
-        <div className="grid grid-cols-1 min-[560px]:grid-cols-12 gap-3 min-[560px]:items-stretch">
-          <div className="min-[560px]:col-span-8 md:col-span-9 flex flex-col min-w-0">
+        <div className="grid grid-cols-1 min-[480px]:grid-cols-12 gap-3 min-[480px]:items-stretch">
+          <div className="min-[480px]:col-span-8 md:col-span-9 flex flex-col min-w-0">
             <LiveCandleChartPanel
               target={chartTarget}
               bot={activeChartBot}
@@ -1503,7 +1503,7 @@ export const XPerpActiveBotsSupervisionPanel: React.FC<XPerpActiveBotsSupervisio
               fillHeight
             />
           </div>
-          <div className="min-[560px]:col-span-4 md:col-span-3 min-w-0 flex flex-col">
+          <div className="min-[480px]:col-span-4 md:col-span-3 min-w-0 flex flex-col">
             {splitOrderedBots.length === 0 ? (
               <div className="flex-1 bg-black/50 border border-zinc-800 rounded p-3 flex items-center justify-center text-center text-xs text-zinc-400">
                 {botsFilter === 'ALL'
@@ -1514,7 +1514,7 @@ export const XPerpActiveBotsSupervisionPanel: React.FC<XPerpActiveBotsSupervisio
               <div
                 className={`flex-1 border border-zinc-800 rounded bg-black/40 divide-y divide-zinc-800/90 ${
                   splitOrderedBots.length > 1
-                    ? 'min-[560px]:max-h-[540px] min-[560px]:overflow-y-auto'
+                    ? 'min-[480px]:max-h-[540px] min-[480px]:overflow-y-auto'
                     : ''
                 }`}
               >

@@ -894,7 +894,7 @@ export const LiveCandleChartPanel: React.FC<LiveCandleChartPanelProps> = ({
           isFocusModal
             ? 'flex-1 min-h-[320px]'
             : fillHeight
-            ? 'flex-1 min-h-[320px] min-[560px]:min-h-[380px]'
+            ? 'flex-1 min-h-[320px] min-[480px]:min-h-[380px]'
             : 'h-[300px] sm:h-[330px]'
         }`}
       >
