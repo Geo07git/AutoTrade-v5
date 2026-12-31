@@ -796,7 +796,7 @@ interface XPerpAssetSpec {
 }
 
 const DYNAMIC_TOP_MOVER_MAX_PRICE_USDT = 0.20;
-const DYNAMIC_TOP_MOVER_BOT_MATCH_MAX_PRICE_USDT = 0.25;
+const DYNAMIC_TOP_MOVER_BOT_MATCH_MAX_PRICE_USDT = 2.00;
 
 const XPERP_ASSET_SPECS: Record<XPerpAssetKey, XPerpAssetSpec> = {
   BTC: {
@@ -2912,6 +2912,7 @@ export class BtcXPerpSignalMonitor {
   private isFastCheckingTrailing: boolean = false;
   private inFlightTrailingActions: Set<string> = new Set();
   private lastBlockedCloseAuditAt: Map<string, number> = new Map();
+  private transientMissingDetailsState: Map<string, { firstMissingAt: number; missCount: number }> = new Map();
   private lastAnalysisError?: string;
   private lastBotSyncError?: string;
   private analysisTimer?: NodeJS.Timeout;
@@ -4988,16 +4989,20 @@ export class BtcXPerpSignalMonitor {
             protectState.lastAutoAction.includes('Ieșire de urgență'))
         ) {
           closeReasonLabel = protectState.lastAutoAction;
-        } else if (trailingState?.status === 'CLOSED' || trailingState?.status === 'TRIGGERED' || trailingState?.peakPnlPct !== undefined) {
+        } else if (
+          trailingState?.status === 'CLOSED' ||
+          trailingState?.status === 'TRIGGERED' ||
+          (trailingState?.peakPnlPct !== null && trailingState?.peakPnlPct !== undefined)
+        ) {
           const peak = trailingState.peakPnlPct !== null && trailingState.peakPnlPct !== undefined ? ` (Peak +${trailingState.peakPnlPct.toFixed(2)}%)` : '';
           const floor = trailingState.floorPnlPct !== null && trailingState.floorPnlPct !== undefined ? ` · Prag ieșire +${trailingState.floorPnlPct.toFixed(2)}%` : '';
           closeReasonLabel = `Trailing TP declanșat${peak}${floor} · PnL final ${totalPnlPct >= 0 ? '+' : ''}${totalPnlPct.toFixed(2)}%`;
-        } else if (protectState?.breakEvenArmed || protectState?.lastAutoAction) {
-          closeReasonLabel = protectState.lastAutoAction || `Închis cu Break-Even ARMAT · PnL final ${totalPnlPct >= 0 ? '+' : ''}${totalPnlPct.toFixed(2)}%`;
         } else if (ct.includes('tp') || ct === '2' || (tpMarginPct && totalPnlPct >= tpMarginPct * 0.9)) {
           closeReasonLabel = `Take Profit atins (+${tpMarginPct || totalPnlPct.toFixed(2)}%)`;
         } else if (ct.includes('sl') || ct === '3' || (slMarginPct && totalPnlPct <= -slMarginPct * 0.9)) {
           closeReasonLabel = `Stop Loss atins (-${slMarginPct || Math.abs(totalPnlPct).toFixed(2)}%)`;
+        } else if (protectState?.breakEvenArmed || protectState?.lastAutoAction) {
+          closeReasonLabel = protectState.lastAutoAction || `Închis cu Break-Even ARMAT · PnL final ${totalPnlPct >= 0 ? '+' : ''}${totalPnlPct.toFixed(2)}%`;
         } else if (ct === '1' || ct.includes('manual')) {
           closeReasonLabel = totalPnlPct > 0
             ? `Închidere automatizată / API cu profit (+${totalPnlPct.toFixed(2)}%)`
@@ -5235,6 +5240,101 @@ export class BtcXPerpSignalMonitor {
     return bot;
   }
 
+  private mergeClosedBotPreservingRichTelemetry(
+    freshClosed: BtcMonitoredBot,
+    prior?: BtcMonitoredBot | null
+  ): BtcMonitoredBot {
+    if (!prior) return freshClosed;
+    const merged: BtcMonitoredBot = { ...freshClosed };
+
+    if (!(merged.currentPx > 0) && prior.currentPx > 0) {
+      merged.currentPx = prior.currentPx;
+    }
+    if (merged.bandPositionPct === null && prior.bandPositionPct !== null) {
+      merged.bandPositionPct = prior.bandPositionPct;
+    }
+
+    // Preserve verified close-time rawTelemetryPresence instead of letting idle history-only polls
+    // overwrite detailsFetched=true / hasPrice=true / close observedAt hours later.
+    if (prior.rawTelemetryPresence) {
+      const priorHadCloseSnapshot = Boolean(
+        prior.confirmedClosedAt ||
+          prior.rawTelemetryPresence.detailsFetched ||
+          prior.rawTelemetryPresence.hasPrice ||
+          (merged.rawTelemetryPresence && !merged.rawTelemetryPresence.hasPrice && prior.rawTelemetryPresence.hasPrice)
+      );
+      if (priorHadCloseSnapshot) {
+        merged.rawTelemetryPresence = {
+          ...prior.rawTelemetryPresence,
+          hasMargin: merged.rawTelemetryPresence?.hasMargin || prior.rawTelemetryPresence.hasMargin,
+          hasGridProfit: merged.rawTelemetryPresence?.hasGridProfit || prior.rawTelemetryPresence.hasGridProfit,
+          hasTotalPnl: merged.rawTelemetryPresence?.hasTotalPnl || prior.rawTelemetryPresence.hasTotalPnl,
+          hasFee: merged.rawTelemetryPresence?.hasFee || prior.rawTelemetryPresence.hasFee,
+          hasFundingFee: merged.rawTelemetryPresence?.hasFundingFee || prior.rawTelemetryPresence.hasFundingFee,
+          hasArbitrageNum: merged.rawTelemetryPresence?.hasArbitrageNum || prior.rawTelemetryPresence.hasArbitrageNum,
+        };
+      }
+    }
+
+    merged.confirmedClosedAt = merged.confirmedClosedAt ?? prior.confirmedClosedAt;
+    merged.openPx = merged.openPx ?? prior.openPx;
+    merged.liqPx = merged.liqPx ?? prior.liqPx;
+    merged.tpRatio = merged.tpRatio ?? prior.tpRatio;
+    merged.slRatio = merged.slRatio ?? prior.slRatio;
+    merged.tpMarginPct = merged.tpMarginPct ?? prior.tpMarginPct;
+    merged.slMarginPct = merged.slMarginPct ?? prior.slMarginPct;
+    merged.tpMarginUSD = merged.tpMarginUSD ?? prior.tpMarginUSD;
+    merged.slMarginUSD = merged.slMarginUSD ?? prior.slMarginUSD;
+    merged.tpTriggerPx = merged.tpTriggerPx ?? prior.tpTriggerPx;
+    merged.slTriggerPx = merged.slTriggerPx ?? prior.slTriggerPx;
+    merged.actualLever = merged.actualLever ?? prior.actualLever;
+    merged.availEqUSD = merged.availEqUSD ?? prior.availEqUSD;
+    merged.ordFrozenUSD = merged.ordFrozenUSD ?? prior.ordFrozenUSD;
+
+    if (isGenericCloseReasonLabel(merged.closeReasonLabel) && !isGenericCloseReasonLabel(prior.closeReasonLabel)) {
+      merged.closeReasonLabel = prior.closeReasonLabel;
+    } else if (!merged.closeReasonLabel && prior.closeReasonLabel) {
+      merged.closeReasonLabel = prior.closeReasonLabel;
+    }
+
+    merged.trailingTp = merged.trailingTp || prior.trailingTp;
+    merged.autoProtection = merged.autoProtection || prior.autoProtection;
+    merged.entryContext = merged.entryContext || prior.entryContext;
+    merged.closeTelemetry = merged.closeTelemetry || prior.closeTelemetry;
+    merged.postMortem = merged.postMortem || prior.postMortem;
+    merged.iaAsgSnapshots =
+      merged.iaAsgSnapshots && merged.iaAsgSnapshots.length > 0
+        ? merged.iaAsgSnapshots
+        : prior.iaAsgSnapshots;
+    merged.cemSnapshots =
+      merged.cemSnapshots && merged.cemSnapshots.length > 0
+        ? merged.cemSnapshots
+        : prior.cemSnapshots;
+    merged.capitalEfficiency = merged.capitalEfficiency || prior.capitalEfficiency;
+    merged.inventoryAdvisory = merged.inventoryAdvisory || prior.inventoryAdvisory;
+    merged.monitoringTelemetry = merged.monitoringTelemetry || prior.monitoringTelemetry;
+
+    merged.exactPosContracts = merged.exactPosContracts ?? prior.exactPosContracts;
+    merged.exactPosAvgPx = merged.exactPosAvgPx ?? prior.exactPosAvgPx;
+    merged.exactNotionalUSD = merged.exactNotionalUSD ?? prior.exactNotionalUSD;
+    merged.exactMgnRatio = merged.exactMgnRatio ?? prior.exactMgnRatio;
+    merged.exactImrUSD = merged.exactImrUSD ?? prior.exactImrUSD;
+    merged.exactMmrUSD = merged.exactMmrUSD ?? prior.exactMmrUSD;
+    merged.liveGridOrderCount = merged.liveGridOrderCount ?? prior.liveGridOrderCount;
+    merged.filledGridOrderCount = merged.filledGridOrderCount ?? prior.filledGridOrderCount;
+    merged.filledSubOrderSummary = merged.filledSubOrderSummary || prior.filledSubOrderSummary;
+
+    merged.rangeShiftCount = merged.rangeShiftCount ?? prior.rangeShiftCount;
+    merged.rangeShiftGrids = merged.rangeShiftGrids ?? prior.rangeShiftGrids;
+    merged.counterTrendGrids = merged.counterTrendGrids ?? prior.counterTrendGrids;
+    merged.bandWidenedCount = merged.bandWidenedCount ?? prior.bandWidenedCount;
+    merged.rangeShiftDirection = merged.rangeShiftDirection || prior.rangeShiftDirection;
+    merged.previousMinPx = merged.previousMinPx ?? prior.previousMinPx;
+    merged.previousMaxPx = merged.previousMaxPx ?? prior.previousMaxPx;
+
+    return merged;
+  }
+
   /**
    * Strictly READ-ONLY synchronization of BTC-USD UM X-PERP native bots (LONG / SHORT / NEUTRAL).
    * Never calls any create, amend, stop, or close endpoints.
@@ -5463,14 +5563,48 @@ export class BtcXPerpSignalMonitor {
         }
       }
 
+      for (const active of activeBots) {
+        this.transientMissingDetailsState.delete(active.algoId);
+      }
+
       for (const closedId of candidateClosedIds) {
         // Confirm terminal state explicitly via OKX orders-algo-details + history
-        const details = await this.okxPort.getNativeContractGridDetails(closedId, false).catch(() => null);
+        let detailsErrored = false;
+        const details = await this.okxPort
+          .getNativeContractGridDetails(closedId, false)
+          .catch(() => {
+            detailsErrored = true;
+            return null;
+          });
         const histRaw = historyMap.get(closedId);
         const merged = this.mergeRawAndDetails(histRaw, details);
         const prevActive = prevActiveByAlgoId.get(closedId);
 
         if (!merged) {
+          if (prevActive && !activeIdSet.has(closedId)) {
+            const nowMs = Date.now();
+            const prevMiss = this.transientMissingDetailsState.get(closedId);
+            const firstMissingAt = prevMiss?.firstMissingAt ?? nowMs;
+            const missCount = (prevMiss?.missCount ?? 0) + 1;
+            this.transientMissingDetailsState.set(closedId, { firstMissingAt, missCount });
+            const hasPendingCloseAudit = Boolean(
+              this.state.botCloseTelemetryByAlgoId?.[closedId] &&
+                nowMs - (this.state.botCloseTelemetryByAlgoId[closedId].completedAt || this.state.botCloseTelemetryByAlgoId[closedId].requestedAt) < 5 * 60_000
+            );
+            const withinGrace =
+              detailsErrored || hasPendingCloseAudit
+                ? nowMs - firstMissingAt < 5 * 60_000
+                : missCount <= 1 && nowMs - firstMissingAt < 90_000;
+            if (withinGrace) {
+              activeBots.push({
+                ...prevActive,
+                state: 'stopping',
+              });
+              activeIdSet.add(closedId);
+            } else {
+              this.transientMissingDetailsState.delete(closedId);
+            }
+          }
           continue;
         }
         const mergedAlgoId = String(merged.algoId || closedId);
@@ -5482,14 +5616,16 @@ export class BtcXPerpSignalMonitor {
         if (remState !== 'stopped' && remState !== 'no_close_position' && !histRaw) {
           // OKX moved bot out of pending into 'stopping' before indexing orders-algo-history:
           // retain it in activeBots so UI & all tracking maps remain intact until terminal confirmation.
-          if (remState === 'stopping' && prevActive && !activeIdSet.has(closedId)) {
+          if (prevActive && !activeIdSet.has(closedId)) {
+            this.transientMissingDetailsState.delete(closedId);
             const fallbackInfo = await getFallbackPriceForInst(merged.instId, closedId);
             const transitioningBot = this.mapRawBot(
-              { ...merged, state: 'stopping' },
+              { ...merged, state: remState === 'running' ? 'running' : 'stopping' },
               fallbackInfo.price,
               {
                 observedAt: Date.now(),
                 detailsFetched: Boolean(details),
+                detailsErrored,
                 priceVerified: fallbackInfo.verified,
               }
             );
@@ -5511,14 +5647,21 @@ export class BtcXPerpSignalMonitor {
           continue;
         }
 
+        this.transientMissingDetailsState.delete(closedId);
         if (this.state.notifiedClosedAlgoIds.includes(closedId)) continue;
 
         const fallbackInfo = await getFallbackPriceForInst(merged.instId, closedId);
-        const closedBot = this.mapRawBot(
+        const mappedClosed = this.mapRawBot(
           { ...merged, state: remState === 'no_close_position' ? 'no_close_position' : 'stopped' },
           fallbackInfo.price,
-          { priceVerified: fallbackInfo.verified }
+          {
+            observedAt: Date.now(),
+            detailsFetched: Boolean(details),
+            detailsErrored,
+            priceVerified: fallbackInfo.verified || Boolean(prevActive?.rawTelemetryPresence?.hasPrice),
+          }
         );
+        const closedBot = this.mergeClosedBotPreservingRichTelemetry(mappedClosed, prevActive);
         closedBot.confirmedClosedAt = Date.now();
         const rawClosePx = parseFloat(String(merged.closePx ?? ''));
         const explicitClosePx =
@@ -5536,21 +5679,42 @@ export class BtcXPerpSignalMonitor {
         newlyClosedBots.push(this.enrichClosedBotMetadata(closedBot));
       }
 
-      // Build clean recent closed bots list from history + newly confirmed closures
+      // Build clean recent closed bots list from history + newly confirmed closures,
+      // always merging with prior closed snapshots so rich close telemetry never degrades into generic OKX fallbacks.
+      const prevClosedByAlgoId = new Map<string, BtcMonitoredBot>();
+      for (const prevClosed of this.state.recentClosedBots) {
+        if (prevClosed?.algoId) prevClosedByAlgoId.set(prevClosed.algoId, prevClosed);
+      }
+
       const closedMap = new Map<string, BtcMonitoredBot>();
       for (const cb of newlyClosedBots) {
-        closedMap.set(cb.algoId, cb);
+        const mergedWithPrev = this.mergeClosedBotPreservingRichTelemetry(
+          cb,
+          prevClosedByAlgoId.get(cb.algoId)
+        );
+        closedMap.set(cb.algoId, this.enrichClosedBotMetadata(mergedWithPrev));
       }
       for (const h of [...btcHistoryRaw, ...extraClosedFromTracked]) {
+        const algoId = String(h?.algoId || '');
+        if (!algoId || closedMap.has(algoId)) continue;
+        const prevClosed = prevClosedByAlgoId.get(algoId);
         const hInst = String(h?.instId || '');
         const hFallbackPx =
-          perSyncPriceCache.get(hInst) || this.resolveSameInstrumentFallbackPrice(hInst);
-        const mapped = this.enrichClosedBotMetadata(
-          this.mapRawBot({ ...h, state: h.state || 'stopped' }, hFallbackPx)
+          perSyncPriceCache.get(hInst) ||
+          this.resolveSameInstrumentFallbackPrice(hInst, prevClosed?.currentPx);
+        const mapped = this.mapRawBot(
+          { ...h, state: h.state || 'stopped' },
+          hFallbackPx,
+          {
+            priceVerified: Boolean(
+              perSyncPriceCache.get(hInst) ||
+                this.resolveSameInstrumentFallbackPrice(hInst) > 0 ||
+                prevClosed?.rawTelemetryPresence?.hasPrice
+            ),
+          }
         );
-        if (!closedMap.has(mapped.algoId)) {
-          closedMap.set(mapped.algoId, mapped);
-        }
+        const preserved = this.mergeClosedBotPreservingRichTelemetry(mapped, prevClosed);
+        closedMap.set(algoId, this.enrichClosedBotMetadata(preserved));
       }
       for (const prevClosed of this.state.recentClosedBots) {
         if (!closedMap.has(prevClosed.algoId)) {
@@ -5708,7 +5872,7 @@ export class BtcXPerpSignalMonitor {
       // Also check if active recommendation was invalidated by live price movement or expiry
       await this.checkAndHandleSignalInvalidation(nowHasRunningBot, capital.hasFreeCapital);
 
-      this.saveState();
+      this.saveState(newlyClosedBots.length > 0);
       this.scheduleRefreshIfMissingProposal();
       return { activeBots, newlyClosedBots };
     } catch (err: any) {
@@ -6673,12 +6837,18 @@ export class BtcXPerpSignalMonitor {
     const isInRecentCloseGrace = (id: string, updatedAt?: number | null): boolean => {
       if (activeIds.has(id)) return true;
       if (this.state.botExecutionWaitStates?.[id]) return true;
+      if (this.transientMissingDetailsState.has(id)) return true;
+      const fallbackTs =
+        updatedAt ??
+        this.state.botEntryContexts?.[id]?.capturedAt ??
+        this.state.botCloseTelemetryByAlgoId?.[id]?.completedAt ??
+        this.state.botCloseTelemetryByAlgoId?.[id]?.requestedAt;
       // Once safely archived + in recentClosedBots, transient maps can be released (unless still within 5m settle window).
-      const hasTs = typeof updatedAt === 'number' && Number.isFinite(updatedAt) && updatedAt > 0;
+      const hasTs = typeof fallbackTs === 'number' && Number.isFinite(fallbackTs) && fallbackTs > 0;
       if (archivedIds.has(id) && closedIds.has(id)) {
-        return hasTs ? nowMs - updatedAt < 5 * 60_000 : false;
+        return hasTs ? nowMs - fallbackTs < 5 * 60_000 : false;
       }
-      return hasTs ? nowMs - updatedAt < transientGraceMs : false;
+      return hasTs ? nowMs - fallbackTs < transientGraceMs : false;
     };
 
     if (this.state.botRangeHistory) {
@@ -7208,8 +7378,87 @@ export class BtcXPerpSignalMonitor {
         params.reasonText || `${sourceLabel} (${bot.algoId})`,
         bot.instId
       );
-      if (stopped.success) return { ok: true };
-      return { ok: false, error: stopped.error || 'Oprirea botului AUTO-LIMIT a eșuat.' };
+      const evaluation: XPerpManualStopEvaluation =
+        params.precomputedEvaluation ??
+        {
+          algoId: bot.algoId,
+          instId: bot.instId,
+          direction: bot.direction,
+          stopType,
+          evaluatedAt: Date.now(),
+          protectionEnabled: false,
+          allowForceStop: true,
+          maxManualStopLossPct: 0,
+          lossThresholdPct: 0,
+          dataStatus: 'VALID',
+          decision: 'ALLOW_STOP',
+          blocked: false,
+          requiresForceStop: false,
+          reason: sourceLabel,
+          missingFields: [],
+          warnings: [],
+          investedMarginUSD: bot.investedMarginUSD,
+          currentPx: bot.currentPx > 0 ? bot.currentPx : null,
+          currentTotalPnlUSD: bot.totalPnlUSD,
+          currentTotalPnlPct: bot.totalPnlPct,
+          gridProfitUSD: bot.gridProfitUSD,
+          unpairedPnlUSD: bot.floatProfitUSD,
+          accumulatedFeeUSD: bot.feeUSD ?? null,
+          accumulatedFundingUSD: bot.fundingFeeUSD ?? null,
+          inventorySide:
+            bot.direction === 'short' ? 'SHORT' : bot.direction === 'long' ? 'LONG' : 'FLAT',
+          remainingContracts: bot.exactPosContracts ?? null,
+          remainingNotionalUSD: bot.exactNotionalUSD ?? null,
+          bestBidPx: null,
+          bestAskPx: null,
+          execBookSide: 'NONE',
+          execVwapPx: bot.currentPx > 0 ? bot.currentPx : null,
+          bookLevelsConsumed: null,
+          insufficientBookDepth: false,
+          bidAskSpreadImpactUSD: 0,
+          depthSlippageUSD: 0,
+          totalExecutionSlippageUSD: 0,
+          liquidatedUnpairedPnlUSD: bot.floatProfitUSD,
+          takerFeeRate: null,
+          estimatedCloseFeeUSD: 0,
+          estimatedStopPnlUSD: bot.totalPnlUSD,
+          estimatedStopPnlPct: bot.netRealizablePnlPct ?? bot.totalPnlPct,
+        };
+      const auditRecord = buildCloseAuditRecord({
+        bot,
+        evaluation,
+        closeSource,
+        sourceLabel,
+        protectionDecision: params.isCriticalSafetyException
+          ? 'BYPASS_CRITICAL_SAFETY'
+          : params.forceStop
+          ? 'BYPASS_FORCE_STOP'
+          : 'ALLOW_STOP',
+        isCriticalSafetyException: Boolean(params.isCriticalSafetyException),
+        exceptionJustification: params.exceptionJustification,
+        executionGateMeta: effectiveGateMeta,
+        completedAt: Date.now(),
+        closeSucceeded: Boolean(stopped.success),
+        closeError: stopped.success ? undefined : stopped.error || 'Oprirea botului AUTO-LIMIT a eșuat.',
+      });
+      if (!this.state.botCloseTelemetryByAlgoId || typeof this.state.botCloseTelemetryByAlgoId !== 'object') {
+        this.state.botCloseTelemetryByAlgoId = {};
+      }
+      this.state.botCloseTelemetryByAlgoId[bot.algoId] = auditRecord;
+      this.upsertRecentCloseAuditRecord(auditRecord);
+      bot.closeTelemetry = auditRecord;
+      if (stopped.success) {
+        bot.closeReasonLabel = sourceLabel;
+        this.saveState(true);
+        return { ok: true, evaluation, auditRecord };
+      }
+      this.saveState();
+      return {
+        ok: false,
+        error: stopped.error || 'Oprirea botului AUTO-LIMIT a eșuat.',
+        evaluation,
+        auditRecord,
+      };
     }
 
     if (!this.trailingControlPort) {
@@ -7442,13 +7691,14 @@ export class BtcXPerpSignalMonitor {
     this.upsertRecentCloseAuditRecord(auditRecord);
     bot.closeTelemetry = auditRecord;
     if (closeSucceeded) {
+      bot.state = 'stopping';
       bot.closeReasonLabel = sourceLabel;
       if (this.state.botExecutionWaitStates?.[bot.algoId]) {
         delete this.state.botExecutionWaitStates[bot.algoId];
         bot.executionToleranceWait = undefined;
       }
     }
-    this.saveState();
+    this.saveState(closeSucceeded);
 
     if (closeSucceeded) {
       return { ok: true, evaluation, auditRecord };
@@ -8001,6 +8251,7 @@ export class BtcXPerpSignalMonitor {
                 `Peak: +${nextPeak.toFixed(2)}% | PnL Realizabil Est.: ${estRealized >= 0 ? '+' : ''}${estRealized.toFixed(2)}% (Display ${netPct >= 0 ? '+' : ''}${netPct.toFixed(2)}%) <= Prag +${nextFloor.toFixed(2)}% — bot închis automat.`;
               await this.telegramPort.sendMessage(msg).catch(() => false);
               bot.autoProtection = { ...protect };
+              this.saveState(true);
               return;
             } else if (exitRes.status === 'WAITING') {
               protect.lastError = undefined;
@@ -8234,6 +8485,7 @@ export class BtcXPerpSignalMonitor {
             `IPI ${latestAdv!.ipi}/100 · PnL ${bot.totalPnlPct.toFixed(2)}% · Confirmări: ${confCount}`;
           await this.telegramPort.sendMessage(msg).catch(() => false);
           bot.autoProtection = { ...protect };
+          this.saveState(true);
           return;
         } else {
           protect.lastError = closed.error;
@@ -9695,7 +9947,7 @@ export class BtcXPerpSignalMonitor {
     } finally {
       entry.lastUpdatedAt = Date.now();
       this.inFlightTrailingActions.delete(bot.algoId);
-      this.saveState();
+      this.saveState(entry.status === 'CLOSED');
     }
   }
 
@@ -9796,7 +10048,7 @@ export class BtcXPerpSignalMonitor {
           sawClosure = true;
         }
       }
-      this.saveState();
+      this.saveState(sawClosure);
       if (sawClosure) {
         await this.syncMonitoredBots().catch(() => {});
       }

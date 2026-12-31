@@ -7574,6 +7574,284 @@ test('stopping->stopped OKX limbo and TOP_MOVER >$0.25 coin rotation never wipe 
 });
 
 // ---------------------------------------------------------------------------
+// 38. TOP_MOVER >$0.25 discovery without prior scan, transient details=null gap, & history polling snapshot preservation
+// ---------------------------------------------------------------------------
+test('TOP_MOVER discovers >$0.25 bots even when scanner never selected them, survives transient details=null limbo, and never overwrites verified close snapshot telemetry', async () => {
+  const dir = makeTempDir();
+  try {
+    const algoId = '4239990001112223334';
+    const btwInst = 'BTW-USD_UM_XPERP-311024';
+    const memeInst = 'MEME-USD_UM_XPERP-310530';
+    const cTime = Date.now() - 90 * 60_000;
+    const uTimeClose = Date.now() - 10_000;
+
+    let phase: 'running_high' | 'running_be' | 'transient_null_gap' | 'stopped_bare_history' = 'running_high';
+
+    const makeRaw = (bareHistory: boolean = false) => {
+      const isStopped = phase === 'stopped_bare_history';
+      const pnlUsd = phase === 'running_high' ? '0.45' : '0.09';
+      const pnlRatio = phase === 'running_high' ? '0.030' : '0.006';
+      return {
+        algoId,
+        instId: btwInst,
+        instFamily: 'BTW-USD',
+        direction: 'neutral',
+        state: isStopped ? 'stopped' : 'running',
+        cancelType: isStopped ? '1' : undefined,
+        minPx: '0.33',
+        maxPx: '0.41',
+        gridNum: '40',
+        runType: '2',
+        lever: '10',
+        investment: '14.92',
+        investmentCcy: 'USDC',
+        gridProfit: '0.1658',
+        floatProfit: '0',
+        totalPnl: pnlUsd,
+        pnlRatio,
+        fee: '-0.0224',
+        fundingFee: '0.0328',
+        arbitrageNum: '10',
+        last: bareHistory ? '' : '0.3599',
+        cTime: String(cTime),
+        uTime: String(isStopped ? uTimeClose : Date.now()),
+      };
+    };
+
+    const okxPort: BtcReadOnlyOkxPort = {
+      hasCredentials: () => true,
+      isCredentialsPermanentlyFailed: () => false,
+      resolveLiveInstrumentId: async () => memeInst,
+      findTopGainerXPerpCandidate: async () => ({
+        instId: memeInst,
+        baseSymbol: 'MEME',
+        currentPrice: 0.06,
+        priceChange24hPct: 40,
+        turnover24hUSDT: 5_000_000,
+      }),
+      getKlines: async () => makeOscillatingBtcKlines(140, 0.06),
+      getTickerPrice: async (sym) => (sym === btwInst && phase !== 'stopped_bare_history' ? 0.3599 : sym === memeInst ? 0.06 : null),
+      fetchMarketIntelligenceExtras: async () => ({
+        openInterestUSD: 2_000_000,
+        fundingRatePct: 0.01,
+        nextFundingRatePct: 0.01,
+        orderBookImbalance: 0,
+        orderBookDepthUSD: 150_000,
+        spreadBps: 3,
+      }),
+      getNativeContractGridBots: async (mode) => {
+        if (mode === 'pending') {
+          return phase === 'running_high' || phase === 'running_be' ? [makeRaw(false)] : [];
+        }
+        return phase === 'stopped_bare_history' ? [makeRaw(true)] : [];
+      },
+      getNativeContractGridDetails: async (id) => {
+        if (id !== algoId) return null;
+        if (phase === 'transient_null_gap') return null;
+        return makeRaw(false);
+      },
+      getNativeContractGridPositions: async () => [
+        { pos: '10', avgPx: '0.36', notionalUsd: '36', mgnRatio: '12' },
+      ],
+      getNativeContractGridSubOrders: async () => [{ ordId: '1' }],
+      getOrderBook: async () => ({
+        bids: [[0.3598, 500]],
+        asks: [[0.36, 500]],
+        ts: Date.now(),
+      }),
+    };
+
+    const controlPort: XPerpTrailingControlPort = {
+      amendNativeContractGrid: async () => true,
+      stopNativeContractGrid: async () => {
+        phase = 'transient_null_gap';
+        return true;
+      },
+      closeNativeContractGridPosition: async () => true,
+      getTakerFeeRate: () => 0.0005,
+    };
+
+    const monitor = new BtcXPerpSignalMonitor(okxPort, {
+      asset: 'TOP_MOVER',
+      dataDir: dir,
+      trailingControlPort: controlPort,
+    });
+    // Set TOP_MOVER scanner strictly to MEME ($0.06) WITHOUT ever scanning BTW ($0.36)
+    await monitor.runMarketAnalysis('MANUAL');
+    monitor.updateConfig({
+      autoManagement: {
+        ...DEFAULT_AUTO_MANAGEMENT_CONFIG,
+        autoAttachTrailingTp: false,
+        autoBreakEvenLock: true,
+        breakEvenActivatePct: 1.0,
+        breakEvenFloorPct: 0.8,
+        profitLockConfirmations: 1,
+        autoExitOnCriticalIpi: false,
+        autoTightenSlOnRisk: false,
+        autoAddMarginOnLiqRisk: false,
+        executionToleranceMaxWaitMs: 0,
+      },
+    });
+
+    // Sync #1: BTW ($0.36 > $0.25) MUST still be discovered & monitored despite MEME ($0.06) active in scanner
+    await monitor.syncMonitoredBots();
+    const s1 = monitor.getFullStatus();
+    const activeBtw = s1.activeBots.find((b) => b.algoId === algoId);
+    ok(activeBtw, 'BTW ($0.36 > $0.25) discovered in TOP_MOVER without prior BTW scan');
+    eq(activeBtw!.autoProtection?.breakEvenArmed, true, 'Break-Even armed on discovered >$0.25 bot');
+    ok((activeBtw!.cemSnapshots?.length ?? 0) > 0, 'CEM recorded on discovered >$0.25 bot');
+
+    // Sync #2: Break-Even triggers -> bot immediately transitions to stopping with closeTelemetry preserved
+    phase = 'running_be';
+    await monitor.syncMonitoredBots();
+    const afterTriggerStatus = monitor.getFullStatus();
+    const stoppingAfterBe = afterTriggerStatus.activeBots.find((b) => b.algoId === algoId);
+    ok(stoppingAfterBe, 'bot remains in activeBots right after Break-Even stop');
+    eq(stoppingAfterBe!.state, 'stopping', 'bot is marked stopping right after Break-Even stop');
+
+    // Sync #2b: While OKX is in transient details=null & history=[] limbo, bot is still retained as stopping (NOT dropped)
+    await monitor.syncMonitoredBots();
+    const gapStatus = monitor.getFullStatus();
+    const preservedStopping = gapStatus.activeBots.find((b) => b.algoId === algoId);
+    ok(preservedStopping, 'bot survives transient details=null + history=[] limbo without being dropped');
+    eq(preservedStopping!.state, 'stopping', 'bot stays stopping during transient details=null gap');
+
+    // Sync #3: OKX lists bot in bare history (no ticker price, last="") -> transitions cleanly & keeps verified telemetry
+    phase = 'stopped_bare_history';
+    await monitor.syncMonitoredBots();
+    const closedAfterTransition = monitor.getFullStatus().recentClosedBots.find((b) => b.algoId === algoId);
+    ok(closedAfterTransition, 'bot transitions cleanly into recentClosedBots');
+    const capturedObservedAt = closedAfterTransition!.rawTelemetryPresence?.observedAt;
+    eq(closedAfterTransition!.rawTelemetryPresence?.detailsFetched, true, 'detailsFetched preserved on close');
+    eq(closedAfterTransition!.rawTelemetryPresence?.hasPrice, true, 'hasPrice preserved from last valid snapshot');
+    eq(closedAfterTransition!.currentPx, 0.3599, 'currentPx NOT reset to 0 by bare OKX history');
+
+    // Wait a moment, then run repeated idle syncs where OKX returns bare history row (no price, detailsFetched=false)
+    await new Promise((r) => setTimeout(r, 25));
+    await monitor.syncMonitoredBots();
+    await monitor.syncMonitoredBots();
+
+    const closedLater = monitor.getFullStatus().recentClosedBots.find((b) => b.algoId === algoId);
+    ok(closedLater, 'closed bot remains in recentClosedBots after repeated syncs');
+    eq(closedLater!.currentPx, 0.3599, 'repeated bare history syncs NEVER reset currentPx to 0');
+    eq(closedLater!.rawTelemetryPresence?.detailsFetched, true, 'repeated history syncs NEVER reset detailsFetched to false');
+    eq(closedLater!.rawTelemetryPresence?.hasPrice, true, 'repeated history syncs NEVER reset hasPrice to false');
+    eq(closedLater!.rawTelemetryPresence?.observedAt, capturedObservedAt, 'repeated history syncs NEVER drift close observedAt');
+    ok(closedLater!.closeReasonLabel?.includes('Break-Even'), `Break-Even closeReasonLabel preserved: ${closedLater!.closeReasonLabel}`);
+    eq(closedLater!.closeTelemetry?.closeSource, 'BREAK_EVEN', 'closeTelemetry preserved across repeated syncs');
+    ok((closedLater!.cemSnapshots?.length ?? 0) > 0, 'cemSnapshots preserved across repeated syncs');
+    ok((closedLater!.iaAsgSnapshots?.length ?? 0) > 0, 'iaAsgSnapshots preserved across repeated syncs');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 39. Armed Break-Even does NOT mask OKX native TP (cancelType=2 / TP target hit) & waiting Trailing TP stays non-triggered
+// ---------------------------------------------------------------------------
+test('OKX native TP take-profit close takes precedence over armed-only Break-Even and waiting Trailing TP', async () => {
+  const dir = makeTempDir();
+  try {
+    const algoId = '4238880001112223335';
+    const instId = 'BTC-USD_UM_XPERP-311024';
+    const cTime = Date.now() - 2 * 3_600_000;
+    let isStopped = false;
+
+    const makeRaw = () => ({
+      algoId,
+      instId,
+      instFamily: 'BTC-USD',
+      direction: 'neutral',
+      state: isStopped ? 'stopped' : 'running',
+      cancelType: isStopped ? '2' : undefined,
+      tpRatio: '0.10',
+      slRatio: '0.05',
+      minPx: '90000',
+      maxPx: '95000',
+      gridNum: '20',
+      runType: '1',
+      lever: '10',
+      investment: '20',
+      investmentCcy: 'USDC',
+      gridProfit: isStopped ? '2.05' : '0.40',
+      floatProfit: '0',
+      totalPnl: isStopped ? '2.00' : '0.32',
+      pnlRatio: isStopped ? '0.10' : '0.016',
+      fee: '-0.05',
+      fundingFee: '0',
+      arbitrageNum: isStopped ? '14' : '4',
+      last: '93500',
+      cTime: String(cTime),
+      uTime: String(Date.now()),
+    });
+
+    const okxPort: BtcReadOnlyOkxPort = {
+      hasCredentials: () => true,
+      isCredentialsPermanentlyFailed: () => false,
+      resolveLiveInstrumentId: async () => instId,
+      getKlines: async () => makeOscillatingBtcKlines(140, 93500),
+      getTickerPrice: async () => 93500,
+      fetchMarketIntelligenceExtras: async () => ({
+        openInterestUSD: 10_000_000,
+        fundingRatePct: 0.01,
+        nextFundingRatePct: 0.01,
+        orderBookImbalance: 0,
+        orderBookDepthUSD: 500_000,
+        spreadBps: 1,
+      }),
+      getNativeContractGridBots: async (mode) => {
+        if (mode === 'pending') return isStopped ? [] : [makeRaw()];
+        return isStopped ? [makeRaw()] : [];
+      },
+      getNativeContractGridDetails: async () => makeRaw(),
+      getNativeContractGridPositions: async () => [],
+      getNativeContractGridSubOrders: async () => [],
+    };
+
+    const controlPort: XPerpTrailingControlPort = {
+      amendNativeContractGrid: async () => true,
+      stopNativeContractGrid: async () => true,
+      closeNativeContractGridPosition: async () => true,
+      getTakerFeeRate: () => 0.0005,
+    };
+
+    const monitor = new BtcXPerpSignalMonitor(okxPort, {
+      asset: 'BTC',
+      dataDir: dir,
+      strictOnDemandScan: true,
+      trailingControlPort: controlPort,
+    });
+    monitor.updateConfig({
+      autoManagement: {
+        ...DEFAULT_AUTO_MANAGEMENT_CONFIG,
+        autoAttachTrailingTp: false,
+        autoBreakEvenLock: true,
+        breakEvenActivatePct: 1.0,
+        breakEvenFloorPct: 0.5,
+        autoExitOnCriticalIpi: false,
+        autoTightenSlOnRisk: false,
+        autoAddMarginOnLiqRisk: false,
+      },
+    });
+
+    await monitor.syncMonitoredBots();
+    // Simulate OKX closing directly at 10% TP (cancelType: 2) while BE was armed
+    isStopped = true;
+    await monitor.syncMonitoredBots();
+
+    const closed = monitor.getFullStatus().recentClosedBots.find((b) => b.algoId === algoId);
+    ok(closed, 'closed bot recorded');
+    ok(
+      closed!.closeReasonLabel?.includes('Take Profit atins'),
+      `expected OKX Take Profit label even with armed BE, got: ${closed!.closeReasonLabel}`
+    );
+    eq(closed!.postMortem?.exitType, 'TP', 'postMortem exitType is TP');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
 const run = async (): Promise<void> => {

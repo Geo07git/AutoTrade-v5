@@ -6597,17 +6597,58 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                 </div>
               )}
 
-              {selectedClosedBot.autoProtection?.breakEvenArmed && (
-                <div className="bg-blue-950/20 border border-blue-800/40 rounded p-2 text-[11px] flex items-center justify-between text-blue-300">
-                  <span className="flex items-center gap-1.5">
-                    <ShieldCheck className="w-3.5 h-3.5 text-blue-400" />
-                    <span>Break-Even Auto-Protect: ARMAT</span>
-                  </span>
-                  <span className="font-bold text-white">
-                    Garantat min +{selectedClosedBot.autoProtection.breakEvenFloorPct ?? 0.5}% net
-                  </span>
-                </div>
-              )}
+              {(() => {
+                const ap = selectedClosedBot.autoProtection;
+                if (!ap) return null;
+                const actionText = ap.lastAutoAction || '';
+                const wasTriggered =
+                  actionText.includes('declanșat') ||
+                  actionText.includes('Ieșire de urgență');
+                const shouldShow =
+                  ap.breakEvenArmed ||
+                  wasTriggered ||
+                  ap.breakEvenFloorPct != null ||
+                  ap.breakEvenPeakPct != null;
+                if (!shouldShow) return null;
+                const floorText =
+                  ap.breakEvenFloorPct != null
+                    ? `+${ap.breakEvenFloorPct.toFixed(2)}% net`
+                    : '+0.50% net';
+                const peakText =
+                  ap.breakEvenPeakPct != null
+                    ? ` · Peak +${ap.breakEvenPeakPct.toFixed(2)}%`
+                    : '';
+                return (
+                  <div
+                    className={`rounded p-2 text-[11px] space-y-1 border ${
+                      wasTriggered
+                        ? 'bg-emerald-950/25 border-emerald-700/50 text-emerald-300'
+                        : 'bg-blue-950/20 border-blue-800/40 text-blue-300'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="flex items-center gap-1.5 font-semibold">
+                        <ShieldCheck
+                          className={`w-3.5 h-3.5 ${
+                            wasTriggered ? 'text-emerald-400' : 'text-blue-400'
+                          }`}
+                        />
+                        <span>
+                          Break-Even / Profit-Lock Auto-Protect:{' '}
+                          {wasTriggered ? 'DECLANȘAT' : ap.breakEvenArmed ? 'ARMAT' : 'ACTIV'}
+                        </span>
+                      </span>
+                      <span className="font-bold text-white">
+                        Prag minim {floorText}
+                        {peakText}
+                      </span>
+                    </div>
+                    {actionText && (
+                      <div className="text-[10px] text-zinc-300">{actionText}</div>
+                    )}
+                  </div>
+                );
+              })()}
 
               {selectedClosedBot.closeTelemetry && (
                 <div className="bg-zinc-900/70 border border-indigo-800/50 rounded p-2.5 space-y-1.5 text-[11px]">
