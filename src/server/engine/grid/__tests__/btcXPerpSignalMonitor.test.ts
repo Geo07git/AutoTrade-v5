@@ -64,6 +64,7 @@ import {
   computeAdaptiveStepDecimals,
   extractBaseSymbolFromXPerp,
   formatXPerpDisplayInstrument,
+  isGenericCloseReasonLabel,
 } from '../../../../shared/xPerpFormat';
 import { OKXAdapter, aggregateExchangeFills, evaluateHourlyVolumeContinuity } from '../../../exchange/OKXAdapter';
 import type {
@@ -7290,6 +7291,283 @@ test('dynamic TP/SL engine: responds to user margin/leverage changes, avoids har
       recUpdated.slMarginPct >= recDefault.slMarginPct,
       `increasing leverage 3x -> 5x recalculates SL (${recDefault.slMarginPct}% -> ${recUpdated.slMarginPct}%)`
     );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 36. isGenericCloseReasonLabel classification
+// ---------------------------------------------------------------------------
+test('isGenericCloseReasonLabel detects OKX API fallbacks while preserving specific TB5 close reasons', () => {
+  eq(isGenericCloseReasonLabel(undefined), true, 'undefined is generic');
+  eq(isGenericCloseReasonLabel(''), true, 'empty string is generic');
+  eq(
+    isGenericCloseReasonLabel('Închidere automatizată / API cu profit (+5.93%)'),
+    true,
+    'automated/API profit fallback is generic'
+  );
+  eq(
+    isGenericCloseReasonLabel('Închidere API / Automat cu profit pe OKX (cancelType 1 · PnL +0.28%)'),
+    true,
+    'OKX API/cancelType 1 profit fallback is generic'
+  );
+  eq(
+    isGenericCloseReasonLabel('Închidere manuală / API pe OKX (cancelType 1 · PnL 0.00%)'),
+    true,
+    'OKX manual fallback is generic'
+  );
+  eq(
+    isGenericCloseReasonLabel('Trailing TP declanșat (Peak +4.46%) · Prag ieșire +3.46% · Retragere 1 pp (TB5)'),
+    false,
+    'Trailing TP reason is specific'
+  );
+  eq(
+    isGenericCloseReasonLabel('Trailing TP / Profit Lock Automat TB5 (Peak +4.46% · Prag +3.46%) (okx cancelType 1)'),
+    false,
+    'Trailing TP TB5 label mentioning okx cancelType 1 stays specific'
+  );
+  eq(
+    isGenericCloseReasonLabel('Break-Even declanșat · prag +0.50%'),
+    false,
+    'Break-Even reason is specific'
+  );
+  eq(
+    isGenericCloseReasonLabel('Profit-Lock declanșat (Peak +2.40%) · prag +1.30%'),
+    false,
+    'Profit-Lock reason is specific'
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 37. Stopping->Stopped Limbo Preservation & TOP_MOVER >$0.25 Retention Across Rotation
+// ---------------------------------------------------------------------------
+test('stopping->stopped OKX limbo and TOP_MOVER >$0.25 coin rotation never wipe closeTelemetry, CEM, IA-ASG, entryContext, autoProtection, or Break-Even reason', async () => {
+  const dir = makeTempDir();
+  try {
+    const algoId = '4234042850570371072';
+    const btwInst = 'BTW-USD_UM_XPERP-311024';
+    const memeInst = 'MEME-USD_UM_XPERP-310530';
+    const cTime = Date.now() - 2 * 3_600_000;
+
+    let activeCandidate = {
+      instId: btwInst,
+      baseSymbol: 'BTW',
+      currentPrice: 0.36,
+      priceChange24hPct: 48.0,
+      turnover24hUSDT: 4_500_000,
+    };
+
+    let botPhase: 'running_high' | 'running_be_trigger' | 'stopping_limbo' | 'stopped_history' =
+      'running_high';
+
+    const startTs = Date.UTC(2026, 11, 20, 0, 0, 0);
+    const mkBars = (base: number): Kline[] =>
+      Array.from({ length: 180 }, (_, idx) => {
+        const px = Number((base * (1 + Math.sin(idx / 5) * 0.015)).toFixed(4));
+        return {
+          timestamp: startTs + idx * 3_600_000,
+          open: px,
+          high: Number((px * 1.006).toFixed(4)),
+          low: Number((px * 0.994).toFixed(4)),
+          close: px,
+          volume: 100_000,
+        };
+      });
+
+    const makeBtwRaw = () => {
+      const isStopping = botPhase === 'stopping_limbo';
+      const isStopped = botPhase === 'stopped_history';
+      const pnlUsd = botPhase === 'running_high' ? '0.45' : '0.0423';
+      const pnlRatio = botPhase === 'running_high' ? '0.030' : '0.0028';
+      return {
+        algoId,
+        instId: btwInst,
+        instFamily: 'BTW-USD',
+        direction: 'neutral',
+        state: isStopped ? 'stopped' : isStopping ? 'stopping' : 'running',
+        cancelType: isStopped ? '1' : undefined,
+        minPx: '0.33',
+        maxPx: '0.41',
+        gridNum: '40',
+        runType: '2',
+        lever: '10',
+        investment: '14.92',
+        investmentCcy: 'USDC',
+        gridProfit: '0.1658',
+        floatProfit: '0',
+        totalPnl: pnlUsd,
+        pnlRatio,
+        fee: '-0.0224',
+        fundingFee: '0.0328',
+        arbitrageNum: '10',
+        last: '0.3599',
+        cTime: String(cTime),
+        uTime: String(Date.now()),
+      };
+    };
+
+    const okxPort: BtcReadOnlyOkxPort = {
+      hasCredentials: () => true,
+      isCredentialsPermanentlyFailed: () => false,
+      resolveLiveInstrumentId: async () => activeCandidate.instId,
+      findTopGainerXPerpCandidate: async () => activeCandidate,
+      getKlines: async (sym, interval) =>
+        mkBars(sym.startsWith('MEME') ? 0.06 : 0.36).map((b, i) => ({
+          ...b,
+          timestamp: startTs + i * (interval === '15m' ? 900_000 : 3_600_000),
+        })),
+      getTickerPrice: async (sym) => (sym.startsWith('MEME') ? 0.06 : 0.3599),
+      fetchMarketIntelligenceExtras: async () => ({
+        openInterestUSD: 3_000_000,
+        fundingRatePct: 0.01,
+        nextFundingRatePct: 0.01,
+        orderBookImbalance: 0.04,
+        orderBookDepthUSD: 200_000,
+        spreadBps: 3.0,
+      }),
+      getNativeContractGridBots: async (mode) => {
+        if (mode === 'pending') {
+          return botPhase === 'running_high' || botPhase === 'running_be_trigger'
+            ? [makeBtwRaw()]
+            : [];
+        }
+        return botPhase === 'stopped_history' ? [makeBtwRaw()] : [];
+      },
+      getNativeContractGridDetails: async (id) => {
+        if (id !== algoId) return null;
+        return makeBtwRaw();
+      },
+      getNativeContractGridPositions: async () => [
+        { pos: '12', avgPx: '0.36', notionalUsd: '43.2', mgnRatio: '15.5' },
+      ],
+      getNativeContractGridSubOrders: async () => [{ ordId: '1' }],
+      getOrderBook: async () => ({
+        bids: [[0.3598, 500]],
+        asks: [[0.3600, 500]],
+        ts: Date.now(),
+      }),
+    };
+
+    const controlPort: XPerpTrailingControlPort = {
+      amendNativeContractGrid: async () => true,
+      stopNativeContractGrid: async () => {
+        // OKX immediately removes bot from pending and sets state='stopping' before history is ready
+        botPhase = 'stopping_limbo';
+        return true;
+      },
+      closeNativeContractGridPosition: async () => true,
+      getTakerFeeRate: () => 0.0005,
+    };
+
+    const monitor = new BtcXPerpSignalMonitor(okxPort, {
+      asset: 'TOP_MOVER',
+      dataDir: dir,
+      trailingControlPort: controlPort,
+    });
+
+    monitor.updateConfig({
+      autoManagement: {
+        ...DEFAULT_AUTO_MANAGEMENT_CONFIG,
+        autoAttachTrailingTp: false,
+        autoBreakEvenLock: true,
+        breakEvenActivatePct: 1.0,
+        breakEvenFloorPct: 0.5,
+        profitLockConfirmations: 1,
+        autoExitOnCriticalIpi: false,
+        autoTightenSlOnRisk: false,
+        autoAddMarginOnLiqRisk: false,
+        executionToleranceMaxWaitMs: 0,
+      },
+    });
+
+    // Run market analysis so BTW ($0.36) is active candidate and activeRecommendation exists
+    await monitor.runMarketAnalysis('MANUAL');
+
+    // Sync #1: BTW bot is running at +3.0% gross -> Break-Even arms, IA-ASG & CEM snapshots recorded
+    await monitor.syncMonitoredBots();
+    // Seed entryContext as when bot was created from TB5
+    (monitor as any).state.botEntryContexts[algoId] = {
+      algoId,
+      asset: 'TOP_MOVER',
+      capturedAt: cTime,
+      attributionQuality: 'MATCHED_AT_OPEN',
+      recommendedBotType: 'Neutral Grid',
+      marketRegime: 'HIGH_VOLATILITY',
+      volatilityRegime: 'HIGH',
+      adx1h: 24.5,
+      choppiness1h: 55.2,
+      efficiencyRatio1h: 0.31,
+      atr1hPct: 4.2,
+      rpiSharePct: 32,
+      finalScore: 78,
+    };
+    const s1Bot = monitor.getFullStatus().activeBots[0];
+    ok(s1Bot, 'Sync #1 discovers BTW bot (> $0.25)');
+    eq(s1Bot.autoProtection?.breakEvenArmed, true, 'Break-Even arms at +3.0%');
+    ok((s1Bot.iaAsgSnapshots?.length ?? 0) > 0, 'IA-ASG snapshots recorded');
+    ok((s1Bot.cemSnapshots?.length ?? 0) > 0, 'CEM snapshots recorded');
+
+    // Sync #2: PnL drops below BE floor (+0.50%), triggering Break-Even stop!
+    // stopNativeContractGrid switches OKX into stopping_limbo (pending: [], details: 'stopping', history: []).
+    botPhase = 'running_be_trigger';
+    await monitor.syncMonitoredBots();
+
+    // Rotate TOP_MOVER scanner away from BTW ($0.36) to MEME ($0.06) and run Sync #3 while still in stopping_limbo!
+    activeCandidate = {
+      instId: memeInst,
+      baseSymbol: 'MEME',
+      currentPrice: 0.06,
+      priceChange24hPct: 62.0,
+      turnover24hUSDT: 8_000_000,
+    };
+    await monitor.syncMonitoredBots();
+    const limboStatus = monitor.getFullStatus();
+    const limboBot = limboStatus.activeBots.find((b) => b.algoId === algoId);
+    ok(limboBot, 'BTW stays preserved as stopping during OKX pending->history limbo even after coin rotation');
+    eq(limboBot!.state, 'stopping', 'limbo bot reflects stopping state');
+    ok(Boolean((monitor as any).state.botCloseTelemetryByAlgoId?.[algoId]), 'closeTelemetry NOT wiped during limbo');
+    ok(Boolean((monitor as any).state.botAutoProtectStates?.[algoId]), 'autoProtection NOT wiped during limbo');
+    ok(Boolean((monitor as any).state.botEntryContexts?.[algoId]), 'entryContext NOT wiped during limbo');
+    ok(((monitor as any).state.cemStates?.[algoId]?.snapshots?.length ?? 0) > 0, 'CEM NOT wiped during limbo');
+    ok(
+      ((monitor as any).state.inventoryAdvisoryStates?.[algoId]?.auditSnapshots?.length ?? 0) > 0,
+      'IA-ASG NOT wiped during limbo'
+    );
+
+    // Sync #4: OKX finishes indexing into history with state='stopped', cancelType='1'
+    botPhase = 'stopped_history';
+    await monitor.syncMonitoredBots();
+
+    // Sync #5: Repeat sync after pruneStaleBotTrackingMaps ran on Sync #4 (verifies 2nd sync doesn't wipe reason!)
+    await monitor.syncMonitoredBots();
+
+    const finalStatus = monitor.getFullStatus();
+    const closedBot = finalStatus.recentClosedBots.find((b) => b.algoId === algoId);
+    const archivedRec = (finalStatus.attributionRecords || []).find((r) => r.algoId === algoId);
+
+    ok(closedBot, 'BTW (>$0.25) remains present in recentClosedBots after rotation');
+    ok(archivedRec, 'BTW attribution record created and preserved');
+    ok(
+      closedBot!.closeReasonLabel?.includes('Break-Even'),
+      `expected Break-Even closeReasonLabel, got: ${closedBot!.closeReasonLabel}`
+    );
+    ok(
+      archivedRec!.closeReasonLabel?.includes('Break-Even'),
+      `expected Break-Even archived closeReasonLabel on repeat sync, got: ${archivedRec!.closeReasonLabel}`
+    );
+    eq(closedBot!.closeTelemetry?.closeSource, 'BREAK_EVEN', 'closeTelemetry preserved');
+    eq(archivedRec!.closeTelemetry?.closeSource, 'BREAK_EVEN', 'archived closeTelemetry preserved');
+    ok((closedBot!.cemSnapshots?.length ?? 0) > 0, 'cemSnapshots preserved on closed bot');
+    ok((archivedRec!.cemSnapshots?.length ?? 0) > 0, 'cemSnapshots preserved on archive');
+    ok((closedBot!.iaAsgSnapshots?.length ?? 0) > 0, 'iaAsgSnapshots preserved on closed bot');
+    ok((archivedRec!.iaAsgSnapshots?.length ?? 0) > 0, 'iaAsgSnapshots preserved on archive');
+    eq(closedBot!.entryContext?.finalScore, 78, 'entryContext preserved on closed bot');
+    eq(archivedRec!.entryContext?.finalScore, 78, 'entryContext preserved on archive');
+    ok(Boolean(closedBot!.autoProtection), 'autoProtection preserved on closed bot');
+    ok(Boolean(archivedRec!.autoProtection), 'autoProtection preserved on archive');
+    eq(closedBot!.postMortem?.exitType, 'BREAK_EVEN', 'postMortem classifies BREAK_EVEN instead of MANUAL');
+    eq(archivedRec!.postMortem?.exitType, 'BREAK_EVEN', 'archived postMortem classifies BREAK_EVEN');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

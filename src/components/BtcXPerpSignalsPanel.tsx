@@ -62,6 +62,7 @@ import {
   computeAdaptivePriceDecimals,
   computeAdaptiveStepDecimals,
   extractBaseSymbolFromXPerp,
+  isGenericCloseReasonLabel,
 } from '../shared/xPerpFormat';
 import {
   corrCellClass,
@@ -4832,18 +4833,36 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                         key={b.algoId}
                         onClick={() => {
                           const matchingArchived = (status?.attributionRecords || []).find((r: any) => r.algoId === b.algoId);
+                          const bestCloseReason =
+                            !isGenericCloseReasonLabel(b.closeReasonLabel)
+                              ? b.closeReasonLabel
+                              : !isGenericCloseReasonLabel(matchingArchived?.closeReasonLabel)
+                              ? matchingArchived?.closeReasonLabel
+                              : b.closeReasonLabel || matchingArchived?.closeReasonLabel;
                           setSelectedClosedBot({
                             ...b,
-                            closeReasonLabel: (matchingArchived?.closeReasonLabel && !matchingArchived.closeReasonLabel.startsWith('Închidere manuală') && b.closeReasonLabel?.startsWith('Închidere manuală'))
-                              ? matchingArchived.closeReasonLabel
-                              : (b.closeReasonLabel || matchingArchived?.closeReasonLabel),
+                            closeReasonLabel: bestCloseReason,
                             trailingTp: b.trailingTp || matchingArchived?.trailingTp,
+                            autoProtection: b.autoProtection || matchingArchived?.autoProtection,
                             rangeShiftCount: b.rangeShiftCount ?? matchingArchived?.rangeShiftCount,
                             rangeShiftDirection: b.rangeShiftDirection || matchingArchived?.rangeShiftDirection,
                             previousMinPx: b.previousMinPx ?? matchingArchived?.previousMinPx,
                             previousMaxPx: b.previousMaxPx ?? matchingArchived?.previousMaxPx,
                             entryContext: b.entryContext || matchingArchived?.entryContext,
                             postMortem: b.postMortem || matchingArchived?.postMortem,
+                            closeTelemetry:
+                              b.closeTelemetry ||
+                              matchingArchived?.closeTelemetry ||
+                              b.postMortem?.closeTelemetry ||
+                              matchingArchived?.postMortem?.closeTelemetry,
+                            iaAsgSnapshots:
+                              (b.iaAsgSnapshots && b.iaAsgSnapshots.length > 0
+                                ? b.iaAsgSnapshots
+                                : matchingArchived?.iaAsgSnapshots) || b.iaAsgSnapshots,
+                            cemSnapshots:
+                              (b.cemSnapshots && b.cemSnapshots.length > 0
+                                ? b.cemSnapshots
+                                : matchingArchived?.cemSnapshots) || b.cemSnapshots,
                           });
                         }}
                         className="hover:bg-zinc-900/80 cursor-pointer"
@@ -5206,19 +5225,36 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                             onClick={() => {
                               const found = closedBots.find((cb) => cb.algoId === r.algoId);
                               if (found) {
+                                const bestCloseReason =
+                                  !isGenericCloseReasonLabel(found.closeReasonLabel)
+                                    ? found.closeReasonLabel
+                                    : !isGenericCloseReasonLabel(r.closeReasonLabel)
+                                    ? r.closeReasonLabel
+                                    : found.closeReasonLabel || r.closeReasonLabel;
                                 setSelectedClosedBot({
                                   ...found,
-                                  closeReasonLabel: (r.closeReasonLabel && !r.closeReasonLabel.startsWith('Închidere manuală') && found.closeReasonLabel?.startsWith('Închidere manuală'))
-                                    ? r.closeReasonLabel
-                                    : (found.closeReasonLabel || r.closeReasonLabel),
+                                  closeReasonLabel: bestCloseReason,
                                   trailingTp: found.trailingTp || r.trailingTp,
+                                  autoProtection: found.autoProtection || r.autoProtection,
                                   rangeShiftCount: found.rangeShiftCount ?? r.rangeShiftCount,
                                   rangeShiftDirection: found.rangeShiftDirection || r.rangeShiftDirection,
                                   previousMinPx: found.previousMinPx ?? r.previousMinPx,
                                   previousMaxPx: found.previousMaxPx ?? r.previousMaxPx,
                                   entryContext: found.entryContext || r.entryContext,
                                   postMortem: found.postMortem || r.postMortem,
-                                  cemSnapshots: found.cemSnapshots || r.cemSnapshots,
+                                  closeTelemetry:
+                                    found.closeTelemetry ||
+                                    r.closeTelemetry ||
+                                    found.postMortem?.closeTelemetry ||
+                                    r.postMortem?.closeTelemetry,
+                                  iaAsgSnapshots:
+                                    (found.iaAsgSnapshots && found.iaAsgSnapshots.length > 0
+                                      ? found.iaAsgSnapshots
+                                      : r.iaAsgSnapshots) || found.iaAsgSnapshots,
+                                  cemSnapshots:
+                                    (found.cemSnapshots && found.cemSnapshots.length > 0
+                                      ? found.cemSnapshots
+                                      : r.cemSnapshots) || found.cemSnapshots,
                                 });
                               } else {
                                 setSelectedClosedBot({
@@ -5242,12 +5278,15 @@ export const BtcXPerpSignalsPanel: React.FC<BtcXPerpSignalsPanelProps> = ({
                                   arbitrageNum: r.arbitrageNum,
                                   closeReasonLabel: r.closeReasonLabel,
                                   trailingTp: r.trailingTp,
+                                  autoProtection: r.autoProtection,
                                   rangeShiftCount: r.rangeShiftCount,
                                   rangeShiftDirection: r.rangeShiftDirection,
                                   previousMinPx: r.previousMinPx,
                                   previousMaxPx: r.previousMaxPx,
                                   entryContext: r.entryContext,
                                   postMortem: r.postMortem,
+                                  closeTelemetry: r.closeTelemetry || r.postMortem?.closeTelemetry,
+                                  iaAsgSnapshots: r.iaAsgSnapshots,
                                   cemSnapshots: r.cemSnapshots,
                                 } as any);
                               }

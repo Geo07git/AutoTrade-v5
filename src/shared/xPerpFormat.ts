@@ -171,4 +171,40 @@ export function buildExternalNativeSymbolFromXPerpParams(
   };
 }
 
+export function isGenericCloseReasonLabel(label?: string | null): boolean {
+  const clean = String(label || '').trim();
+  if (!clean) return true;
+  if (
+    clean.startsWith('Trailing TP') ||
+    clean.startsWith('Break-Even') ||
+    clean.startsWith('Profit-Lock') ||
+    clean.startsWith('Ieșire de urgență') ||
+    clean.startsWith('Take Profit') ||
+    clean.startsWith('Stop Loss') ||
+    clean.startsWith('Contra-semnal') ||
+    clean.startsWith('Inversare') ||
+    clean.startsWith('Kill Switch') ||
+    clean.startsWith('GridBotAnalyzer') ||
+    clean.startsWith('[GridBotAnalyzer') ||
+    clean.startsWith('OKXNativeGridEngine') ||
+    clean.startsWith('FORCE STOP') ||
+    clean.startsWith('STOP manual') ||
+    clean.startsWith('Oprire CEM') ||
+    clean.startsWith('Oprire manuală') ||
+    clean.startsWith('Oprire forțată')
+  ) {
+    return false;
+  }
+  return (
+    clean.includes('Oprit pe OKX') ||
+    clean.includes('Închis pe OKX') ||
+    clean.includes('Oprit / Închis') ||
+    clean.includes('Închidere manuală') ||
+    clean.includes('Închidere automatizată / API') ||
+    clean.includes('Închidere API / Automat') ||
+    clean.includes('cancelType') ||
+    clean === 'Oprit fără închidere poziție pe OKX'
+  );
+}
+
 

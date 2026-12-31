@@ -2051,6 +2051,7 @@ export interface XPerpAttributionRecord {
   arbitrageNum: number;
   closeReasonLabel?: string;
   trailingTp?: XPerpTrailingTpState;
+  autoProtection?: XPerpBotAutoProtectionState;
   rangeShiftCount?: number;
   rangeShiftDirection?: 'UP' | 'DOWN' | 'BOTH';
   previousMinPx?: number;

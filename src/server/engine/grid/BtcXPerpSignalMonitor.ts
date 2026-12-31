@@ -98,6 +98,7 @@ import {
   computeAdaptiveStepDecimals,
   extractBaseSymbolFromXPerp,
   formatXPerpDisplayInstrument,
+  isGenericCloseReasonLabel,
 } from '../../../shared/xPerpFormat';
 import {
   computeInventoryRisk,
@@ -526,12 +527,22 @@ export function computeProgressiveBreakEvenFloorPct(params: {
 }
 
 export function detectPostMortemExitType(
-  closeReasonLabel?: string
+  closeReasonLabel?: string,
+  closeSource?: XPerpCloseSource
 ): 'TRAILING_TP' | 'PROFIT_LOCK' | 'BREAK_EVEN' | 'EMERGENCY_EXIT' | null {
+  if (closeSource === 'TRAILING_TP') return 'TRAILING_TP';
+  if (closeSource === 'PROFIT_LOCK') return 'PROFIT_LOCK';
+  if (closeSource === 'BREAK_EVEN') return 'BREAK_EVEN';
+  if (closeSource === 'IA_ASG_EMERGENCY') return 'EMERGENCY_EXIT';
   if (!closeReasonLabel) return null;
-  if (closeReasonLabel.includes('Trailing TP declanșat')) return 'TRAILING_TP';
+  if (closeReasonLabel.includes('Trailing TP')) return 'TRAILING_TP';
   if (closeReasonLabel.includes('Profit-Lock')) return 'PROFIT_LOCK';
-  if (closeReasonLabel.includes('Break-Even declanșat')) return 'BREAK_EVEN';
+  if (
+    closeReasonLabel.includes('Break-Even declanșat') ||
+    closeReasonLabel.includes('Break-Even automat')
+  ) {
+    return 'BREAK_EVEN';
+  }
   if (closeReasonLabel.includes('Ieșire de urgență')) return 'EMERGENCY_EXIT';
   return null;
 }
@@ -539,9 +550,10 @@ export function detectPostMortemExitType(
 export function classifyPostMortemCloseType(
   closeReasonLabel?: string,
   cancelType?: string,
-  state?: string
+  state?: string,
+  closeSource?: XPerpCloseSource
 ): XPerpPostMortemExitType {
-  const autoExit = detectPostMortemExitType(closeReasonLabel);
+  const autoExit = detectPostMortemExitType(closeReasonLabel, closeSource);
   if (autoExit) return autoExit;
   const label = String(closeReasonLabel || '').toLowerCase();
   const ct = String(cancelType || '').toLowerCase();
@@ -4656,6 +4668,15 @@ export class BtcXPerpSignalMonitor {
       if (this.state.recentClosedBots.some((b) => b.algoId === algoId)) return true;
       if ((this.state.attributionArchive || []).some((r) => r.algoId === algoId)) return true;
       if ((this.state.config.trackedAlgoIds || []).includes(algoId)) return true;
+      if ((this.state.notifiedClosedAlgoIds || []).includes(algoId)) return true;
+      if (this.state.botEntryContexts?.[algoId]) return true;
+      if (this.state.botTrailingTpStates?.[algoId]) return true;
+      if (this.state.botAutoProtectStates?.[algoId]) return true;
+      if (this.state.botCloseTelemetryByAlgoId?.[algoId]) return true;
+      if ((this.state.recentCloseAuditRecords || []).some((r) => r.algoId === algoId)) return true;
+      if (this.state.cemStates?.[algoId]) return true;
+      if (this.state.inventoryAdvisoryStates?.[algoId]) return true;
+      if (this.state.botExecutionWaitStates?.[algoId]) return true;
     }
     const rowBase = extractBaseSymbolFromXPerp(raw?.instId);
     const activeBase = extractBaseSymbolFromXPerp(this.state.instId);
@@ -4941,44 +4962,52 @@ export class BtcXPerpSignalMonitor {
 
     const trailingState = this.state.botTrailingTpStates?.[algoId] || raw.trailingTp;
     const protectState = this.state.botAutoProtectStates?.[algoId] || raw.autoProtection;
+    const recentAudit =
+      this.state.botCloseTelemetryByAlgoId?.[algoId] ||
+      (this.state.recentCloseAuditRecords || []).find(
+        (r) =>
+          r.algoId === algoId &&
+          r.closeSucceeded !== false &&
+          r.closeSource !== 'ADAPTIVE_SL'
+      );
     const cancelType = raw.cancelType ? String(raw.cancelType) : undefined;
     let closeReasonLabel: string | undefined = raw.closeReasonLabel;
     if (state === 'stopped' || state === 'no_close_position') {
       const ct = (cancelType || '').toLowerCase();
-      if (!closeReasonLabel || closeReasonLabel === 'Închidere manuală (OKX)' || closeReasonLabel === 'Oprit / Închis pe OKX' || closeReasonLabel.startsWith('Închis pe OKX (cod')) {
-        if (trailingState?.status === 'CLOSED') {
-          const peak = trailingState.peakPnlPct !== null && trailingState.peakPnlPct !== undefined ? ` (Peak +${trailingState.peakPnlPct.toFixed(2)}%)` : '';
-          const floor = trailingState.floorPnlPct !== null && trailingState.floorPnlPct !== undefined ? ` · Prag ieșire +${trailingState.floorPnlPct.toFixed(2)}%` : '';
-          closeReasonLabel = `Trailing TP declanșat${peak}${floor} · Retragere ${trailingState.pullbackPp ?? 1} pp (TB5)`;
+      if (isGenericCloseReasonLabel(closeReasonLabel)) {
+        if (
+          recentAudit?.sourceLabel &&
+          !isGenericCloseReasonLabel(recentAudit.sourceLabel)
+        ) {
+          closeReasonLabel = recentAudit.sourceLabel;
         } else if (
           protectState?.lastAutoAction &&
           (protectState.lastAutoAction.includes('Break-Even declanșat') ||
             (protectState.lastAutoAction.includes('Profit-Lock') &&
-              protectState.lastAutoAction.includes('declanșat')))
+              protectState.lastAutoAction.includes('declanșat')) ||
+            protectState.lastAutoAction.includes('Ieșire de urgență'))
         ) {
           closeReasonLabel = protectState.lastAutoAction;
-        } else if (protectState?.lastAutoAction && protectState.lastAutoAction.includes('Ieșire de urgență')) {
-          closeReasonLabel = protectState.lastAutoAction;
-        } else if (ct.includes('tp') || ct === '2' || (tpMarginPct && totalPnlPct >= tpMarginPct * 0.9)) {
-          closeReasonLabel = `Take Profit atins pe OKX (+${tpMarginPct || totalPnlPct.toFixed(2)}%)`;
-        } else if (ct.includes('sl') || ct === '3' || (slMarginPct && totalPnlPct <= -slMarginPct * 0.9)) {
-          closeReasonLabel = `Stop Loss atins pe OKX (-${slMarginPct || Math.abs(totalPnlPct).toFixed(2)}%)`;
-        } else if (trailingState?.status === 'ARMED' || trailingState?.initialTpPct !== undefined || trailingState?.status === 'TRIGGERED') {
-          const peak = trailingState.peakPnlPct !== null && trailingState.peakPnlPct !== undefined ? `Peak +${trailingState.peakPnlPct.toFixed(2)}%` : `Start +${trailingState.initialTpPct ?? '—'}%`;
-          const floor = trailingState.floorPnlPct !== null && trailingState.floorPnlPct !== undefined ? `Prag +${trailingState.floorPnlPct.toFixed(2)}%` : '';
-          closeReasonLabel = `Trailing TP / Profit Lock Automat TB5 (${peak}${floor ? ` · ${floor}` : ''} · Retragere ${trailingState.pullbackPp ?? 1} pp) · PnL final ${totalPnlPct >= 0 ? '+' : ''}${totalPnlPct.toFixed(2)}% (okx cancelType 1)`;
+        } else if (trailingState?.status === 'CLOSED' || trailingState?.status === 'TRIGGERED' || trailingState?.peakPnlPct !== undefined) {
+          const peak = trailingState.peakPnlPct !== null && trailingState.peakPnlPct !== undefined ? ` (Peak +${trailingState.peakPnlPct.toFixed(2)}%)` : '';
+          const floor = trailingState.floorPnlPct !== null && trailingState.floorPnlPct !== undefined ? ` · Prag ieșire +${trailingState.floorPnlPct.toFixed(2)}%` : '';
+          closeReasonLabel = `Trailing TP declanșat${peak}${floor} · PnL final ${totalPnlPct >= 0 ? '+' : ''}${totalPnlPct.toFixed(2)}%`;
         } else if (protectState?.breakEvenArmed || protectState?.lastAutoAction) {
-          closeReasonLabel = protectState?.lastAutoAction || `Închis pe OKX cu Break-Even ARMAT · PnL final ${totalPnlPct >= 0 ? '+' : ''}${totalPnlPct.toFixed(2)}%`;
+          closeReasonLabel = protectState.lastAutoAction || `Închis cu Break-Even ARMAT · PnL final ${totalPnlPct >= 0 ? '+' : ''}${totalPnlPct.toFixed(2)}%`;
+        } else if (ct.includes('tp') || ct === '2' || (tpMarginPct && totalPnlPct >= tpMarginPct * 0.9)) {
+          closeReasonLabel = `Take Profit atins (+${tpMarginPct || totalPnlPct.toFixed(2)}%)`;
+        } else if (ct.includes('sl') || ct === '3' || (slMarginPct && totalPnlPct <= -slMarginPct * 0.9)) {
+          closeReasonLabel = `Stop Loss atins (-${slMarginPct || Math.abs(totalPnlPct).toFixed(2)}%)`;
         } else if (ct === '1' || ct.includes('manual')) {
           closeReasonLabel = totalPnlPct > 0
-            ? `Închidere API / Automat cu profit pe OKX (cancelType 1 · PnL +${totalPnlPct.toFixed(2)}%${trailingState?.initialTpPct ? ` · Trailing config: +${trailingState.initialTpPct}%` : ''})`
-            : `Închidere manuală / API pe OKX (cancelType 1 · PnL ${totalPnlPct.toFixed(2)}%)`;
+            ? `Închidere automatizată / API cu profit (+${totalPnlPct.toFixed(2)}%)`
+            : `Închidere manuală / API (${totalPnlPct.toFixed(2)}%)`;
         } else if (state === 'no_close_position') {
           closeReasonLabel = 'Oprit fără închidere poziție pe OKX';
         } else if (cancelType) {
-          closeReasonLabel = `Închis pe OKX (cod ${cancelType} · PnL ${totalPnlPct >= 0 ? '+' : ''}${totalPnlPct.toFixed(2)}%)`;
+          closeReasonLabel = `Oprit pe OKX (cod ${cancelType} · PnL ${totalPnlPct >= 0 ? '+' : ''}${totalPnlPct.toFixed(2)}%)`;
         } else {
-          closeReasonLabel = `Oprit / Închis pe OKX (PnL ${totalPnlPct >= 0 ? '+' : ''}${totalPnlPct.toFixed(2)}%)`;
+          closeReasonLabel = `Oprit / Închis (PnL ${totalPnlPct >= 0 ? '+' : ''}${totalPnlPct.toFixed(2)}%)`;
         }
       }
     }
@@ -5076,6 +5105,44 @@ export class BtcXPerpSignalMonitor {
       const autoProt = this.state.botAutoProtectStates?.[algoId];
       if (autoProt) {
         bot.autoProtection = { ...autoProt };
+      } else if (archived?.autoProtection) {
+        bot.autoProtection = { ...archived.autoProtection };
+      }
+    }
+    if (!bot.entryContext) {
+      const liveCtx = this.state.botEntryContexts?.[algoId];
+      if (liveCtx) {
+        bot.entryContext = { ...liveCtx };
+      } else if (archived?.entryContext) {
+        bot.entryContext = { ...archived.entryContext };
+      }
+    }
+
+    if (!bot.postMortem && archived?.postMortem) {
+      bot.postMortem = { ...archived.postMortem };
+    }
+
+    const recentAuditCandidate = (this.state.recentCloseAuditRecords || []).find(
+      (r) =>
+        r.algoId === algoId &&
+        r.closeSucceeded !== false &&
+        r.closeSource !== 'ADAPTIVE_SL'
+    );
+    const rawCloseTelemetry =
+      bot.closeTelemetry ||
+      this.state.botCloseTelemetryByAlgoId?.[algoId] ||
+      archived?.closeTelemetry ||
+      bot.postMortem?.closeTelemetry ||
+      recentAuditCandidate;
+    if (rawCloseTelemetry) {
+      const reconciledClose = reconcileCloseAuditWithClosedBot(rawCloseTelemetry, bot);
+      bot.closeTelemetry = reconciledClose;
+      if (!this.state.botCloseTelemetryByAlgoId || typeof this.state.botCloseTelemetryByAlgoId !== 'object') {
+        this.state.botCloseTelemetryByAlgoId = {};
+      }
+      this.state.botCloseTelemetryByAlgoId[algoId] = reconciledClose;
+      if (bot.postMortem) {
+        bot.postMortem.closeTelemetry = reconciledClose;
       }
     }
 
@@ -5086,17 +5153,14 @@ export class BtcXPerpSignalMonitor {
     const slMarginPct = bot.slMarginPct || (bot.slRatio ? bot.slRatio * 100 : undefined);
     const totalPnlPct = bot.totalPnlPct || 0;
 
-    const isGenericReason =
-      !bot.closeReasonLabel ||
-      bot.closeReasonLabel === 'Închidere manuală (OKX)' ||
-      bot.closeReasonLabel === 'Oprit / Închis pe OKX' ||
-      bot.closeReasonLabel.startsWith('Închis pe OKX (cod') ||
-      bot.closeReasonLabel.startsWith('Închidere manuală') ||
-      bot.closeReasonLabel.includes('cancelType 1');
-
-    if (isGenericReason) {
-      if (archived?.closeReasonLabel && !archived.closeReasonLabel.startsWith('Închidere manuală') && !archived.closeReasonLabel.startsWith('Oprit / Închis pe OKX')) {
+    if (isGenericCloseReasonLabel(bot.closeReasonLabel)) {
+      if (archived?.closeReasonLabel && !isGenericCloseReasonLabel(archived.closeReasonLabel)) {
         bot.closeReasonLabel = archived.closeReasonLabel;
+      } else if (
+        bot.closeTelemetry?.sourceLabel &&
+        !isGenericCloseReasonLabel(bot.closeTelemetry.sourceLabel)
+      ) {
+        bot.closeReasonLabel = bot.closeTelemetry.sourceLabel;
       } else if (trailing?.status === 'CLOSED') {
         const peak = trailing.peakPnlPct !== null && trailing.peakPnlPct !== undefined ? ` (Peak +${trailing.peakPnlPct.toFixed(2)}%)` : '';
         const floor = trailing.floorPnlPct !== null && trailing.floorPnlPct !== undefined ? ` · Prag ieșire +${trailing.floorPnlPct.toFixed(2)}%` : '';
@@ -5129,24 +5193,20 @@ export class BtcXPerpSignalMonitor {
       }
     }
 
-    if (!bot.postMortem && archived?.postMortem) {
-      bot.postMortem = { ...archived.postMortem };
-    }
-
-    const rawCloseTelemetry =
-      bot.closeTelemetry ||
-      this.state.botCloseTelemetryByAlgoId?.[algoId] ||
-      archived?.closeTelemetry ||
-      bot.postMortem?.closeTelemetry;
-    if (rawCloseTelemetry) {
-      const reconciledClose = reconcileCloseAuditWithClosedBot(rawCloseTelemetry, bot);
-      bot.closeTelemetry = reconciledClose;
-      if (!this.state.botCloseTelemetryByAlgoId || typeof this.state.botCloseTelemetryByAlgoId !== 'object') {
-        this.state.botCloseTelemetryByAlgoId = {};
+    if (bot.postMortem) {
+      if (isGenericCloseReasonLabel(bot.postMortem.closeReasonLabel) && bot.closeReasonLabel) {
+        bot.postMortem.closeReasonLabel = bot.closeReasonLabel;
       }
-      this.state.botCloseTelemetryByAlgoId[algoId] = reconciledClose;
-      if (bot.postMortem) {
-        bot.postMortem.closeTelemetry = reconciledClose;
+      if (bot.postMortem.exitType === 'MANUAL' || bot.postMortem.exitType === 'OTHER') {
+        const inferredExitType = classifyPostMortemCloseType(
+          bot.closeReasonLabel,
+          bot.cancelType,
+          bot.state,
+          bot.closeTelemetry?.closeSource
+        );
+        if (inferredExitType !== 'MANUAL' && inferredExitType !== 'OTHER') {
+          bot.postMortem.exitType = inferredExitType;
+        }
       }
     }
 
@@ -5404,17 +5464,54 @@ export class BtcXPerpSignalMonitor {
       }
 
       for (const closedId of candidateClosedIds) {
-        if (this.state.notifiedClosedAlgoIds.includes(closedId)) continue;
         // Confirm terminal state explicitly via OKX orders-algo-details + history
         const details = await this.okxPort.getNativeContractGridDetails(closedId, false).catch(() => null);
         const histRaw = historyMap.get(closedId);
         const merged = this.mergeRawAndDetails(histRaw, details);
-        if (!merged) continue;
+        const prevActive = prevActiveByAlgoId.get(closedId);
+
+        if (!merged) {
+          continue;
+        }
+        const mergedAlgoId = String(merged.algoId || closedId);
+        if (mergedAlgoId !== closedId) {
+          continue;
+        }
 
         const remState = String(merged.state || '').toLowerCase();
         if (remState !== 'stopped' && remState !== 'no_close_position' && !histRaw) {
+          // OKX moved bot out of pending into 'stopping' before indexing orders-algo-history:
+          // retain it in activeBots so UI & all tracking maps remain intact until terminal confirmation.
+          if (remState === 'stopping' && prevActive && !activeIdSet.has(closedId)) {
+            const fallbackInfo = await getFallbackPriceForInst(merged.instId, closedId);
+            const transitioningBot = this.mapRawBot(
+              { ...merged, state: 'stopping' },
+              fallbackInfo.price,
+              {
+                observedAt: Date.now(),
+                detailsFetched: Boolean(details),
+                priceVerified: fallbackInfo.verified,
+              }
+            );
+            transitioningBot.entryContext = transitioningBot.entryContext || prevActive.entryContext;
+            transitioningBot.iaAsgSnapshots =
+              transitioningBot.iaAsgSnapshots?.length ? transitioningBot.iaAsgSnapshots : prevActive.iaAsgSnapshots;
+            transitioningBot.cemSnapshots =
+              transitioningBot.cemSnapshots?.length ? transitioningBot.cemSnapshots : prevActive.cemSnapshots;
+            transitioningBot.capitalEfficiency = transitioningBot.capitalEfficiency || prevActive.capitalEfficiency;
+            transitioningBot.inventoryAdvisory = transitioningBot.inventoryAdvisory || prevActive.inventoryAdvisory;
+            transitioningBot.monitoringTelemetry = transitioningBot.monitoringTelemetry || prevActive.monitoringTelemetry;
+            transitioningBot.closeTelemetry = transitioningBot.closeTelemetry || prevActive.closeTelemetry;
+            transitioningBot.closeReasonLabel = transitioningBot.closeReasonLabel || prevActive.closeReasonLabel;
+            transitioningBot.trailingTp = transitioningBot.trailingTp || prevActive.trailingTp;
+            transitioningBot.autoProtection = transitioningBot.autoProtection || prevActive.autoProtection;
+            activeBots.push(transitioningBot);
+            activeIdSet.add(closedId);
+          }
           continue;
         }
+
+        if (this.state.notifiedClosedAlgoIds.includes(closedId)) continue;
 
         const fallbackInfo = await getFallbackPriceForInst(merged.instId, closedId);
         const closedBot = this.mapRawBot(
@@ -5549,10 +5646,9 @@ export class BtcXPerpSignalMonitor {
         this.recordClosedBotAttribution(cb);
       }
 
-      this.pruneStaleBotTrackingMaps(activeBots);
-
       this.state.activeBots = activeBots;
       this.state.recentClosedBots = mergedClosedBots;
+      this.pruneStaleBotTrackingMaps(activeBots);
       await this.evaluateClosedBotsPostMortem(perSyncPriceCache);
       this.state.lastBotSyncAt = Date.now();
       this.syncTrailingFastTimer();
@@ -6124,49 +6220,37 @@ export class BtcXPerpSignalMonitor {
     if (!Array.isArray(this.state.attributionArchive)) {
       this.state.attributionArchive = [];
     }
-    const existingCtx = this.state.botEntryContexts?.[bot.algoId] || bot.entryContext;
+    const idx = this.state.attributionArchive.findIndex((r) => r.algoId === bot.algoId);
+    const prevArchived = idx >= 0 ? this.state.attributionArchive[idx] : undefined;
+
+    const existingCtx =
+      this.state.botEntryContexts?.[bot.algoId] || bot.entryContext || prevArchived?.entryContext;
     if (!bot.entryContext && existingCtx) {
       bot.entryContext = existingCtx;
+    }
+    if (!bot.trailingTp && prevArchived?.trailingTp) {
+      bot.trailingTp = { ...prevArchived.trailingTp };
+    }
+    if (!bot.autoProtection && prevArchived?.autoProtection) {
+      bot.autoProtection = { ...prevArchived.autoProtection };
     }
     if (!bot.unitEconomics) {
       bot.unitEconomics = computeBotUnitEconomics({ bot, nowMs: bot.uTime || Date.now() });
     }
 
-    const idx = this.state.attributionArchive.findIndex((r) => r.algoId === bot.algoId);
-    const prevArchived = idx >= 0 ? this.state.attributionArchive[idx] : undefined;
-    let postMortem: XPerpPostMortemCheck | undefined =
-      prevArchived?.postMortem ? { ...prevArchived.postMortem } : bot.postMortem ? { ...bot.postMortem } : undefined;
-    if (!postMortem) {
-      const exitType = classifyPostMortemCloseType(
-        bot.closeReasonLabel,
-        bot.cancelType,
-        bot.state
-      );
-      const exitPrice =
-        bot.currentPx > 0
-          ? bot.currentPx
-          : bot.openPx && bot.openPx > 0
-          ? bot.openPx
-          : this.resolveSameInstrumentFallbackPrice(bot.instId);
-      if (exitPrice > 0) {
-        postMortem = {
-          exitPrice,
-          exitTime: bot.uTime || Date.now(),
-          exitType,
-          closeReasonLabel: bot.closeReasonLabel,
-          eval15mStatus: 'PENDING',
-          eval1hStatus: 'PENDING',
-          updatedAt: Date.now(),
-        };
-      }
-    } else if (!postMortem.closeReasonLabel && bot.closeReasonLabel) {
-      postMortem.closeReasonLabel = bot.closeReasonLabel;
-    }
+    const recentAuditCandidate = (this.state.recentCloseAuditRecords || []).find(
+      (r) =>
+        r.algoId === bot.algoId &&
+        r.closeSucceeded !== false &&
+        r.closeSource !== 'ADAPTIVE_SL'
+    );
     const rawExistingCloseTelemetry =
       bot.closeTelemetry ||
       this.state.botCloseTelemetryByAlgoId?.[bot.algoId] ||
       prevArchived?.closeTelemetry ||
-      postMortem?.closeTelemetry;
+      prevArchived?.postMortem?.closeTelemetry ||
+      bot.postMortem?.closeTelemetry ||
+      recentAuditCandidate;
     const confirmedPrevExecPx = hasVerifiedActualExecPx(prevArchived?.closeTelemetry)
       ? prevArchived!.closeTelemetry!.actualExecPx
       : null;
@@ -6183,6 +6267,62 @@ export class BtcXPerpSignalMonitor {
     const reconciledCloseTelemetry = existingCloseTelemetry
       ? reconcileCloseAuditWithClosedBot(existingCloseTelemetry, bot)
       : undefined;
+
+    const resolvedCloseReasonLabel =
+      !isGenericCloseReasonLabel(bot.closeReasonLabel)
+        ? bot.closeReasonLabel
+        : !isGenericCloseReasonLabel(prevArchived?.closeReasonLabel)
+        ? prevArchived!.closeReasonLabel
+        : reconciledCloseTelemetry?.sourceLabel && !isGenericCloseReasonLabel(reconciledCloseTelemetry.sourceLabel)
+        ? reconciledCloseTelemetry.sourceLabel
+        : bot.closeReasonLabel || prevArchived?.closeReasonLabel;
+    if (resolvedCloseReasonLabel) {
+      bot.closeReasonLabel = resolvedCloseReasonLabel;
+    }
+
+    let postMortem: XPerpPostMortemCheck | undefined =
+      prevArchived?.postMortem ? { ...prevArchived.postMortem } : bot.postMortem ? { ...bot.postMortem } : undefined;
+    if (!postMortem) {
+      const exitType = classifyPostMortemCloseType(
+        resolvedCloseReasonLabel,
+        bot.cancelType,
+        bot.state,
+        reconciledCloseTelemetry?.closeSource
+      );
+      const exitPrice =
+        bot.currentPx > 0
+          ? bot.currentPx
+          : bot.openPx && bot.openPx > 0
+          ? bot.openPx
+          : this.resolveSameInstrumentFallbackPrice(bot.instId);
+      if (exitPrice > 0) {
+        postMortem = {
+          exitPrice,
+          exitTime: bot.uTime || Date.now(),
+          exitType,
+          closeReasonLabel: resolvedCloseReasonLabel,
+          eval15mStatus: 'PENDING',
+          eval1hStatus: 'PENDING',
+          updatedAt: Date.now(),
+        };
+      }
+    } else {
+      if (isGenericCloseReasonLabel(postMortem.closeReasonLabel) && resolvedCloseReasonLabel) {
+        postMortem.closeReasonLabel = resolvedCloseReasonLabel;
+      }
+      if (postMortem.exitType === 'MANUAL' || postMortem.exitType === 'OTHER') {
+        const inferredExitType = classifyPostMortemCloseType(
+          resolvedCloseReasonLabel,
+          bot.cancelType,
+          bot.state,
+          reconciledCloseTelemetry?.closeSource
+        );
+        if (inferredExitType !== 'MANUAL' && inferredExitType !== 'OTHER') {
+          postMortem.exitType = inferredExitType;
+        }
+      }
+    }
+
     if (reconciledCloseTelemetry) {
       bot.closeTelemetry = reconciledCloseTelemetry;
       if (!this.state.botCloseTelemetryByAlgoId || typeof this.state.botCloseTelemetryByAlgoId !== 'object') {
@@ -6195,6 +6335,8 @@ export class BtcXPerpSignalMonitor {
       }
     }
     if (postMortem && !bot.postMortem) {
+      bot.postMortem = { ...postMortem };
+    } else if (postMortem && bot.postMortem) {
       bot.postMortem = { ...postMortem };
     }
 
@@ -6260,7 +6402,13 @@ export class BtcXPerpSignalMonitor {
       feeUSD: bot.feeUSD ?? 0,
       fundingFeeUSD: bot.fundingFeeUSD ?? 0,
       arbitrageNum: bot.arbitrageNum,
-      closeReasonLabel: bot.closeReasonLabel,
+      closeReasonLabel: resolvedCloseReasonLabel,
+      trailingTp: bot.trailingTp || prevArchived?.trailingTp,
+      autoProtection: bot.autoProtection || prevArchived?.autoProtection,
+      rangeShiftCount: bot.rangeShiftCount ?? prevArchived?.rangeShiftCount,
+      rangeShiftDirection: bot.rangeShiftDirection || prevArchived?.rangeShiftDirection,
+      previousMinPx: bot.previousMinPx ?? prevArchived?.previousMinPx,
+      previousMaxPx: bot.previousMaxPx ?? prevArchived?.previousMaxPx,
       entryContext: existingCtx,
       postMortem,
       iaAsgSnapshots: resolvedSnapshots,
@@ -6272,30 +6420,38 @@ export class BtcXPerpSignalMonitor {
     record.cemRetrospective = evaluateCemRetrospectiveQuality(record);
 
     if (idx >= 0) {
+      const prevRec = this.state.attributionArchive[idx];
       const mergedRecord: XPerpAttributionRecord = {
-        ...this.state.attributionArchive[idx],
+        ...prevRec,
         ...record,
-        entryContext: this.state.attributionArchive[idx].entryContext || record.entryContext,
-        postMortem: this.state.attributionArchive[idx].postMortem || record.postMortem,
+        closeReasonLabel: !isGenericCloseReasonLabel(record.closeReasonLabel)
+          ? record.closeReasonLabel
+          : !isGenericCloseReasonLabel(prevRec.closeReasonLabel)
+          ? prevRec.closeReasonLabel
+          : record.closeReasonLabel || prevRec.closeReasonLabel,
+        trailingTp: record.trailingTp || prevRec.trailingTp,
+        autoProtection: record.autoProtection || prevRec.autoProtection,
+        rangeShiftCount: record.rangeShiftCount ?? prevRec.rangeShiftCount,
+        rangeShiftDirection: record.rangeShiftDirection || prevRec.rangeShiftDirection,
+        previousMinPx: record.previousMinPx ?? prevRec.previousMinPx,
+        previousMaxPx: record.previousMaxPx ?? prevRec.previousMaxPx,
+        entryContext: prevRec.entryContext || record.entryContext,
+        postMortem: postMortem || prevRec.postMortem || record.postMortem,
         closeTelemetry:
           record.closeTelemetry ||
-          this.state.attributionArchive[idx].closeTelemetry ||
-          this.state.attributionArchive[idx].postMortem?.closeTelemetry,
+          prevRec.closeTelemetry ||
+          prevRec.postMortem?.closeTelemetry,
         iaAsgSnapshots:
-          this.state.attributionArchive[idx].iaAsgSnapshots &&
-          this.state.attributionArchive[idx].iaAsgSnapshots!.length > 0
-            ? this.state.attributionArchive[idx].iaAsgSnapshots
+          prevRec.iaAsgSnapshots && prevRec.iaAsgSnapshots.length > 0
+            ? prevRec.iaAsgSnapshots
             : record.iaAsgSnapshots,
         cemSnapshots:
-          this.state.attributionArchive[idx].cemSnapshots &&
-          this.state.attributionArchive[idx].cemSnapshots!.length > 0
-            ? this.state.attributionArchive[idx].cemSnapshots
+          prevRec.cemSnapshots && prevRec.cemSnapshots.length > 0
+            ? prevRec.cemSnapshots
             : record.cemSnapshots,
         cemPreCloseRecommendation:
-          this.state.attributionArchive[idx].cemPreCloseRecommendation ??
-          record.cemPreCloseRecommendation,
-        cemPreCloseScore:
-          this.state.attributionArchive[idx].cemPreCloseScore ?? record.cemPreCloseScore,
+          prevRec.cemPreCloseRecommendation ?? record.cemPreCloseRecommendation,
+        cemPreCloseScore: prevRec.cemPreCloseScore ?? record.cemPreCloseScore,
       };
       if (mergedRecord.postMortem && mergedRecord.closeTelemetry) {
         mergedRecord.postMortem.closeTelemetry = mergedRecord.closeTelemetry;
@@ -6510,9 +6666,26 @@ export class BtcXPerpSignalMonitor {
 
   private pruneStaleBotTrackingMaps(activeBots: BtcMonitoredBot[]): void {
     const activeIds = new Set(activeBots.map((b) => b.algoId));
+    const archivedIds = new Set((this.state.attributionArchive || []).map((r) => r.algoId));
+    const closedIds = new Set((this.state.recentClosedBots || []).map((b) => b.algoId));
+    const nowMs = Date.now();
+    const transientGraceMs = 30 * 60_000;
+    const isInRecentCloseGrace = (id: string, updatedAt?: number | null): boolean => {
+      if (activeIds.has(id)) return true;
+      if (this.state.botExecutionWaitStates?.[id]) return true;
+      // Once safely archived + in recentClosedBots, transient maps can be released (unless still within 5m settle window).
+      const hasTs = typeof updatedAt === 'number' && Number.isFinite(updatedAt) && updatedAt > 0;
+      if (archivedIds.has(id) && closedIds.has(id)) {
+        return hasTs ? nowMs - updatedAt < 5 * 60_000 : false;
+      }
+      return hasTs ? nowMs - updatedAt < transientGraceMs : false;
+    };
+
     if (this.state.botRangeHistory) {
-      for (const id of Object.keys(this.state.botRangeHistory)) {
-        if (!activeIds.has(id)) delete this.state.botRangeHistory[id];
+      for (const [id, st] of Object.entries(this.state.botRangeHistory)) {
+        if (!isInRecentCloseGrace(id, st?.lastShiftAt ?? st?.lastBandWidenedAt)) {
+          delete this.state.botRangeHistory[id];
+        }
       }
     }
     if (this.state.botProfitAlerts) {
@@ -6526,46 +6699,70 @@ export class BtcXPerpSignalMonitor {
       }
     }
     if (this.state.botTrailingTpStates) {
-      for (const id of Object.keys(this.state.botTrailingTpStates)) {
-        if (!activeIds.has(id)) delete this.state.botTrailingTpStates[id];
+      for (const [id, st] of Object.entries(this.state.botTrailingTpStates)) {
+        if (!isInRecentCloseGrace(id, st?.lastUpdatedAt ?? st?.lastActionAt)) {
+          delete this.state.botTrailingTpStates[id];
+        }
       }
     }
     if (this.state.botArbitrageTracking) {
-      for (const id of Object.keys(this.state.botArbitrageTracking)) {
-        if (!activeIds.has(id)) delete this.state.botArbitrageTracking[id];
+      for (const [id, st] of Object.entries(this.state.botArbitrageTracking)) {
+        if (!isInRecentCloseGrace(id, st?.lastArbitrageAt)) {
+          delete this.state.botArbitrageTracking[id];
+        }
       }
     }
     if (this.state.botEntryContexts) {
-      const archivedIds = new Set((this.state.attributionArchive || []).map((r) => r.algoId));
-      for (const id of Object.keys(this.state.botEntryContexts)) {
-        if (!activeIds.has(id) && !archivedIds.has(id)) {
+      for (const [id, ctx] of Object.entries(this.state.botEntryContexts)) {
+        const recentCtx =
+          typeof ctx?.capturedAt === 'number' && nowMs - ctx.capturedAt < 24 * 3_600_000;
+        if (!activeIds.has(id) && !archivedIds.has(id) && !closedIds.has(id) && !recentCtx) {
           delete this.state.botEntryContexts[id];
         }
       }
     }
     if (this.state.inventoryAdvisoryStates) {
-      for (const id of Object.keys(this.state.inventoryAdvisoryStates)) {
-        if (!activeIds.has(id)) delete this.state.inventoryAdvisoryStates[id];
+      for (const [id, st] of Object.entries(this.state.inventoryAdvisoryStates)) {
+        const lastSampleTs =
+          Array.isArray(st?.samples) && st.samples.length > 0
+            ? st.samples[st.samples.length - 1]?.ts
+            : undefined;
+        const lastSnapTs =
+          Array.isArray(st?.auditSnapshots) && st.auditSnapshots.length > 0
+            ? st.auditSnapshots[st.auditSnapshots.length - 1]?.ts
+            : undefined;
+        if (!isInRecentCloseGrace(id, lastSampleTs ?? lastSnapTs ?? st?.lastAlertAt)) {
+          delete this.state.inventoryAdvisoryStates[id];
+        }
       }
     }
     if (this.state.cemStates) {
-      for (const id of Object.keys(this.state.cemStates)) {
-        if (!activeIds.has(id)) delete this.state.cemStates[id];
+      for (const [id, st] of Object.entries(this.state.cemStates)) {
+        if (!isInRecentCloseGrace(id, st?.lastEvaluatedAt)) {
+          delete this.state.cemStates[id];
+        }
       }
     }
     if (this.state.monitoringObservationsByAlgoId) {
-      for (const id of Object.keys(this.state.monitoringObservationsByAlgoId)) {
-        if (!activeIds.has(id)) delete this.state.monitoringObservationsByAlgoId[id];
+      for (const [id, obs] of Object.entries(this.state.monitoringObservationsByAlgoId)) {
+        const lastObsAt = Array.isArray(obs) && obs.length > 0 ? obs[obs.length - 1]?.ts : undefined;
+        if (!isInRecentCloseGrace(id, lastObsAt)) {
+          delete this.state.monitoringObservationsByAlgoId[id];
+        }
       }
     }
     if (this.state.botAutoProtectStates) {
-      for (const id of Object.keys(this.state.botAutoProtectStates)) {
-        if (!activeIds.has(id)) delete this.state.botAutoProtectStates[id];
+      for (const [id, st] of Object.entries(this.state.botAutoProtectStates)) {
+        if (!isInRecentCloseGrace(id, st?.lastAutoActionAt)) {
+          delete this.state.botAutoProtectStates[id];
+        }
       }
     }
     if (this.state.botExecutionWaitStates) {
-      for (const id of Object.keys(this.state.botExecutionWaitStates)) {
-        if (!activeIds.has(id)) delete this.state.botExecutionWaitStates[id];
+      for (const [id, st] of Object.entries(this.state.botExecutionWaitStates)) {
+        if (!activeIds.has(id) && (!st?.expiresAt || nowMs - st.expiresAt > transientGraceMs)) {
+          delete this.state.botExecutionWaitStates[id];
+        }
       }
     }
     if (this.state.botRiskLimitStates) {
@@ -6574,7 +6771,6 @@ export class BtcXPerpSignalMonitor {
       }
     }
     if (this.state.cooldownUntilByInstId) {
-      const nowMs = Date.now();
       for (const [instKey, untilTs] of Object.entries(this.state.cooldownUntilByInstId)) {
         if (!Number.isFinite(Number(untilTs)) || Number(untilTs) <= nowMs) {
           delete this.state.cooldownUntilByInstId[instKey];
@@ -6587,10 +6783,10 @@ export class BtcXPerpSignalMonitor {
       );
     }
     if (this.state.botCloseTelemetryByAlgoId) {
-      const archivedIds = new Set((this.state.attributionArchive || []).map((r) => r.algoId));
-      const closedIds = new Set((this.state.recentClosedBots || []).map((b) => b.algoId));
-      for (const id of Object.keys(this.state.botCloseTelemetryByAlgoId)) {
-        if (!activeIds.has(id) && !archivedIds.has(id) && !closedIds.has(id)) {
+      for (const [id, rec] of Object.entries(this.state.botCloseTelemetryByAlgoId)) {
+        const recAt = Math.max(rec?.completedAt || 0, rec?.requestedAt || 0);
+        const recentAudit = recAt > 0 && nowMs - recAt < 24 * 3_600_000;
+        if (!activeIds.has(id) && !archivedIds.has(id) && !closedIds.has(id) && !recentAudit) {
           delete this.state.botCloseTelemetryByAlgoId[id];
         }
       }
@@ -9419,10 +9615,11 @@ export class BtcXPerpSignalMonitor {
 
     try {
       const peakStr = entry.peakPnlPct !== null ? `+${entry.peakPnlPct.toFixed(2)}%` : 'N/A';
+      const peakPart = entry.peakPnlPct !== null ? ` (Peak +${entry.peakPnlPct.toFixed(2)}%)` : '';
       const exitRes = await this.executeNativeProfitExitWithTolerance({
         bot,
         closeSource: 'TRAILING_TP',
-        sourceLabel: `Trailing TP declanșat (Peak ${peakStr} · Prag +${floor.toFixed(2)}%)`,
+        sourceLabel: `Trailing TP declanșat${peakPart} · Prag ieșire +${floor.toFixed(2)}% · Retragere ${entry.pullbackPp ?? 1} pp (TB5)`,
         triggerFloorPct: floor,
         initialDisplayNetPct: netPct,
         stage1Evaluation: precomputedEvaluation,
