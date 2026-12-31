@@ -817,6 +817,8 @@ export class OKXAdapter implements IExecutionAdapter {
   }
 
   public setRegion(region: 'EEA' | 'GLOBAL' | 'AUTO') {
+    const prevPrivateUrl = this.wsPrivateUrl;
+    const prevPublicUrl = this.wsBaseUrl;
     this.region = region;
     if (region === 'GLOBAL') {
       this.restBaseUrl = 'https://www.okx.com';
@@ -827,6 +829,41 @@ export class OKXAdapter implements IExecutionAdapter {
       this.restBaseUrl = 'https://eea.okx.com';
       this.wsBaseUrl = 'wss://wseea.okx.com/ws/v5/public';
       this.wsPrivateUrl = 'wss://wseea.okx.com/ws/v5/private';
+    }
+
+    if (prevPublicUrl !== this.wsBaseUrl && this.wsPublic) {
+      const oldPublic = this.wsPublic;
+      this.wsPublic = undefined;
+      this.isWsConnected = false;
+      this.activeSubscribedSymbols.clear();
+      this.confirmedSubscribedSymbols.clear();
+      try {
+        if (oldPublic.readyState === WebSocket.OPEN) {
+          oldPublic.close();
+        }
+      } catch {}
+      if (!this.isClosingAdapter) {
+        this.initWebSocket(Array.from(this.subscribedSymbols));
+      }
+    }
+
+    if (prevPrivateUrl !== this.wsPrivateUrl && this.wsPrivate) {
+      const oldPrivate = this.wsPrivate;
+      this.wsPrivate = undefined;
+      this.wsPrivateLoggedIn = false;
+      try {
+        if (oldPrivate.readyState === WebSocket.OPEN) {
+          oldPrivate.close();
+        } else if (oldPrivate.readyState === WebSocket.CONNECTING) {
+          oldPrivate.once('open', () => {
+            try { oldPrivate.close(); } catch {}
+          });
+          oldPrivate.once('error', () => {});
+        }
+      } catch {}
+      if (this.hasCredentials() && !this.credentialsPermanentlyFailed && !this.isClosingAdapter) {
+        this.initPrivateWebSocket();
+      }
     }
   }
 
@@ -849,7 +886,6 @@ export class OKXAdapter implements IExecutionAdapter {
     this.secretKey = secretKey.trim();
     this.passphrase = passphrase.trim();
     this.isDemo = isDemo;
-    this.setRegion(region);
     this.credentialsPermanentlyFailed = false;
     this.lastAuthErrorMessage = '';
     this.lastNativeGridError = '';
@@ -857,12 +893,28 @@ export class OKXAdapter implements IExecutionAdapter {
     this.lastIpWhitelistCheck = 0;
     this.unlistedSymbols.clear();
     this.configuredLeverageSymbols.clear();
+    if (this.wsPrivateReconnectTimer) {
+      clearTimeout(this.wsPrivateReconnectTimer);
+      this.wsPrivateReconnectTimer = undefined;
+    }
+
+    this.setRegion(region);
 
     if (this.wsPrivate) {
-      try {
-        this.wsPrivate.close();
-      } catch {}
+      const oldPrivate = this.wsPrivate;
       this.wsPrivate = undefined;
+      this.wsPrivateLoggedIn = false;
+      this.wsPrivateQueue = [];
+      try {
+        if (oldPrivate.readyState === WebSocket.OPEN) {
+          oldPrivate.close();
+        } else if (oldPrivate.readyState === WebSocket.CONNECTING) {
+          oldPrivate.once('open', () => {
+            try { oldPrivate.close(); } catch {}
+          });
+          oldPrivate.once('error', () => {});
+        }
+      } catch {}
     }
 
     if (this.hasCredentials()) {
@@ -904,6 +956,94 @@ export class OKXAdapter implements IExecutionAdapter {
       this.lastAuthErrorMessage = '';
       this.lastNativeGridError = '';
       this.lastBalanceFetchTime = 0;
+    }
+  }
+
+  private classifyPermanentAuthFailure(
+    code?: string | number,
+    msg?: string
+  ): { code: string; message: string } | null {
+    const codeStr = String(code ?? '').trim();
+    const msgStr = String(msg ?? '').trim();
+    const msgLower = msgStr.toLowerCase();
+
+    if (
+      codeStr === '60024' ||
+      codeStr === '50105' ||
+      msgLower.includes('wrong passphrase') ||
+      msgLower.includes('passphrase')
+    ) {
+      const displayCode = codeStr === '60024' ? '60024' : codeStr || '50105';
+      return {
+        code: displayCode,
+        message:
+          displayCode === '60024'
+            ? 'OKX Passphrase incorect pe WebSocket Privat (Cod 60024). Actualizați Passphrase-ul în tabul [6: API].'
+            : 'OKX Passphrase sau Cheie API incorectă (Cod 50105). Actualizați acreditările în tabul [6: API].',
+      };
+    }
+
+    if (
+      codeStr === '60022' ||
+      codeStr === '50113' ||
+      msgLower.includes('invalid sign')
+    ) {
+      const displayCode = codeStr || '50113';
+      return {
+        code: displayCode,
+        message: `OKX Secret Key incorect / semnătură invalidă (Cod ${displayCode}). Actualizați acreditările în tabul [6: API].`,
+      };
+    }
+
+    if (
+      codeStr === '60025' ||
+      codeStr === '60009' ||
+      codeStr === '60001' ||
+      codeStr === '50111' ||
+      codeStr === '50119' ||
+      codeStr === '4001' ||
+      msgLower.includes('login failed') ||
+      msgLower.includes("doesn't exist") ||
+      msgLower.includes('invalid ok-access-key')
+    ) {
+      const displayCode = codeStr || '60009';
+      return {
+        code: displayCode,
+        message: `OKX Cheie API invalidă sau autentificare eșuată (Cod ${displayCode}). Verificați acreditările în tabul [6: API].`,
+      };
+    }
+
+    return null;
+  }
+
+  private suspendAuthOnPermanentFailure(message: string, infoLogLine?: string): void {
+    const alreadySuspended = this.credentialsPermanentlyFailed && this.lastAuthErrorMessage === message;
+    this.credentialsPermanentlyFailed = true;
+    this.lastAuthErrorMessage = message;
+    this.lastBalanceFetchTime = Math.max(this.lastBalanceFetchTime, Date.now() + 300_000);
+    if (this.wsPrivateReconnectTimer) {
+      clearTimeout(this.wsPrivateReconnectTimer);
+      this.wsPrivateReconnectTimer = undefined;
+    }
+
+    const oldWs = this.wsPrivate;
+    if (oldWs) {
+      this.wsPrivate = undefined;
+      this.wsPrivateLoggedIn = false;
+      try {
+        if (oldWs.readyState === WebSocket.OPEN) {
+          oldWs.close();
+        } else if (oldWs.readyState === WebSocket.CONNECTING) {
+          oldWs.once('open', () => {
+            try { oldWs.close(); } catch {}
+          });
+          oldWs.once('error', () => {});
+        }
+      } catch {}
+    }
+
+    if (!alreadySuspended && infoLogLine) {
+      console.info(infoLogLine);
     }
   }
 
@@ -1392,8 +1532,10 @@ export class OKXAdapter implements IExecutionAdapter {
     const errText = attempt.text || '';
     const activeReg = attempt.baseUrl.includes('eea') ? 'EEA (https://eea.okx.com)' : 'GLOBAL (https://www.okx.com)';
 
-    if (errText.includes('50105') || errText.includes('PASSPHRASE')) {
-      this.credentialsPermanentlyFailed = true;
+    if (errText.includes('50105') || errText.includes('PASSPHRASE') || errText.includes('60024')) {
+      this.suspendAuthOnPermanentFailure(
+        'OKX Passphrase sau Cheie API incorectă (Cod 50105). Actualizați acreditările în tabul [6: API].'
+      );
       return {
         reachable: true,
         authenticated: false,
@@ -1405,7 +1547,9 @@ export class OKXAdapter implements IExecutionAdapter {
     }
 
     if (errText.includes('50113') || errText.includes('Invalid Sign')) {
-      this.credentialsPermanentlyFailed = true;
+      this.suspendAuthOnPermanentFailure(
+        'OKX Secret Key incorect / semnătură invalidă (Cod 50113). Actualizați acreditările în tabul [6: API].'
+      );
       return {
         reachable: true,
         authenticated: false,
@@ -1428,7 +1572,9 @@ export class OKXAdapter implements IExecutionAdapter {
     }
 
     if (errText.includes('50111')) {
-      this.credentialsPermanentlyFailed = true;
+      this.suspendAuthOnPermanentFailure(
+        'OKX Cheie API invalidă sau autentificare eșuată (Cod 50111). Verificați acreditările în tabul [6: API].'
+      );
       return {
         reachable: true,
         authenticated: false,
@@ -1440,7 +1586,9 @@ export class OKXAdapter implements IExecutionAdapter {
     }
 
     if (errText.includes('50119')) {
-      this.credentialsPermanentlyFailed = true;
+      this.suspendAuthOnPermanentFailure(
+        'OKX Cheie API inexistentă pe acest domeniu (Cod 50119). Verificați acreditările și regiunea în tabul [6: API].'
+      );
       return {
         reachable: true,
         authenticated: false,
@@ -1620,21 +1768,18 @@ export class OKXAdapter implements IExecutionAdapter {
           this.lastIpWhitelistCheck = Date.now();
           this.lastBalanceFetchTime = Date.now() + 120_000;
           console.warn('[OKXAdapter] Balance check skipped: IP not in OKX API key whitelist (Error 50110). Backing off for 2 minutes.');
-        } else if (
-          msg.includes('50105') ||
-          msg.includes('50111') ||
-          msg.includes('50113') ||
-          msg.includes('50119') ||
-          msg.includes('PASSPHRASE') ||
-          msg.includes('Invalid Sign')
-        ) {
-          this.credentialsPermanentlyFailed = true;
-          this.lastAuthErrorMessage = 'OKX Passphrase sau Cheie API incorectă (Cod 50105). Actualizați acreditările în tabul [6: API].';
-          this.lastBalanceFetchTime = Date.now() + 300_000;
-          console.info('[OKXAdapter] Autentificarea privată OKX este suspendată: Passphrase sau Cheie API incorectă (Cod 50105). Introduceți datele corecte în tabul [6: API].');
         } else {
-          this.lastBalanceFetchTime = Date.now();
-          console.warn('[OKXAdapter] Transient issue fetching account balance:', msg);
+          const codeMatch = msg.match(/\[(\d{4,5})\]/);
+          const permanentAuth = this.classifyPermanentAuthFailure(codeMatch?.[1], msg);
+          if (permanentAuth) {
+            this.suspendAuthOnPermanentFailure(
+              permanentAuth.message,
+              `[OKXAdapter] Autentificarea privată OKX este suspendată: ${permanentAuth.message} Introduceți datele corecte în tabul [6: API].`
+            );
+          } else {
+            this.lastBalanceFetchTime = Date.now();
+            console.warn('[OKXAdapter] Transient issue fetching account balance:', msg);
+          }
         }
       } finally {
         this.balanceFetchPromise = null;
@@ -3845,9 +3990,11 @@ export class OKXAdapter implements IExecutionAdapter {
     this.wsPrivateQueue = [];
 
     try {
-      this.wsPrivate = new WebSocket(this.wsPrivateUrl);
+      const ws = new WebSocket(this.wsPrivateUrl);
+      this.wsPrivate = ws;
 
-      this.wsPrivate.on('open', () => {
+      ws.on('open', () => {
+        if (this.wsPrivate !== ws) return;
         this.wsPrivateReconnectAttempts = 0;
         console.log(`[OKXAdapter WS Private] Connected (${this.wsPrivateUrl}), sending auth login.`);
         const timestamp = (Math.floor(Date.now() / 1000)).toString();
@@ -3866,7 +4013,8 @@ export class OKXAdapter implements IExecutionAdapter {
         });
       });
 
-      this.wsPrivate.on('message', (data: WebSocket.Data) => {
+      ws.on('message', (data: WebSocket.Data) => {
+        if (this.wsPrivate !== ws) return;
         const text = data.toString();
         if (text === 'pong') return;
         try {
@@ -3877,15 +4025,19 @@ export class OKXAdapter implements IExecutionAdapter {
             );
             return;
           }
-          if (parsed.event === 'error') {
+          if (parsed.event === 'error' || (parsed.event === 'login' && parsed.code && parsed.code !== '0')) {
+            const authFailure = this.classifyPermanentAuthFailure(parsed.code, parsed.msg);
+            if (authFailure) {
+              this.suspendAuthOnPermanentFailure(
+                authFailure.message,
+                `[OKXAdapter WS Private] Autentificarea privată OKX este suspendată (code=${authFailure.code}: ${parsed.msg || 'Auth failed'}). Actualizați acreditările în tabul [6: API].`
+              );
+              return;
+            }
             console.warn(
               `[OKXAdapter WS Private] Server error event (code=${parsed.code ?? '?'}): ${parsed.msg || 'Unknown error'}`
             );
-            if (parsed.code === '60009' || parsed.code === '60001' || parsed.code === '50105') {
-              this.credentialsPermanentlyFailed = true;
-              try { this.wsPrivate?.close(); } catch {}
-              return;
-            }
+            return;
           }
           if (parsed.event === 'subscribe') {
             console.log(
@@ -3895,6 +4047,8 @@ export class OKXAdapter implements IExecutionAdapter {
           }
           if (parsed.event === 'login' && parsed.code === '0') {
             this.wsPrivateLoggedIn = true;
+            this.credentialsPermanentlyFailed = false;
+            this.lastAuthErrorMessage = '';
             console.log('[OKXAdapter WS Private] Login confirmed (code=0), sending subscribe (orders, positions, account).');
             this.sendPrivate({
               op: 'subscribe',
@@ -3970,21 +4124,39 @@ export class OKXAdapter implements IExecutionAdapter {
         } catch {}
       });
 
-      this.wsPrivate.on('error', (err: any) => {
+      ws.on('error', (err: any) => {
+        if (this.wsPrivate !== ws || this.credentialsPermanentlyFailed || this.isClosingAdapter) return;
         const isTls = this.isTlsHandshakeError(err);
         const prefix = isTls ? '[OKXAdapter WS Private TLS Error]' : '[OKXAdapter WS Private Error]';
         console.warn(
           `${prefix} (${this.wsPrivateUrl}) code=${err?.code || 'N/A'}: ${err?.message || err}`
         );
       });
-      this.wsPrivate.on('close', (code: number, reason: Buffer) => {
+      ws.on('close', (code: number, reason: Buffer) => {
+        if (this.wsPrivate !== ws) return;
         const reasonStr = reason ? reason.toString() : '';
         this.wsPrivate = undefined;
         this.wsPrivateLoggedIn = false;
+
+        const authFailure =
+          code === 4001 || reasonStr.toLowerCase().includes('login failed')
+            ? this.classifyPermanentAuthFailure(code, reasonStr)
+            : null;
+        if (authFailure && !this.credentialsPermanentlyFailed) {
+          this.suspendAuthOnPermanentFailure(
+            authFailure.message,
+            `[OKXAdapter WS Private] Autentificarea privată OKX a eșuat la conectare (code=${code}, reason="${reasonStr || 'Login failed'}", url=${this.wsPrivateUrl}).`
+          );
+          return;
+        }
+        if (this.credentialsPermanentlyFailed || this.isClosingAdapter) {
+          return;
+        }
+
         console.warn(
           `[OKXAdapter WS Private] Disconnected (code=${code}, reason="${reasonStr || 'none'}", url=${this.wsPrivateUrl}).`
         );
-        if (!this.credentialsPermanentlyFailed && !this.isClosingAdapter && !this.wsPrivateReconnectTimer) {
+        if (!this.wsPrivateReconnectTimer) {
           this.wsPrivateReconnectAttempts += 1;
           const attempt = this.wsPrivateReconnectAttempts;
           console.log(

@@ -288,6 +288,94 @@ test('endpoints: OKXAdapter and PaperExecutionAdapter use port 443 for EEA & Glo
   eq((paper as any).wsBaseUrl, 'wss://wseea.okx.com/ws/v5/public', 'PaperExecutionAdapter public WS on 443');
 });
 
+test('WS Private: code=60024 (Wrong passphrase) & close 4001 suspend auth without warn spam or reconnect loop, and recover on updateCredentials', async () => {
+  const srv = await startMockWsServer();
+  const adapter = new OKXAdapter('test-key', 'test-secret', 'wrong-pass', false, 'EEA');
+  const originalWarn = console.warn;
+  const capturedWarns: string[] = [];
+  console.warn = (...args: any[]) => {
+    capturedWarns.push(args.map((a) => String(a)).join(' '));
+  };
+
+  try {
+    (adapter as any).wsPrivateUrl = srv.url;
+    (adapter as any).initPrivateWebSocket();
+
+    await waitFor(
+      () =>
+        srv.connections.length === 1 &&
+        srv.receivedMessages.some((m) => m.connIndex === 0 && m.parsed?.op === 'login'),
+      3000,
+      'WS Private initial login send'
+    );
+
+    // Simulate OKX Private WS rejecting passphrase (60024) and closing with 4001 Login failed.
+    srv.connections[0].send(
+      JSON.stringify({
+        event: 'error',
+        code: '60024',
+        msg: 'Wrong passphrase',
+      })
+    );
+    try {
+      srv.connections[0].close(4001, 'Login failed.');
+    } catch {}
+
+    await waitFor(
+      () => adapter.isCredentialsPermanentlyFailed(),
+      2000,
+      'credentialsPermanentlyFailed on 60024'
+    );
+
+    const authStatus = adapter.getAuthStatus();
+    eq(authStatus.failed, true, 'authStatus.failed is true after 60024');
+    ok(authStatus.message.includes('60024'), 'authStatus.message mentions 60024');
+    eq((adapter as any).wsPrivateReconnectTimer, undefined, 'no reconnect timer scheduled after 60024/4001');
+
+    // Wait briefly to confirm no reconnect attempt or warn spam happens
+    await new Promise((r) => setTimeout(r, 150));
+    eq(srv.connections.length, 1, 'does not reconnect after permanent 60024 failure');
+    eq(
+      capturedWarns.some((w) => w.includes('60024') || w.includes('4001') || w.includes('Login failed')),
+      false,
+      'does not emit console.warn for 60024/4001 credential mismatch'
+    );
+
+    // Updating credentials must reset permanent failure and reconnect cleanly
+    adapter.updateCredentials('test-key', 'test-secret', 'right-pass', false, 'EEA');
+    (adapter as any).wsPrivateUrl = srv.url;
+    // Close the EEA socket attempt if updateCredentials started one on real URL, and connect to mock
+    if ((adapter as any).wsPrivate) {
+      const prev = (adapter as any).wsPrivate;
+      (adapter as any).wsPrivate = undefined;
+      try { prev.terminate(); } catch {}
+    }
+    (adapter as any).initPrivateWebSocket();
+
+    await waitFor(
+      () =>
+        srv.connections.length >= 2 &&
+        srv.receivedMessages.some((m) => m.connIndex === srv.connections.length - 1 && m.parsed?.op === 'login'),
+      3000,
+      'WS Private reconnect after updateCredentials'
+    );
+
+    const latestConn = srv.connections[srv.connections.length - 1];
+    latestConn.send(JSON.stringify({ event: 'login', code: '0', msg: '' }));
+
+    await waitFor(
+      () => (adapter as any).wsPrivateLoggedIn === true,
+      2000,
+      'WS Private login confirmed after credential update'
+    );
+    eq(adapter.isCredentialsPermanentlyFailed(), false, 'credentialsPermanentlyFailed cleared on login');
+  } finally {
+    console.warn = originalWarn;
+    adapter.close();
+    await srv.closeServer();
+  }
+});
+
 // Runner
 const run = async (): Promise<void> => {
   let failed = 0;
