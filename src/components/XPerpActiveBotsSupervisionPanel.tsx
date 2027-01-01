@@ -387,8 +387,8 @@ export const XPerpActiveBotsSupervisionPanel: React.FC<XPerpActiveBotsSupervisio
 
   const handleControlActiveBot = async (
     bot: XPerpActiveBotEntry,
-    action: 'amend_tp_sl' | 'add_margin' | 'stop',
-    options?: { forceStop?: boolean }
+    action: 'amend_tp_sl' | 'add_margin' | 'stop' | 'confirm_position_zero',
+    options?: { forceStop?: boolean; confirmOperatorCheckedZero?: boolean }
   ) => {
     const draft = botControlDrafts[bot.algoId];
     const tpMarginPct = Number(draft?.tpPct ?? bot.tpMarginPct ?? 5);
@@ -439,6 +439,10 @@ export const XPerpActiveBotsSupervisionPanel: React.FC<XPerpActiveBotsSupervisio
           addMarginUSD: action === 'add_margin' ? addMarginUSD : undefined,
           stopType: '1',
           forceStop: action === 'stop' ? options?.forceStop === true : undefined,
+          confirmOperatorCheckedZero:
+            action === 'confirm_position_zero'
+              ? options?.confirmOperatorCheckedZero !== false
+              : undefined,
         }),
       });
       const data = await res.json();
@@ -850,6 +854,214 @@ export const XPerpActiveBotsSupervisionPanel: React.FC<XPerpActiveBotsSupervisio
     };
   };
 
+  const renderAutoProtectionBlock = (
+    bot: XPerpActiveBotEntry,
+    botShortLabel: string,
+    compact: boolean
+  ) => {
+    const prot = bot.autoProtection;
+    const autoCfg = statusByAsset[bot.asset]?.config?.autoManagement ?? cfg?.autoManagement;
+    if (!prot && !autoCfg) return null;
+
+    const globalBeEnabled = Boolean(autoCfg?.autoBreakEvenLock);
+    const plOverride = prot?.profitLockOverride;
+    const beEnabled =
+      plOverride === 'ENABLED'
+        ? true
+        : plOverride === 'DISABLED'
+        ? false
+        : globalBeEnabled;
+    const slEnabled = Boolean(autoCfg?.autoTightenSlOnRisk);
+    const beActivatePct = autoCfg?.breakEvenActivatePct ?? 3.0;
+    const beFloorPct = prot?.breakEvenFloorPct ?? autoCfg?.breakEvenFloorPct ?? 1.0;
+    const progressiveLockOn = autoCfg?.enableProgressiveProfitLock !== false;
+    const beMinPb = autoCfg?.profitLockMinPullbackPp ?? 1.5;
+    const slTargetPct = autoCfg?.adaptiveTightSlPct ?? 1.5;
+    const anyProtectionActive =
+      beEnabled ||
+      slEnabled ||
+      Boolean(autoCfg?.autoExitOnCriticalIpi) ||
+      Boolean(autoCfg?.autoAddMarginOnLiqRisk);
+
+    const beStatusText = prot?.breakEvenArmed
+      ? progressiveLockOn &&
+        prot.breakEvenPeakPct &&
+        beFloorPct > (autoCfg?.breakEvenFloorPct ?? 1.0) + 0.01
+        ? `Profit-Lock${prot.acceleratedLockActive ? ' ⚡ACCEL 50%' : ''} (Peak +${prot.breakEvenPeakPct.toFixed(2)}% → prag +${beFloorPct.toFixed(2)}%)`
+        : `Armat${progressiveLockOn ? '' : ' BE fix'} (prag +${beFloorPct.toFixed(2)}%)`
+      : beEnabled
+      ? `Activ ≥ +${beActivatePct.toFixed(1)}% (BE +${(autoCfg?.breakEvenFloorPct ?? 1.0).toFixed(1)}%${progressiveLockOn ? ` · Lock ≥${beMinPb.toFixed(1)}pp` : ' fix'})`
+      : plOverride === 'DISABLED'
+      ? 'Oprit pe acest bot'
+      : 'Dezactivat';
+
+    const beColorClass =
+      prot?.acceleratedLockActive && prot?.breakEvenArmed
+        ? 'text-amber-300'
+        : prot?.breakEvenArmed
+        ? 'text-emerald-300'
+        : beEnabled
+        ? 'text-cyan-300'
+        : 'text-zinc-500';
+
+    const slColorClass = prot?.adaptiveSlTightened
+      ? 'text-amber-300'
+      : slEnabled
+      ? 'text-cyan-300'
+      : 'text-zinc-500';
+
+    const slText = prot?.adaptiveSlTightened
+      ? `Strâns la -${prot.adaptiveSlRatioPct}%`
+      : slEnabled
+      ? `Activ · Normal (-${slTargetPct}% la IPI)`
+      : 'Dezactivat (Setări)';
+
+    const toggleButton = bot.state === 'running' && (
+      <button
+        type="button"
+        disabled={savingProfitLockAlgoId === bot.algoId}
+        onClick={() => {
+          const nextBe = !beEnabled;
+          setPendingConfirm({
+            title: `${nextBe ? 'Activează' : 'Dezactivează'} BE / Profit-Lock`,
+            description: `${nextBe ? 'Activezi' : 'Dezactivezi'} protecția Break-Even / Profit-Lock pentru botul ${botShortLabel} #${bot.algoId}?`,
+            details: [
+              `Instrument: ${bot.instId}`,
+              `Stare nouă: ${nextBe ? 'ACTIV' : 'OPRIT pe acest bot'}`,
+            ],
+            confirmLabel: nextBe ? 'Activează BE/Lock' : 'Dezactivează BE/Lock',
+            tone: nextBe ? 'info' : 'warning',
+            onConfirm: () => handleConfigureProfitLock(bot, nextBe),
+          });
+        }}
+        className={`px-1.5 py-0.5 rounded border font-bold cursor-pointer disabled:opacity-40 whitespace-nowrap shrink-0 ${
+          beEnabled
+            ? 'bg-zinc-900 hover:bg-zinc-800 border-amber-500/40 text-amber-300'
+            : 'bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-500/40 text-emerald-300'
+        }`}
+        title={
+          beEnabled
+            ? 'Dezactivează Break-Even / Profit-Lock doar pentru acest bot'
+            : 'Activează Break-Even / Profit-Lock pentru acest bot'
+        }
+      >
+        {savingProfitLockAlgoId === bot.algoId
+          ? '...'
+          : beEnabled
+          ? 'Dezactivează BE/Lock'
+          : 'Activează BE/Lock'}
+      </button>
+    );
+
+    if (compact) {
+      return (
+        <div className="pt-1 border-t border-zinc-900/90 text-[10px] font-mono space-y-0.5 tabular-nums">
+          <div className="flex flex-wrap items-center justify-between gap-1">
+            <span className={anyProtectionActive ? 'text-emerald-300 font-bold' : 'text-zinc-400 font-bold'}>
+              Auto-Protecție TB5:
+            </span>
+            {toggleButton}
+          </div>
+          <div className="leading-snug text-zinc-300">
+            <span className="text-zinc-400">Break-Even (BE): </span>
+            <strong className={beColorClass}>{beStatusText}</strong>
+          </div>
+          <div className="leading-snug text-zinc-300">
+            <span className="text-zinc-400">SL Adaptiv: </span>
+            <strong className={slColorClass}>{slText}</strong>
+          </div>
+          {prot && prot.totalAddedMarginUSD > 0 && (
+            <div className="text-cyan-300 leading-snug">
+              Marjă suplimentată: +${prot.totalAddedMarginUSD.toFixed(2)}
+            </div>
+          )}
+          {bot.executionToleranceWait?.status === 'WAITING' && (
+            <div className="text-amber-300 leading-snug">
+              ⏳ Toleranță execuție ({bot.executionToleranceWait.closeSource}):{' '}
+              {bot.executionToleranceWait.initialEstimatedPnlPct >= 0 ? '+' : ''}
+              {bot.executionToleranceWait.initialEstimatedPnlPct.toFixed(2)}% → min{' '}
+              {bot.executionToleranceWait.minimumAcceptedPnlPct >= 0 ? '+' : ''}
+              {bot.executionToleranceWait.minimumAcceptedPnlPct.toFixed(2)}%
+              {typeof bot.executionToleranceWait.lastReevaluatedPnlPct === 'number'
+                ? ` (reevaluat ${
+                    bot.executionToleranceWait.lastReevaluatedPnlPct >= 0 ? '+' : ''
+                  }${bot.executionToleranceWait.lastReevaluatedPnlPct.toFixed(2)}%)`
+                : ''}
+            </div>
+          )}
+          {prot?.lastAutoAction && (
+            <div className="text-zinc-300 leading-snug">· {prot.lastAutoAction}</div>
+          )}
+          {prot?.lastError && (
+            <div className="text-rose-400 leading-snug">· Eroare: {prot.lastError}</div>
+          )}
+          {!anyProtectionActive && onOpenSettings && (
+            <div>
+              <button
+                type="button"
+                onClick={onOpenSettings}
+                className="px-1.5 py-0.5 rounded bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-300 font-bold cursor-pointer whitespace-nowrap"
+              >
+                Activează în Setări →
+              </button>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    return (
+      <div className="pt-1 border-t border-zinc-900/90 flex flex-wrap items-center gap-x-4 gap-y-1 text-[10px] font-mono tabular-nums">
+        <span className={anyProtectionActive ? 'text-emerald-300 font-bold' : 'text-zinc-400 font-bold'}>
+          Auto-Protecție TB5:
+        </span>
+        <span className="inline-flex flex-wrap items-center gap-1.5">
+          <span>
+            Break-Even (BE): <strong className={beColorClass}>{beStatusText}</strong>
+          </span>
+          {toggleButton}
+        </span>
+        <span>
+          SL Adaptiv: <strong className={slColorClass}>{slText}</strong>
+        </span>
+        {prot && prot.totalAddedMarginUSD > 0 && (
+          <span className="text-cyan-300">
+            Marjă suplimentată: +${prot.totalAddedMarginUSD.toFixed(2)}
+          </span>
+        )}
+        {bot.executionToleranceWait?.status === 'WAITING' && (
+          <span className="text-amber-300">
+            · ⏳ Toleranță execuție ({bot.executionToleranceWait.closeSource}): inițial{' '}
+            {bot.executionToleranceWait.initialEstimatedPnlPct >= 0 ? '+' : ''}
+            {bot.executionToleranceWait.initialEstimatedPnlPct.toFixed(2)}% → min{' '}
+            {bot.executionToleranceWait.minimumAcceptedPnlPct >= 0 ? '+' : ''}
+            {bot.executionToleranceWait.minimumAcceptedPnlPct.toFixed(2)}%
+            {typeof bot.executionToleranceWait.lastReevaluatedPnlPct === 'number'
+              ? ` (reevaluat ${
+                  bot.executionToleranceWait.lastReevaluatedPnlPct >= 0 ? '+' : ''
+                }${bot.executionToleranceWait.lastReevaluatedPnlPct.toFixed(2)}%)`
+              : ''}
+          </span>
+        )}
+        {prot?.lastAutoAction && (
+          <span className="text-zinc-300">· {prot.lastAutoAction}</span>
+        )}
+        {prot?.lastError && (
+          <span className="text-rose-400">· Eroare: {prot.lastError}</span>
+        )}
+        {!anyProtectionActive && onOpenSettings && (
+          <button
+            type="button"
+            onClick={onOpenSettings}
+            className="px-1.5 py-0.5 rounded bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-300 font-bold cursor-pointer whitespace-nowrap"
+          >
+            Activează în Setări →
+          </button>
+        )}
+      </div>
+    );
+  };
+
   const renderBotSidebarCard = (bot: XPerpActiveBotEntry) => {
     const {
       botPriceDecimals,
@@ -870,6 +1082,31 @@ export const XPerpActiveBotsSupervisionPanel: React.FC<XPerpActiveBotsSupervisio
       botStCorr,
       botStState,
     } = computeBotViewMeta(bot);
+
+    const openConfirmPositionZeroModal = () => {
+      const unconf = bot.unconfirmedStop;
+      const lastState = unconf?.lastTerminalState || bot.state;
+      const lastPos =
+        unconf?.lastPositionContracts !== undefined && unconf?.lastPositionContracts !== null
+          ? `${unconf.lastPositionContracts} contracte`
+          : 'NECUNOSCUTĂ (eroare API)';
+      setPendingConfirm({
+        title: 'Confirmă manual că poziția OKX este 0',
+        description: `Eliberezi botul ${botShortLabel} (#${bot.algoId}) din 'stopping' și îl marchezi închis? Folosește DOAR după ce ai verificat direct în aplicația/site-ul OKX că nu există poziție deschisă.`,
+        details: [
+          `Instrument: ${bot.instId}`,
+          `Ultima stare OKX raportată: ${lastState}`,
+          `Ultima poziție citită: ${lastPos}`,
+          `Acțiunea va fi înregistrată în audit și pe Telegram.`,
+        ],
+        confirmLabel: 'Am verificat în OKX, poziția e 0',
+        tone: 'danger',
+        onConfirm: () =>
+          handleControlActiveBot(bot, 'confirm_position_zero', {
+            confirmOperatorCheckedZero: true,
+          }),
+      });
+    };
 
     return (
       <div
@@ -945,6 +1182,27 @@ export const XPerpActiveBotsSupervisionPanel: React.FC<XPerpActiveBotsSupervisio
             </button>
           </div>
         </div>
+
+        {(bot.state === 'stopping' || Boolean(bot.unconfirmedStop)) && (
+          <div className="rounded border border-rose-500/50 bg-rose-950/35 px-2 py-1.5 text-[10px] space-y-1">
+            <div className="text-rose-200 font-semibold leading-snug">
+              ⚠ Oprire neconfirmată ({bot.unconfirmedStop?.lastTerminalState || bot.state} · poz:{' '}
+              {bot.unconfirmedStop?.lastPositionContracts !== undefined &&
+              bot.unconfirmedStop?.lastPositionContracts !== null
+                ? `${bot.unconfirmedStop.lastPositionContracts} ctr`
+                : 'necunoscută'}
+              )
+            </div>
+            <button
+              type="button"
+              disabled={savingBotControlAlgoId === bot.algoId}
+              onClick={openConfirmPositionZeroModal}
+              className="w-full px-2 py-1 rounded bg-rose-600 hover:bg-rose-500 text-white font-bold cursor-pointer disabled:opacity-40 text-center"
+            >
+              Am verificat în OKX, poziția e 0
+            </button>
+          </div>
+        )}
 
         {/* Preț Live + Lichidare + PnL proeminent */}
         <div className="flex flex-wrap items-center justify-between gap-1.5 pt-1 border-t border-zinc-900/90 font-mono">
@@ -1319,6 +1577,8 @@ export const XPerpActiveBotsSupervisionPanel: React.FC<XPerpActiveBotsSupervisio
             </div>
           )}
         </div>
+
+        {renderAutoProtectionBlock(bot, botShortLabel, true)}
       </div>
     );
   };
@@ -2362,7 +2622,65 @@ export const XPerpActiveBotsSupervisionPanel: React.FC<XPerpActiveBotsSupervisio
                     </div>
                   )}
                 </div>
+
+                {renderAutoProtectionBlock(bot, botShortLabel, false)}
                   </>
+                )}
+
+                {(bot.state === 'stopping' || Boolean(bot.unconfirmedStop)) && (
+                  <div className="rounded border border-rose-500/50 bg-rose-950/35 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono tabular-nums">
+                    <div className="flex items-start gap-2 text-rose-200">
+                      <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                      <div>
+                        <div className="font-bold">
+                          Bot blocat în &apos;stopping&apos; (confirmare OKX neîncheiată)
+                        </div>
+                        <div className="text-[10px] text-rose-200/90">
+                          Stare OKX: <strong>{bot.unconfirmedStop?.lastTerminalState || bot.state}</strong>{' '}
+                          · Poziție reziduală:{' '}
+                          <strong>
+                            {bot.unconfirmedStop?.lastPositionContracts !== undefined &&
+                            bot.unconfirmedStop?.lastPositionContracts !== null
+                              ? `${bot.unconfirmedStop.lastPositionContracts} contracte`
+                              : 'NECUNOSCUTĂ (eroare API)'}
+                          </strong>{' '}
+                          · Nu se confirmă automat după timeout.
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={savingBotControlAlgoId === bot.algoId}
+                      onClick={() => {
+                        const unconf = bot.unconfirmedStop;
+                        const lastState = unconf?.lastTerminalState || bot.state;
+                        const lastPos =
+                          unconf?.lastPositionContracts !== undefined &&
+                          unconf?.lastPositionContracts !== null
+                            ? `${unconf.lastPositionContracts} contracte`
+                            : 'NECUNOSCUTĂ (eroare API)';
+                        setPendingConfirm({
+                          title: 'Confirmă manual că poziția OKX este 0',
+                          description: `Eliberezi botul ${botShortLabel} (#${bot.algoId}) din 'stopping' și îl marchezi închis? Folosește DOAR după ce ai verificat direct în OKX că poziția este 0.`,
+                          details: [
+                            `Instrument: ${bot.instId}`,
+                            `Ultima stare OKX raportată: ${lastState}`,
+                            `Ultima poziție citită: ${lastPos}`,
+                            `Se înregistrează în audit și pe Telegram.`,
+                          ],
+                          confirmLabel: 'Am verificat în OKX, poziția e 0',
+                          tone: 'danger',
+                          onConfirm: () =>
+                            handleControlActiveBot(bot, 'confirm_position_zero', {
+                              confirmOperatorCheckedZero: true,
+                            }),
+                        });
+                      }}
+                      className="px-2.5 py-1 rounded bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-bold cursor-pointer disabled:opacity-40 whitespace-nowrap"
+                    >
+                      Am verificat în OKX, poziția e 0
+                    </button>
+                  </div>
                 )}
 
                 {isDetailOpen && (() => {
@@ -2595,152 +2913,8 @@ export const XPerpActiveBotsSupervisionPanel: React.FC<XPerpActiveBotsSupervisio
                                 </div>
                               )}
 
-                              {/* Auto-Protecție TB5 (BE / Profit-Lock / SL Adaptiv) */}
-                              {bot.autoProtection && (() => {
-                                const autoCfg = statusByAsset[bot.asset]?.config?.autoManagement ?? cfg?.autoManagement;
-                                const globalBeEnabled = Boolean(autoCfg?.autoBreakEvenLock);
-                                const plOverride = bot.autoProtection.profitLockOverride;
-                                const beEnabled =
-                                  plOverride === 'ENABLED'
-                                    ? true
-                                    : plOverride === 'DISABLED'
-                                    ? false
-                                    : globalBeEnabled;
-                                const slEnabled = Boolean(autoCfg?.autoTightenSlOnRisk);
-                                const beActivatePct = autoCfg?.breakEvenActivatePct ?? 3.0;
-                                const beFloorPct = bot.autoProtection.breakEvenFloorPct ?? autoCfg?.breakEvenFloorPct ?? 1.0;
-                                const progressiveLockOn = autoCfg?.enableProgressiveProfitLock !== false;
-                                const beMinPb = autoCfg?.profitLockMinPullbackPp ?? 1.5;
-                                const slTargetPct = autoCfg?.adaptiveTightSlPct ?? 1.5;
-                                const anyProtectionActive =
-                                  beEnabled ||
-                                  slEnabled ||
-                                  Boolean(autoCfg?.autoExitOnCriticalIpi) ||
-                                  Boolean(autoCfg?.autoAddMarginOnLiqRisk);
-                                return (
-                                  <div className="pt-2 border-t border-zinc-800/80 flex flex-wrap items-center gap-x-4 gap-y-1 text-[10px]">
-                                    <span className={anyProtectionActive ? 'text-emerald-300 font-bold' : 'text-zinc-400 font-bold'}>
-                                      Auto-Protecție TB5:
-                                    </span>
-                                    <span className="inline-flex items-center gap-1.5">
-                                      <span>
-                                        Break-Even (BE):{' '}
-                                        <strong
-                                          className={
-                                            bot.autoProtection.acceleratedLockActive && bot.autoProtection.breakEvenArmed
-                                              ? 'text-amber-300'
-                                              : bot.autoProtection.breakEvenArmed
-                                              ? 'text-emerald-300'
-                                              : beEnabled
-                                              ? 'text-cyan-300'
-                                              : 'text-zinc-500'
-                                          }
-                                        >
-                                          {bot.autoProtection.breakEvenArmed
-                                            ? progressiveLockOn &&
-                                              bot.autoProtection.breakEvenPeakPct &&
-                                              beFloorPct > (autoCfg?.breakEvenFloorPct ?? 1.0) + 0.01
-                                              ? `Profit-Lock${bot.autoProtection.acceleratedLockActive ? ' ⚡ACCEL 50%' : ''} (Peak +${bot.autoProtection.breakEvenPeakPct.toFixed(2)}% → prag +${beFloorPct.toFixed(2)}%)`
-                                              : `Armat${progressiveLockOn ? '' : ' BE fix'} (prag +${beFloorPct.toFixed(2)}%)`
-                                            : beEnabled
-                                            ? `Activ ≥ +${beActivatePct.toFixed(1)}% (BE +${(autoCfg?.breakEvenFloorPct ?? 1.0).toFixed(1)}%${progressiveLockOn ? ` · Lock ≥${beMinPb.toFixed(1)}pp` : ' fix'})`
-                                            : plOverride === 'DISABLED'
-                                            ? 'Oprit pe acest bot'
-                                            : 'Dezactivat'}
-                                        </strong>
-                                      </span>
-                                      {bot.state === 'running' && (
-                                        <button
-                                          type="button"
-                                          disabled={savingProfitLockAlgoId === bot.algoId}
-                                          onClick={() => {
-                                            const nextBe = !beEnabled;
-                                            setPendingConfirm({
-                                              title: `${nextBe ? 'Activează' : 'Dezactivează'} BE / Profit-Lock`,
-                                              description: `${nextBe ? 'Activezi' : 'Dezactivezi'} protecția Break-Even / Profit-Lock pentru botul ${botShortLabel} #${bot.algoId}?`,
-                                              details: [
-                                                `Instrument: ${bot.instId}`,
-                                                `Stare nouă: ${nextBe ? 'ACTIV' : 'OPRIT pe acest bot'}`,
-                                              ],
-                                              confirmLabel: nextBe ? 'Activează BE/Lock' : 'Dezactivează BE/Lock',
-                                              tone: nextBe ? 'info' : 'warning',
-                                              onConfirm: () => handleConfigureProfitLock(bot, nextBe),
-                                            });
-                                          }}
-                                          className={`px-1.5 py-0.5 rounded border font-bold cursor-pointer disabled:opacity-40 whitespace-nowrap ${
-                                            beEnabled
-                                              ? 'bg-zinc-900 hover:bg-zinc-800 border-amber-500/40 text-amber-300'
-                                              : 'bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-500/40 text-emerald-300'
-                                          }`}
-                                          title={
-                                            beEnabled
-                                              ? 'Dezactivează Break-Even / Profit-Lock doar pentru acest bot'
-                                              : 'Activează Break-Even / Profit-Lock pentru acest bot'
-                                          }
-                                        >
-                                          {savingProfitLockAlgoId === bot.algoId
-                                            ? '...'
-                                            : beEnabled
-                                            ? 'Dezactivează BE/Lock'
-                                            : 'Activează BE/Lock'}
-                                        </button>
-                                      )}
-                                    </span>
-                                    <span>
-                                      SL Adaptiv:{' '}
-                                      <strong
-                                        className={
-                                          bot.autoProtection.adaptiveSlTightened
-                                            ? 'text-amber-300'
-                                            : slEnabled
-                                            ? 'text-cyan-300'
-                                            : 'text-zinc-500'
-                                        }
-                                      >
-                                        {bot.autoProtection.adaptiveSlTightened
-                                          ? `Strâns la -${bot.autoProtection.adaptiveSlRatioPct}%`
-                                          : slEnabled
-                                          ? `Activ · Normal (-${slTargetPct}% la IPI)`
-                                          : 'Dezactivat (Setări)'}
-                                      </strong>
-                                    </span>
-                                    {bot.autoProtection.totalAddedMarginUSD > 0 && (
-                                      <span className="text-cyan-300">
-                                        Marjă suplimentată: +${bot.autoProtection.totalAddedMarginUSD.toFixed(2)}
-                                      </span>
-                                    )}
-                                    {bot.executionToleranceWait?.status === 'WAITING' && (
-                                      <span className="text-amber-300">
-                                        · ⏳ Toleranță execuție ({bot.executionToleranceWait.closeSource}): inițial{' '}
-                                        {bot.executionToleranceWait.initialEstimatedPnlPct >= 0 ? '+' : ''}
-                                        {bot.executionToleranceWait.initialEstimatedPnlPct.toFixed(2)}% → min{' '}
-                                        {bot.executionToleranceWait.minimumAcceptedPnlPct >= 0 ? '+' : ''}
-                                        {bot.executionToleranceWait.minimumAcceptedPnlPct.toFixed(2)}%
-                                        {typeof bot.executionToleranceWait.lastReevaluatedPnlPct === 'number'
-                                          ? ` (reevaluat ${
-                                              bot.executionToleranceWait.lastReevaluatedPnlPct >= 0 ? '+' : ''
-                                            }${bot.executionToleranceWait.lastReevaluatedPnlPct.toFixed(2)}%)`
-                                          : ''}
-                                      </span>
-                                    )}
-                                    {bot.autoProtection.lastAutoAction && (
-                                      <span className="text-zinc-300">· {bot.autoProtection.lastAutoAction}</span>
-                                    )}
-                                    {bot.autoProtection.lastError && (
-                                      <span className="text-rose-400">· Eroare: {bot.autoProtection.lastError}</span>
-                                    )}
-                                    {!anyProtectionActive && onOpenSettings && (
-                                      <button
-                                        type="button"
-                                        onClick={onOpenSettings}
-                                        className="px-1.5 py-0.5 rounded bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-300 font-bold cursor-pointer whitespace-nowrap"
-                                      >
-                                        Activează în Setări →
-                                      </button>
-                                    )}
-                                  </div>
-                                );
-                              })()}
+                              {/* Auto-Protecție TB5 în Detalii doar când suntem în Split Layout (altfel e deja afișat lângă Trailing) */}
+                              {isSplitLayoutActive && renderAutoProtectionBlock(bot, botShortLabel, false)}
 
                               {/* Control Direct OKX */}
                               {bot.state === 'running' && (() => {

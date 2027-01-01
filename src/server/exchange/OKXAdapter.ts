@@ -4525,11 +4525,19 @@ export class OKXAdapter implements IExecutionAdapter {
 
     // If primary stop failed and target was stopType '1' (close position), check if 0 position exists
     if (!success && primaryStopType === '1') {
-      const positions = await this.getNativeContractGridPositions(params.algoId, params.isDemo).catch(() => []);
+      const positions = await this.getNativeContractGridPositions(params.algoId, params.isDemo, {
+        throwOnError: true,
+        forceRefresh: true,
+      }).catch(() => null);
+      if (positions === null) {
+        throw new Error(
+          `OKX stop-order-algo (stopType=1) eșuat și citirea pozițiilor a eșuat (poziție necunoscută, nu se trimite stopType=2) pentru bot #${params.algoId}`
+        );
+      }
       const posRow = positions[0];
       const currentPos = posRow ? parseFloat(posRow.pos || '0') : 0;
-      if (Math.abs(currentPos) === 0) {
-        // No open position; safe to retry with stopType '2' to cancel grid algo and release margin
+      if (positions.length === 0 || (Number.isFinite(currentPos) && Math.abs(currentPos) === 0)) {
+        // Confirmed zero open position; safe to retry with stopType '2' to cancel grid algo and release margin
         const fallbackRes = await tryStop(instId, '2').catch(() => null);
         const fallbackItem = fallbackRes?.data?.[0];
         if (fallbackRes?.code === '0' && (!fallbackItem?.sCode || fallbackItem.sCode === '0')) {
@@ -4543,14 +4551,26 @@ export class OKXAdapter implements IExecutionAdapter {
           isDemo: params.isDemo,
         }).catch(() => false);
 
-        // Also ensure stop-order-algo is executed (stopType '2' to cancel algo orders)
-        await tryStop(instId, '2').catch(() => {});
+        // Also ensure stop-order-algo is executed (stopType '2' to cancel algo orders) only after closeOk or verifyPos=0
+        if (closeOk) {
+          await tryStop(instId, '2').catch(() => {});
+        }
 
-        // Re-verify position via grid/positions
-        const verifyPos = await this.getNativeContractGridPositions(params.algoId, params.isDemo).catch(() => []);
+        // Re-verify position via grid/positions (forceRefresh + throwOnError; error = unknown, NEVER 0)
+        const verifyPos = await this.getNativeContractGridPositions(params.algoId, params.isDemo, {
+          throwOnError: true,
+          forceRefresh: true,
+        }).catch(() => null);
+        if (verifyPos === null) {
+          throw new Error(
+            `OKX close-position a rulat dar verificarea pozițiilor a eșuat (poziție necunoscută) pentru bot #${params.algoId}`
+          );
+        }
         const verifyRow = verifyPos[0];
         const verifyVal = verifyRow ? parseFloat(verifyRow.pos || '0') : 0;
-        if (closeOk && Math.abs(verifyVal) === 0) {
+        const verifiedZero =
+          verifyPos.length === 0 || (Number.isFinite(verifyVal) && Math.abs(verifyVal) === 0);
+        if (closeOk && verifiedZero) {
           success = true;
         } else {
           throw new Error(

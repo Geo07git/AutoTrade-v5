@@ -1744,9 +1744,10 @@ test('trailingTp lifecycle: net PnL arming, peak ratchet, restart persistence, s
         }
         return makeBotPayload();
       },
-      getNativeContractGridPositions: async () => [
-        { pos: '0.1', avgPx: '90050', notionalUsd: '90.05', posSide: 'long' },
-      ],
+      getNativeContractGridPositions: async () =>
+        botStopped
+          ? []
+          : [{ pos: '0.1', avgPx: '90050', notionalUsd: '90.05', posSide: 'long' }],
       getOrderBook: async () => ({
         bids: [[90049.9, 100]],
         asks: [[90050.1, 100]],
@@ -1874,6 +1875,7 @@ test('trailingTp fallbacks: survives amend failure on _UM_XPERP and falls back t
 
     let totalPnlUSD = 6.2; // already above 5% initial TP -> net 6.0%
     let closePosCalls = 0;
+    let posClosed = false;
 
     const rawBot = {
       algoId: '7766554433',
@@ -1914,11 +1916,14 @@ test('trailingTp fallbacks: survives amend failure on _UM_XPERP and falls back t
         spreadBps: 1.5,
       }),
       getNativeContractGridBots: async (mode) =>
-        mode === 'pending' ? [{ ...rawBot, totalPnl: String(totalPnlUSD) }] : [],
-      getNativeContractGridDetails: async () => ({ ...rawBot, totalPnl: String(totalPnlUSD) }),
-      getNativeContractGridPositions: async () => [
-        { pos: '0.1', avgPx: '3000', notionalUsd: '30', posSide: 'long' },
-      ],
+        mode === 'pending' && !posClosed ? [{ ...rawBot, totalPnl: String(totalPnlUSD) }] : [],
+      getNativeContractGridDetails: async () => ({
+        ...rawBot,
+        state: posClosed ? 'stopped' : 'running',
+        totalPnl: String(totalPnlUSD),
+      }),
+      getNativeContractGridPositions: async () =>
+        posClosed ? [] : [{ pos: '0.1', avgPx: '3000', notionalUsd: '30', posSide: 'long' }],
       getOrderBook: async () => ({
         bids: [[2999.9, 100]],
         asks: [[3000.1, 100]],
@@ -1933,6 +1938,7 @@ test('trailingTp fallbacks: survives amend failure on _UM_XPERP and falls back t
       },
       closeNativeContractGridPosition: async () => {
         closePosCalls += 1;
+        posClosed = true;
         return true;
       },
       getTakerFeeRate: () => 0.0005,
@@ -3093,9 +3099,10 @@ test('post-creation autoManagement & controlActiveBot: exact positions, auto-Tra
           ? [makeBotRaw()]
           : [],
       getNativeContractGridDetails: async () => makeBotRaw(),
-      getNativeContractGridPositions: async () => [
-        { pos: exactPos, avgPx: '800', notionalUsd: exactNotional, mgnRatio: '12.5', imr: '8', mmr: '0.8' },
-      ],
+      getNativeContractGridPositions: async () =>
+        botState === 'stopped'
+          ? []
+          : [{ pos: exactPos, avgPx: '800', notionalUsd: exactNotional, mgnRatio: '12.5', imr: '8', mmr: '0.8' }],
       getNativeContractGridSubOrders: async (_algoId, type) =>
         type === 'live' ? new Array(8).fill({ ordId: '1' }) : new Array(3).fill({ ordId: '2' }),
       getOrderBook: async () => {
@@ -4204,9 +4211,10 @@ test('Auto-Protecție TB5: fast-loop triggers Break-Even close and SL Adaptiv re
           ? [makeBotRaw()]
           : [],
       getNativeContractGridDetails: async () => makeBotRaw(),
-      getNativeContractGridPositions: async () => [
-        { pos: '0.5', avgPx: '800', notionalUsd: '40', mgnRatio: '12.5', imr: '8', mmr: '0.8' },
-      ],
+      getNativeContractGridPositions: async () =>
+        botState === 'stopped'
+          ? []
+          : [{ pos: '0.5', avgPx: '800', notionalUsd: '40', mgnRatio: '12.5', imr: '8', mmr: '0.8' }],
       getNativeContractGridSubOrders: async (_id, type) =>
         type === 'live' ? new Array(8).fill({ ordId: '1' }) : new Array(2).fill({ ordId: '2' }),
       getOrderBook: async () => ({
@@ -4349,9 +4357,10 @@ test('Auto-Protecție TB5: custom Break-Even thresholds (1.5% arm / 0.3% floor) 
         getNativeContractGridBots: async (mode) =>
           mode === 'pending' && botState === 'running' ? [makeRaw()] : [],
         getNativeContractGridDetails: async () => makeRaw(),
-        getNativeContractGridPositions: async () => [
-          { pos: '0.02', avgPx: '800', notionalUsd: '16', posSide: 'long' },
-        ],
+        getNativeContractGridPositions: async () =>
+          botState === 'stopped'
+            ? []
+            : [{ pos: '0.02', avgPx: '800', notionalUsd: '16', posSide: 'long' }],
         getOrderBook: async () => ({
           bids: [[799.95, 100]],
           asks: [[800.05, 100]],
@@ -4502,9 +4511,10 @@ test('Auto-Protecție TB5: progressive Profit-Lock matches linear ratchet formul
         getNativeContractGridBots: async (mode) =>
           mode === 'pending' && botState === 'running' ? [makeRaw()] : [],
         getNativeContractGridDetails: async () => makeRaw(),
-        getNativeContractGridPositions: async () => [
-          { pos: '0.02', avgPx: '800', notionalUsd: '16', posSide: 'long' },
-        ],
+        getNativeContractGridPositions: async () =>
+          botState === 'stopped'
+            ? []
+            : [{ pos: '0.02', avgPx: '800', notionalUsd: '16', posSide: 'long' }],
         getOrderBook: async () => ({
           bids: [[799.95, 100]],
           asks: [[800.05, 100]],
@@ -4764,9 +4774,10 @@ test('40. Accelerated Profit-Lock activates on adverse breakout + IPI>=55, reduc
         getNativeContractGridBots: async (mode) =>
           mode === 'pending' && botState === 'running' ? [makeRaw()] : [],
         getNativeContractGridDetails: async () => makeRaw(),
-        getNativeContractGridPositions: async () => [
-          { pos: '-1', avgPx: '800', notionalUsd: exactNotional, mgnRatio: '2.5', imr: '8', mmr: '2' },
-        ],
+        getNativeContractGridPositions: async () =>
+          botState === 'stopped'
+            ? []
+            : [{ pos: '-1', avgPx: '800', notionalUsd: exactNotional, mgnRatio: '2.5', imr: '8', mmr: '2' }],
       },
       {
         asset: 'ZEC',
@@ -5177,9 +5188,10 @@ test('43. Optimized Profit-Lock: calibrated defaults (3%/1%), min-pullback cap, 
         getNativeContractGridBots: async (mode) =>
           mode === 'pending' && botState === 'running' ? [makeRaw()] : [],
         getNativeContractGridDetails: async () => makeRaw(),
-        getNativeContractGridPositions: async () => [
-          { pos: '0.02', avgPx: '800', notionalUsd: '16', posSide: 'long' },
-        ],
+        getNativeContractGridPositions: async () =>
+          botState === 'stopped'
+            ? []
+            : [{ pos: '0.02', avgPx: '800', notionalUsd: '16', posSide: 'long' }],
         getOrderBook: async () => ({
           bids: [[799.95, 100]],
           asks: [[800.05, 100]],
@@ -7438,9 +7450,10 @@ test('stopping->stopped OKX limbo and TOP_MOVER >$0.25 coin rotation never wipe 
         if (id !== algoId) return null;
         return makeBtwRaw();
       },
-      getNativeContractGridPositions: async () => [
-        { pos: '12', avgPx: '0.36', notionalUsd: '43.2', mgnRatio: '15.5' },
-      ],
+      getNativeContractGridPositions: async () =>
+        botPhase === 'stopped_history'
+          ? []
+          : [{ pos: '12', avgPx: '0.36', notionalUsd: '43.2', mgnRatio: '15.5' }],
       getNativeContractGridSubOrders: async () => [{ ordId: '1' }],
       getOrderBook: async () => ({
         bids: [[0.3598, 500]],
@@ -7650,9 +7663,10 @@ test('TOP_MOVER discovers >$0.25 bots even when scanner never selected them, sur
         if (phase === 'transient_null_gap') return null;
         return makeRaw(false);
       },
-      getNativeContractGridPositions: async () => [
-        { pos: '10', avgPx: '0.36', notionalUsd: '36', mgnRatio: '12' },
-      ],
+      getNativeContractGridPositions: async () =>
+        phase === 'stopped_bare_history'
+          ? []
+          : [{ pos: '10', avgPx: '0.36', notionalUsd: '36', mgnRatio: '12' }],
       getNativeContractGridSubOrders: async () => [{ ordId: '1' }],
       getOrderBook: async () => ({
         bids: [[0.3598, 500]],
@@ -7846,6 +7860,1562 @@ test('OKX native TP take-profit close takes precedence over armed-only Break-Eve
       `expected OKX Take Profit label even with armed BE, got: ${closed!.closeReasonLabel}`
     );
     eq(closed!.postMortem?.exitType, 'TP', 'postMortem exitType is TP');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 57. Close confirmation: stopped + pos > 0 AND stopped + API error keep bot stopping / CLOSING, alert Telegram & confirm later
+// ---------------------------------------------------------------------------
+test('close confirmation: stopped + pos > 0 and stopped + API error return unconfirmed, keep CLOSING/stopping, alert Telegram (>=60s repeat), never re-send stop, and confirm on pos=0', async () => {
+  const dirPos = makeTempDir();
+  const dirErr = makeTempDir();
+  try {
+    // Part A: OKX details returns 'stopped' BUT positions returns 2.5 contracts (pos > 0)
+    {
+      const algoId = '8800112233445566001';
+      let okxState: 'running' | 'stopped' = 'running';
+      let posContracts = 2.5;
+      let totalPnlUSD = 5.5; // +5.50% -> arms Trailing TP (+5% / 1pp -> floor +4.50%)
+      const stopCalls: Array<{ algoId: string; stopType: string }> = [];
+      const posCallOpts: Array<{ throwOnError?: boolean; forceRefresh?: boolean } | undefined> = [];
+      const messages: string[] = [];
+
+      const makeRaw = () => ({
+        algoId,
+        instId: 'BTC-USD_UM_XPERP-310530',
+        direction: 'long',
+        state: okxState,
+        last: '90000',
+        minPx: '89000',
+        maxPx: '91000',
+        gridNum: '10',
+        lever: '5',
+        actualLever: '2.5',
+        investment: '100',
+        investmentCcy: 'USDC',
+        tpRatio: '0.20',
+        slRatio: '0.05',
+        totalPnl: String(totalPnlUSD),
+        gridProfit: String(totalPnlUSD),
+        floatProfit: '0',
+        fee: '0',
+        fundingFee: '0',
+        arbitrageNum: '8',
+        cTime: String(Date.now() - 3600_000),
+        uTime: String(Date.now()),
+      });
+
+      const okxPort: BtcReadOnlyOkxPort = {
+        hasCredentials: () => true,
+        isCredentialsPermanentlyFailed: () => false,
+        resolveLiveInstrumentId: async () => 'BTC-USD_UM_XPERP-310530',
+        getKlines: async () => [],
+        getTickerPrice: async () => 90000,
+        fetchMarketIntelligenceExtras: async () => ({
+          openInterestUSD: 50_000_000,
+          fundingRatePct: 0.01,
+          nextFundingRatePct: 0.01,
+          orderBookImbalance: 0,
+          orderBookDepthUSD: 500_000,
+          spreadBps: 1,
+        }),
+        getNativeContractGridBots: async (mode) => {
+          if (mode === 'pending') return okxState === 'running' ? [makeRaw()] : [];
+          return okxState === 'stopped' ? [makeRaw()] : [];
+        },
+        getNativeContractGridDetails: async () => makeRaw(),
+        getNativeContractGridPositions: async (_id, _isDemo, opts) => {
+          posCallOpts.push(opts);
+          return posContracts > 0
+            ? [{ pos: String(posContracts), avgPx: '90000', notionalUsd: String(posContracts * 90), posSide: 'long' }]
+            : [];
+        },
+        getOrderBook: async () => ({ bids: [[89999, 100]], asks: [[90001, 100]], ts: Date.now() }),
+      };
+
+      const monitor = new BtcXPerpSignalMonitor(okxPort, {
+        asset: 'BTC',
+        dataDir: dirPos,
+        postCloseVerifyDelayMs: 0,
+        telegramPort: {
+          isConfigured: () => true,
+          isNotificationsEnabled: () => true,
+          sendMessage: async (m) => {
+            messages.push(m);
+            return true;
+          },
+        },
+        trailingControlPort: {
+          amendNativeContractGrid: async () => true,
+          stopNativeContractGrid: async (p) => {
+            stopCalls.push({ algoId: p.algoId, stopType: p.stopType });
+            okxState = 'stopped';
+            return true;
+          },
+          closeNativeContractGridPosition: async () => true,
+          getTakerFeeRate: () => 0.0005,
+        },
+      });
+      monitor.updateConfig({
+        autoManagement: { ...DEFAULT_AUTO_MANAGEMENT_CONFIG, autoAttachTrailingTp: false, autoBreakEvenLock: false },
+      });
+
+      await monitor.syncMonitoredBots();
+      await monitor.configureBotTrailingTp({ algoId, enabled: true, initialTpPct: 5, pullbackPp: 1, reserveTpPct: 20 });
+
+      // Drop below floor while OKX details says stopped but positions still has 2.5 contracts!
+      totalPnlUSD = 4.2;
+      const sUnconf = await monitor.syncMonitoredBots();
+      eq(stopCalls.length, 1, 'sends stopNativeContractGrid once');
+      eq(stopCalls[0].stopType, '1', 'always sends stopType=1 to close position');
+      ok(
+        posCallOpts.some((o) => o?.throwOnError === true && o?.forceRefresh === true),
+        'close confirmation calls getNativeContractGridPositions with { throwOnError: true, forceRefresh: true }'
+      );
+      eq(sUnconf.activeBots[0]?.state, 'stopping', 'bot remains stopping when details=stopped but pos > 0');
+      eq(sUnconf.activeBots[0]?.trailingTp?.status, 'CLOSING', 'Trailing TP marks CLOSING instead of CLOSED while pos > 0');
+      eq(sUnconf.activeBots[0]?.closeTelemetry?.okxTerminalConfirmedAt, null, 'okxTerminalConfirmedAt remains null');
+      ok(Boolean((monitor as any).state.unconfirmedStopStates?.[algoId]), 'persists unconfirmedStopStates');
+      ok(
+        messages.some((m) => m.includes('OPRIRE NECONFIRMATĂ')),
+        'sends immediate Telegram alert for unconfirmed stop'
+      );
+
+      // Re-sync after >= 60s elapsed with pos still > 0 -> does NOT re-send stop, emits repeated critical alert
+      (monitor as any).state.unconfirmedStopStates[algoId].startedAt = Date.now() - 65_000;
+      const sStillPos = await monitor.syncMonitoredBots();
+      eq(stopCalls.length, 1, 'NEVER re-sends stop while awaiting confirmation');
+      eq(sStillPos.activeBots[0]?.state, 'stopping', 'still keeps bot stopping while pos > 0');
+      eq(sStillPos.activeBots[0]?.trailingTp?.status, 'CLOSING', 'Trailing TP remains CLOSING');
+      ok(
+        messages.some((m) => m.includes('ALERTĂ CRITICĂ OPRIRE NECONFIRMATĂ')),
+        'sends repeated critical Telegram alert once unconfirmed >= 60s'
+      );
+
+      // Now OKX closes the residual position -> pos becomes 0 -> next sync confirms closure!
+      posContracts = 0;
+      const sConfirmed = await monitor.syncMonitoredBots();
+      eq(sConfirmed.activeBots.length, 0, 'confirmed bot leaves activeBots');
+      eq((monitor as any).state.unconfirmedStopStates?.[algoId], undefined, 'clears unconfirmedStopStates');
+      eq((monitor as any).state.botTrailingTpStates?.[algoId]?.status, 'CLOSED', 'promotes Trailing TP from CLOSING to CLOSED on pos=0');
+      ok(sConfirmed.newlyClosedBots.some((b) => b.algoId === algoId), 'moves confirmed closed bot into newlyClosedBots');
+    }
+
+    // Part B: OKX details returns 'stopped' + getNativeContractGridPositions throws API error AFTER stop (null = unknown, NEVER 0)
+    {
+      const algoId = '8800112233445566002';
+      let okxState: 'running' | 'stopped' = 'running';
+      let posShouldError = false;
+      const stopCalls: string[] = [];
+      const messages: string[] = [];
+
+      const makeRaw = () => ({
+        algoId,
+        instId: 'ETH-USD_UM_XPERP-310530',
+        direction: 'long',
+        state: okxState,
+        last: '3000',
+        minPx: '2900',
+        maxPx: '3100',
+        gridNum: '10',
+        lever: '5',
+        actualLever: '2.5',
+        investment: '100',
+        investmentCcy: 'USDC',
+        tpRatio: '0.20',
+        slRatio: '0.05',
+        totalPnl: '5.0',
+        gridProfit: '5.0',
+        floatProfit: '0',
+        fee: '0',
+        fundingFee: '0',
+        arbitrageNum: '4',
+        cTime: String(Date.now() - 3600_000),
+        uTime: String(Date.now()),
+      });
+
+      const monitor = new BtcXPerpSignalMonitor(
+        {
+          hasCredentials: () => true,
+          isCredentialsPermanentlyFailed: () => false,
+          resolveLiveInstrumentId: async () => 'ETH-USD_UM_XPERP-310530',
+          getKlines: async () => [],
+          getTickerPrice: async () => 3000,
+          fetchMarketIntelligenceExtras: async () => ({
+            openInterestUSD: 50_000_000,
+            fundingRatePct: 0.01,
+            nextFundingRatePct: 0.01,
+            orderBookImbalance: 0,
+            orderBookDepthUSD: 500_000,
+            spreadBps: 1,
+          }),
+          getNativeContractGridBots: async (mode) =>
+            mode === 'pending'
+              ? okxState === 'running'
+                ? [makeRaw()]
+                : []
+              : okxState === 'stopped'
+              ? [makeRaw()]
+              : [],
+          getNativeContractGridDetails: async () => makeRaw(),
+          getNativeContractGridPositions: async (_id, _isDemo, opts) => {
+            if (posShouldError && opts?.throwOnError) {
+              throw new Error('OKX 50004 positions timeout');
+            }
+            return [{ pos: '0.1', avgPx: '3000', notionalUsd: '300', posSide: 'long' }];
+          },
+          getOrderBook: async () => ({ bids: [[2999.9, 100]], asks: [[3000.1, 100]], ts: Date.now() }),
+        },
+        {
+          asset: 'ETH',
+          dataDir: dirErr,
+          postCloseVerifyDelayMs: 0,
+          telegramPort: {
+            isConfigured: () => true,
+            isNotificationsEnabled: () => true,
+            sendMessage: async (m) => {
+              messages.push(m);
+              return true;
+            },
+          },
+          trailingControlPort: {
+            amendNativeContractGrid: async () => true,
+            stopNativeContractGrid: async (p) => {
+              stopCalls.push(p.algoId);
+              okxState = 'stopped';
+              posShouldError = true; // Post-close verification positions read fails!
+              return true;
+            },
+            closeNativeContractGridPosition: async () => true,
+            getTakerFeeRate: () => 0.0005,
+          },
+        }
+      );
+
+      await monitor.syncMonitoredBots();
+      await monitor.configureBotTrailingTp({ algoId, enabled: true, initialTpPct: 5, pullbackPp: 1, reserveTpPct: 20 });
+      const liveBot = monitor.getFullStatus().activeBots[0];
+      const directRes = await (monitor as any).executeProtectedNativeClose({
+        bot: liveBot,
+        closeSource: 'MANUAL_STOP',
+        sourceLabel: 'Oprire manuală test',
+        stopType: '1',
+      });
+      eq(directRes.ok, true, 'executeProtectedNativeClose returns ok=true when stop accepted');
+      eq(directRes.unconfirmed, true, 'returns unconfirmed=true when details=stopped but positions API throws error');
+      eq(directRes.auditRecord?.okxTerminalPositionContracts, null, 'records position as null (unknown), NEVER 0 on API error');
+      eq(monitor.getFullStatus().activeBots[0]?.state, 'stopping', 'bot stays stopping until positions API confirms 0');
+      eq((monitor as any).state.botTrailingTpStates?.[algoId]?.status, 'CLOSING', 'Trailing TP stays CLOSING on positions API error');
+      ok(messages.some((m) => m.includes('NECUNOSCUTĂ')), 'alerts Telegram that residual position is unknown');
+
+      // Recover positions API with 0 positions -> confirms closure on sync
+      const recoverPort = (monitor as any).okxPort as BtcReadOnlyOkxPort;
+      recoverPort.getNativeContractGridPositions = async () => [];
+      const sDone = await monitor.syncMonitoredBots();
+      eq(stopCalls.length, 1, 'never re-sends stop during recovery');
+      eq(sDone.activeBots.length, 0, 'confirms closure once positions API recovers with []');
+    }
+
+    // Part C: OKX returns 'no_close_position' + pos > 0 even after close-position attempts, then app restarts
+    const dirNoClose = makeTempDir();
+    try {
+      const algoId = '8800112233445566099';
+      let okxState: 'running' | 'no_close_position' | 'stopped' = 'running';
+      let posContracts = 1.5;
+      let closePosCalls = 0;
+      const messages: string[] = [];
+
+      const makeRaw = () => ({
+        algoId,
+        instId: 'BTC-USD_UM_XPERP-310530',
+        direction: 'long',
+        state: okxState,
+        last: '90000',
+        minPx: '89000',
+        maxPx: '91000',
+        gridNum: '10',
+        lever: '5',
+        actualLever: '2.5',
+        investment: '100',
+        investmentCcy: 'USDC',
+        tpRatio: '0.20',
+        slRatio: '0.05',
+        totalPnl: '2.0',
+        gridProfit: '2.0',
+        floatProfit: '0',
+        fee: '0',
+        fundingFee: '0',
+        arbitrageNum: '4',
+        cTime: String(Date.now() - 3600_000),
+        uTime: String(Date.now()),
+      });
+
+      const makePort = (): BtcReadOnlyOkxPort => ({
+        hasCredentials: () => true,
+        isCredentialsPermanentlyFailed: () => false,
+        resolveLiveInstrumentId: async () => 'BTC-USD_UM_XPERP-310530',
+        getKlines: async () => [],
+        getTickerPrice: async () => 90000,
+        fetchMarketIntelligenceExtras: async () => ({
+          openInterestUSD: 50_000_000,
+          fundingRatePct: 0.01,
+          nextFundingRatePct: 0.01,
+          orderBookImbalance: 0,
+          orderBookDepthUSD: 500_000,
+          spreadBps: 1,
+        }),
+        getNativeContractGridBots: async (mode) =>
+          mode === 'pending'
+            ? okxState === 'running'
+              ? [makeRaw()]
+              : []
+            : okxState !== 'running'
+            ? [makeRaw()]
+            : [],
+        getNativeContractGridDetails: async () => makeRaw(),
+        getNativeContractGridPositions: async () =>
+          posContracts > 0
+            ? [{ pos: String(posContracts), avgPx: '90000', notionalUsd: String(posContracts * 90), posSide: 'long' }]
+            : [],
+        getOrderBook: async () => ({ bids: [[89999, 100]], asks: [[90001, 100]], ts: Date.now() }),
+      });
+
+      const monitor1 = new BtcXPerpSignalMonitor(makePort(), {
+        asset: 'BTC',
+        dataDir: dirNoClose,
+        postCloseVerifyDelayMs: 0,
+        telegramPort: {
+          isConfigured: () => true,
+          isNotificationsEnabled: () => true,
+          sendMessage: async (m) => {
+            messages.push(m);
+            return true;
+          },
+        },
+        trailingControlPort: {
+          amendNativeContractGrid: async () => true,
+          stopNativeContractGrid: async () => {
+            okxState = 'no_close_position';
+            return true;
+          },
+          closeNativeContractGridPosition: async () => {
+            closePosCalls++;
+            return false;
+          },
+          getTakerFeeRate: () => 0.0005,
+        },
+      });
+
+      await monitor1.syncMonitoredBots();
+      await monitor1.configureBotTrailingTp({ algoId, enabled: true, initialTpPct: 5, pullbackPp: 1, reserveTpPct: 20 });
+      const resNoClose = await (monitor1 as any).executeProtectedNativeClose({
+        bot: monitor1.getFullStatus().activeBots[0],
+        closeSource: 'MANUAL_STOP',
+        sourceLabel: 'Oprire manuală test',
+        stopType: '1',
+      });
+      eq(resNoClose.ok, true, 'close call returns ok=true');
+      eq(resNoClose.unconfirmed, true, 'no_close_position with pos > 0 stays unconfirmed');
+      eq(closePosCalls, 3, 'tries closeNativeContractGridPosition during 3 post-close checks');
+      ok(
+        messages.some((m) => m.includes('închide manual din OKX')),
+        'unconfirmed no_close_position alert explicitly says închide manual din OKX'
+      );
+
+      // Simulate restart: load state in a fresh monitor2 instance and verify verification + critical alert resume
+      const messagesAfterRestart: string[] = [];
+      const monitor2 = new BtcXPerpSignalMonitor(makePort(), {
+        asset: 'BTC',
+        dataDir: dirNoClose,
+        postCloseVerifyDelayMs: 0,
+        telegramPort: {
+          isConfigured: () => true,
+          isNotificationsEnabled: () => true,
+          sendMessage: async (m) => {
+            messagesAfterRestart.push(m);
+            return true;
+          },
+        },
+      });
+      ok(Boolean((monitor2 as any).state.unconfirmedStopStates?.[algoId]), 'unconfirmedStopStates persisted on disk across restart');
+      eq((monitor2 as any).state.botTrailingTpStates?.[algoId]?.status, 'CLOSING', 'Trailing TP restored as CLOSING across restart');
+      (monitor2 as any).state.unconfirmedStopStates[algoId].startedAt = Date.now() - 65_000;
+      const syncAfterRestart = await monitor2.syncMonitoredBots();
+      eq(syncAfterRestart.activeBots[0]?.state, 'stopping', 'resumes stopping verification after restart');
+      ok(
+        messagesAfterRestart.some((m) => m.includes('ALERTĂ CRITICĂ OPRIRE NECONFIRMATĂ') && m.includes('închide manual din OKX')),
+        'resumes critical alert with închide manual din OKX after restart'
+      );
+    } finally {
+      fs.rmSync(dirNoClose, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(dirPos, { recursive: true, force: true });
+    fs.rmSync(dirErr, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 58. Telemetry throwOnError: API position error sets positionsErrored=true & unknown inventory (never 0)
+// ---------------------------------------------------------------------------
+test('telemetry & manual-stop evaluation pass throwOnError=true on getNativeContractGridPositions so API errors never masquerade as 0 inventory', async () => {
+  const dir = makeTempDir();
+  try {
+    let throwPos = false;
+    const observedOpts: Array<{ throwOnError?: boolean; forceRefresh?: boolean } | undefined> = [];
+    const raw = {
+      algoId: '8800112233445566003',
+      instId: 'ZEC-USD_UM_XPERP-310530',
+      direction: 'long',
+      state: 'running',
+      last: '800',
+      minPx: '760',
+      maxPx: '840',
+      gridNum: '20',
+      lever: '5',
+      actualLever: '2.5',
+      investment: '40',
+      investmentCcy: 'USDC',
+      liqPx: '500',
+      tpRatio: '0.15',
+      slRatio: '0.05',
+      totalPnl: '-0.2',
+      gridProfit: '0.2',
+      floatProfit: '-0.4',
+      fee: '0',
+      fundingFee: '0',
+      arbitrageNum: '3',
+      cTime: String(Date.now() - 3600_000),
+      uTime: String(Date.now()),
+    };
+
+    const monitor = new BtcXPerpSignalMonitor(
+      {
+        hasCredentials: () => true,
+        isCredentialsPermanentlyFailed: () => false,
+        resolveLiveInstrumentId: async () => 'ZEC-USD_UM_XPERP-310530',
+        getKlines: async () => [],
+        getTickerPrice: async () => 800,
+        fetchMarketIntelligenceExtras: async () => ({
+          openInterestUSD: 10_000_000,
+          fundingRatePct: 0.01,
+          nextFundingRatePct: 0.01,
+          orderBookImbalance: 0,
+          orderBookDepthUSD: 300_000,
+          spreadBps: 2,
+        }),
+        getNativeContractGridBots: async (mode) => (mode === 'pending' ? [raw] : []),
+        getNativeContractGridDetails: async () => raw,
+        getNativeContractGridPositions: async (_id, _isDemo, opts) => {
+          observedOpts.push(opts);
+          if (throwPos && opts?.throwOnError) {
+            throw new Error('OKX network failure');
+          }
+          return [{ pos: '0.5', avgPx: '800', notionalUsd: '40', posSide: 'long' }];
+        },
+        getNativeContractGridSubOrders: async () => [{ ordId: '1' }],
+        getOrderBook: async () => ({ bids: [[799.9, 100]], asks: [[800.1, 100]], ts: Date.now() }),
+      },
+      { asset: 'ZEC', dataDir: dir }
+    );
+
+    // 1. Healthy sync populates exactPosContracts=0.5
+    const sOk = await monitor.syncMonitoredBots();
+    eq(sOk.activeBots[0].exactPosContracts, 0.5, 'healthy sync populates exactPosContracts');
+    ok(observedOpts.some((o) => o?.throwOnError === true), 'enrichBotExactOkxPositionsAndOrders passes throwOnError=true');
+
+    // 2. Positions API errors -> stale exactPosContracts MUST clear to undefined & positionsErrored=true (NOT 0!)
+    throwPos = true;
+    const sErr = await monitor.syncMonitoredBots();
+    const bErr = sErr.activeBots[0];
+    eq(bErr.rawTelemetryPresence?.positionsErrored, true, 'sets rawTelemetryPresence.positionsErrored=true on API throw');
+    eq(bErr.exactPosContracts, undefined, 'clears exactPosContracts to undefined on positions error (never 0)');
+    eq(bErr.exactNotionalUSD, undefined, 'clears exactNotionalUSD to undefined on positions error');
+    ok(
+      bErr.inventoryAdvisory?.estimationMode !== 'EXACT_OKX_POSITIONS',
+      'IA-ASG leaves EXACT_OKX_POSITIONS when positions API errors'
+    );
+
+    const prevRes = await monitor.previewManualStop({ algoId: '8800112233445566003', stopType: '1' });
+    eq(prevRes.evaluation?.dataStatus, 'DATA_UNAVAILABLE', 'evaluateManualStopForBot returns DATA_UNAVAILABLE when positions API errors (never 0)');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 59. Trailing TP & BE 3-error retry: 10s/60s cooldown, persisted counter (ARMED never resets), ERROR keeps protection alive
+// ---------------------------------------------------------------------------
+test('close retry & 3-error protection: persists consecutiveCloseErrors (ARMED never resets), enforces 10s/60s cooldown, alerts at 3 errors without abandoning, and resets on close', async () => {
+  const dirTrail = makeTempDir();
+  const dirBe = makeTempDir();
+  try {
+    // Part A: Trailing TP 3 rejections -> ERROR + Telegram alert + 60s retry + peak still tracked + resets on success
+    {
+      const algoId = '8800112233445566004';
+      let botState: 'running' | 'stopped' = 'running';
+      let totalPnlUSD = 5.6; // arms at +5.0% (floor +4.40%)
+      let stopShouldFail = true;
+      let stopAttempts = 0;
+      const messages: string[] = [];
+
+      const makeRaw = () => ({
+        algoId,
+        instId: 'BTC-USD_UM_XPERP-310530',
+        direction: 'long',
+        state: botState,
+        last: '90000',
+        minPx: '89000',
+        maxPx: '91000',
+        gridNum: '10',
+        lever: '5',
+        actualLever: '2.5',
+        investment: '100',
+        investmentCcy: 'USDC',
+        tpRatio: '0.20',
+        slRatio: '0.05',
+        totalPnl: String(totalPnlUSD),
+        gridProfit: String(totalPnlUSD),
+        floatProfit: '0',
+        fee: '0',
+        fundingFee: '0',
+        arbitrageNum: '5',
+        cTime: String(Date.now() - 3600_000),
+        uTime: String(Date.now()),
+      });
+
+      const okxPort: BtcReadOnlyOkxPort = {
+        hasCredentials: () => true,
+        isCredentialsPermanentlyFailed: () => false,
+        resolveLiveInstrumentId: async () => 'BTC-USD_UM_XPERP-310530',
+        getKlines: async () => [],
+        getTickerPrice: async () => 90000,
+        fetchMarketIntelligenceExtras: async () => ({
+          openInterestUSD: 50_000_000,
+          fundingRatePct: 0.01,
+          nextFundingRatePct: 0.01,
+          orderBookImbalance: 0,
+          orderBookDepthUSD: 500_000,
+          spreadBps: 1,
+        }),
+        getNativeContractGridBots: async (mode) =>
+          mode === 'pending'
+            ? botState === 'running'
+              ? [makeRaw()]
+              : []
+            : botState === 'stopped'
+            ? [makeRaw()]
+            : [],
+        getNativeContractGridDetails: async () => makeRaw(),
+        getNativeContractGridPositions: async () =>
+          botState === 'stopped' ? [] : [{ pos: '0.1', avgPx: '90000', notionalUsd: '90', posSide: 'long' }],
+        getOrderBook: async () => ({ bids: [[89999, 100]], asks: [[90001, 100]], ts: Date.now() }),
+      };
+
+      const controlPort: XPerpTrailingControlPort = {
+        amendNativeContractGrid: async () => true,
+        stopNativeContractGrid: async () => {
+          stopAttempts++;
+          if (stopShouldFail) {
+            throw new Error('OKX 50011 rate limit');
+          }
+          botState = 'stopped';
+          return true;
+        },
+        closeNativeContractGridPosition: async () => !stopShouldFail,
+        getTakerFeeRate: () => 0.0005,
+      };
+
+      const tgPort: BtcTelegramPort = {
+        isConfigured: () => true,
+        isNotificationsEnabled: () => true,
+        sendMessage: async (m) => {
+          messages.push(m);
+          return true;
+        },
+      };
+
+      const monitor = new BtcXPerpSignalMonitor(okxPort, {
+        asset: 'BTC',
+        dataDir: dirTrail,
+        postCloseVerifyDelayMs: 0,
+        telegramPort: tgPort,
+        trailingControlPort: controlPort,
+      });
+      monitor.updateConfig({
+        autoManagement: {
+          ...DEFAULT_AUTO_MANAGEMENT_CONFIG,
+          autoAttachTrailingTp: false,
+          autoBreakEvenLock: false,
+          executionToleranceMaxWaitMs: 0,
+        },
+      });
+
+      await monitor.syncMonitoredBots();
+      await monitor.configureBotTrailingTp({ algoId, enabled: true, initialTpPct: 5, pullbackPp: 1, reserveTpPct: 20 });
+
+      // Failure #1
+      totalPnlUSD = 4.2;
+      await monitor.syncMonitoredBots();
+      eq(stopAttempts, 1, 'attempt #1 executed');
+      eq((monitor as any).state.botTrailingTpStates[algoId].consecutiveErrors, 1, 'records consecutiveErrors=1');
+      eq((monitor as any).state.botTrailingTpStates[algoId].status, 'ARMED', 'stays ARMED after 1st error');
+
+      // Immediate retry within 10s cooldown -> skipped, even while ARMED evaluation runs!
+      await monitor.syncMonitoredBots();
+      eq(stopAttempts, 1, '10s cooldown blocks immediate retry after failure #1');
+      eq((monitor as any).state.botTrailingTpStates[algoId].consecutiveErrors, 1, 'ARMED evaluation does NOT reset consecutiveErrors');
+
+      // Price climbs temporarily above floor (still ARMED) -> MUST NOT reset consecutiveErrors!
+      totalPnlUSD = 5.0;
+      await monitor.syncMonitoredBots();
+      eq((monitor as any).state.botTrailingTpStates[algoId].consecutiveErrors, 1, 'climbing while ARMED preserves consecutiveErrors=1');
+
+      // Persist across restart before failure #2
+      const reloaded = new BtcXPerpSignalMonitor(okxPort, {
+        asset: 'BTC',
+        dataDir: dirTrail,
+        postCloseVerifyDelayMs: 0,
+        telegramPort: tgPort,
+        trailingControlPort: controlPort,
+      });
+      eq((reloaded as any).state.botTrailingTpStates[algoId].consecutiveErrors, 1, 'consecutiveErrors survives restart');
+
+      // Expire 10s cooldown -> Failure #2
+      (reloaded as any).state.botTrailingTpStates[algoId].lastActionAt = Date.now() - 12_000;
+      (reloaded as any).state.botExecutionWaitStates[algoId].nextRetryAt = Date.now() - 1000;
+      (reloaded as any).state.botExecutionWaitStates[algoId].lastCloseAttemptAt = Date.now() - 12_000;
+      totalPnlUSD = 4.2;
+      await reloaded.syncMonitoredBots();
+      eq(stopAttempts, 2, 'attempt #2 executes after 10s cooldown');
+      eq((reloaded as any).state.botTrailingTpStates[algoId].consecutiveErrors, 2, 'consecutiveErrors=2');
+
+      // Expire 10s cooldown -> Failure #3 -> status ERROR + Telegram alert + 60s retry (NOT abandoned!)
+      (reloaded as any).state.botTrailingTpStates[algoId].lastActionAt = Date.now() - 12_000;
+      (reloaded as any).state.botExecutionWaitStates[algoId].nextRetryAt = Date.now() - 1000;
+      (reloaded as any).state.botExecutionWaitStates[algoId].lastCloseAttemptAt = Date.now() - 12_000;
+      await reloaded.syncMonitoredBots();
+      eq(stopAttempts, 3, 'attempt #3 executes');
+      eq((reloaded as any).state.botTrailingTpStates[algoId].consecutiveErrors, 3, 'consecutiveErrors=3');
+      eq((reloaded as any).state.botTrailingTpStates[algoId].status, 'ERROR', 'marks status ERROR on 3rd failure');
+      ok(
+        messages.some((m) => m.includes('EROARE TRAILING TP') && m.includes('60s')),
+        'sends critical Telegram alert mentioning 60s retry'
+      );
+
+      // Within 60s cooldown -> does NOT retry even at 20s
+      (reloaded as any).state.botTrailingTpStates[algoId].lastActionAt = Date.now() - 20_000;
+      (reloaded as any).state.botExecutionWaitStates[algoId].nextRetryAt = Date.now() + 40_000;
+      totalPnlUSD = 6.2; // verify ERROR state still updates peak/floor if price recovers & climbs!
+      await reloaded.syncMonitoredBots();
+      eq(stopAttempts, 3, '60s cooldown suppresses retry at 20s');
+      ok((reloaded as any).state.botTrailingTpStates[algoId].peakPnlPct >= 6.0, 'protection stays active in ERROR (updates peak/floor)');
+
+      // After 60s cooldown -> retries and succeeds -> marks CLOSED and resets consecutiveErrors=0!
+      stopShouldFail = false;
+      totalPnlUSD = 4.0;
+      (reloaded as any).state.botTrailingTpStates[algoId].lastActionAt = Date.now() - 61_000;
+      (reloaded as any).state.botExecutionWaitStates[algoId].nextRetryAt = Date.now() - 1000;
+      (reloaded as any).state.botExecutionWaitStates[algoId].lastCloseAttemptAt = Date.now() - 61_000;
+      const sRecovered = await reloaded.syncMonitoredBots();
+      eq(stopAttempts, 4, 'retries automatically after 60s while in ERROR');
+      eq((reloaded as any).state.botTrailingTpStates[algoId]?.status, 'CLOSED', 'marks CLOSED once 60s retry confirms closure');
+      eq((reloaded as any).state.botTrailingTpStates[algoId]?.consecutiveErrors, 0, 'resets consecutiveErrors ONLY on confirmed close');
+      eq(sRecovered.activeBots[0]?.state, 'stopping', 'bot transitions to stopping on close sync');
+      const sFinal = await reloaded.syncMonitoredBots();
+      eq(sFinal.activeBots.length, 0, 'closed bot removed cleanly from activeBots after close confirmation');
+    }
+
+    // Part B: Break-Even 3 rejections -> never disarms BE, alerts at 3 errors, 60s retry succeeds & resets counter
+    {
+      const algoId = '8800112233445566005';
+      let botState: 'running' | 'stopped' = 'running';
+      let totalPnlUSD = 3.5; // > 2.5% arms BE (floor 1.0%)
+      let stopFail = true;
+      let stopAttempts = 0;
+      const messages: string[] = [];
+
+      const makeRaw = () => ({
+        algoId,
+        instId: 'ETH-USD_UM_XPERP-310530',
+        direction: 'long',
+        state: botState,
+        last: '3000',
+        minPx: '2900',
+        maxPx: '3100',
+        gridNum: '10',
+        lever: '5',
+        actualLever: '2.5',
+        investment: '100',
+        investmentCcy: 'USDC',
+        tpRatio: '0.20',
+        slRatio: '0.05',
+        totalPnl: String(totalPnlUSD),
+        gridProfit: String(totalPnlUSD),
+        floatProfit: '0',
+        fee: '0',
+        fundingFee: '0',
+        arbitrageNum: '5',
+        cTime: String(Date.now() - 3600_000),
+        uTime: String(Date.now()),
+      });
+
+      const monitor = new BtcXPerpSignalMonitor(
+        {
+          hasCredentials: () => true,
+          isCredentialsPermanentlyFailed: () => false,
+          resolveLiveInstrumentId: async () => 'ETH-USD_UM_XPERP-310530',
+          getKlines: async () => [],
+          getTickerPrice: async () => 3000,
+          fetchMarketIntelligenceExtras: async () => ({
+            openInterestUSD: 50_000_000,
+            fundingRatePct: 0.01,
+            nextFundingRatePct: 0.01,
+            orderBookImbalance: 0,
+            orderBookDepthUSD: 500_000,
+            spreadBps: 1,
+          }),
+          getNativeContractGridBots: async (mode) =>
+            mode === 'pending' && botState === 'running' ? [makeRaw()] : [],
+          getNativeContractGridDetails: async () => makeRaw(),
+          getNativeContractGridPositions: async () =>
+            botState === 'stopped' ? [] : [{ pos: '0.1', avgPx: '3000', notionalUsd: '30', posSide: 'long' }],
+          getOrderBook: async () => ({ bids: [[2999.9, 100]], asks: [[3000.1, 100]], ts: Date.now() }),
+        },
+        {
+          asset: 'ETH',
+          dataDir: dirBe,
+          postCloseVerifyDelayMs: 0,
+          telegramPort: {
+            isConfigured: () => true,
+            isNotificationsEnabled: () => true,
+            sendMessage: async (m) => {
+              messages.push(m);
+              return true;
+            },
+          },
+          trailingControlPort: {
+            amendNativeContractGrid: async () => true,
+            stopNativeContractGrid: async () => {
+              stopAttempts++;
+              if (stopFail) throw new Error('OKX 50001 busy');
+              botState = 'stopped';
+              return true;
+            },
+            closeNativeContractGridPosition: async () => !stopFail,
+            getTakerFeeRate: () => 0.0005,
+          },
+        }
+      );
+
+      monitor.updateConfig({
+        autoManagement: {
+          ...DEFAULT_AUTO_MANAGEMENT_CONFIG,
+          autoAttachTrailingTp: false,
+          autoBreakEvenLock: true,
+          enableProgressiveProfitLock: false,
+          breakEvenActivatePct: 2.5,
+          breakEvenFloorPct: 1.0,
+          profitLockConfirmations: 1,
+          executionToleranceMaxWaitMs: 0,
+        },
+      });
+
+      await monitor.syncMonitoredBots(); // Arms BE
+      totalPnlUSD = 0.5; // Triggers BE close
+      await monitor.syncMonitoredBots(); // Fail 1
+      eq(stopAttempts, 1, 'BE fail #1 recorded');
+      eq((monitor as any).state.botAutoProtectStates[algoId].breakEvenArmed, true, 'BE stays armed after close fail #1');
+      eq((monitor as any).state.botAutoProtectStates[algoId].consecutiveCloseErrors, 1, 'BE consecutiveCloseErrors=1');
+
+      // 10s cooldown check
+      await monitor.syncMonitoredBots();
+      eq(stopAttempts, 1, 'BE 10s cooldown skips immediate retry');
+
+      // Fail 2 & Fail 3
+      for (const expectedAttempts of [2, 3]) {
+        (monitor as any).state.botExecutionWaitStates[algoId].nextRetryAt = Date.now() - 1000;
+        (monitor as any).state.botExecutionWaitStates[algoId].lastCloseAttemptAt = Date.now() - 12_000;
+        (monitor as any).state.botAutoProtectStates[algoId].lastCloseAttemptAt = Date.now() - 12_000;
+        await monitor.syncMonitoredBots();
+        eq(stopAttempts, expectedAttempts, `BE attempt #${expectedAttempts} executed`);
+      }
+
+      eq((monitor as any).state.botAutoProtectStates[algoId].consecutiveCloseErrors, 3, 'BE persists consecutiveCloseErrors=3');
+      eq((monitor as any).state.botAutoProtectStates[algoId].breakEvenArmed, true, 'BE NEVER abandons protection after 3 errors');
+      ok(
+        messages.some((m) => m.includes('EROARE CRITICĂ BREAK_EVEN')),
+        'BE sends critical Telegram alert after 3 failures'
+      );
+
+      // Recover after 60s
+      stopFail = false;
+      (monitor as any).state.botExecutionWaitStates[algoId].nextRetryAt = Date.now() - 1000;
+      (monitor as any).state.botExecutionWaitStates[algoId].lastCloseAttemptAt = Date.now() - 61_000;
+      (monitor as any).state.botAutoProtectStates[algoId].lastCloseAttemptAt = Date.now() - 61_000;
+      await monitor.syncMonitoredBots();
+      eq(stopAttempts, 4, 'BE retries after 60s and executes close');
+      eq((monitor as any).state.botAutoProtectStates[algoId].consecutiveCloseErrors, 0, 'BE resets consecutiveCloseErrors on confirmed success');
+    }
+  } finally {
+    fs.rmSync(dirTrail, { recursive: true, force: true });
+    fs.rmSync(dirBe, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 60. Concurrency lock (non-reentrant per algoId) + fast timer interval recreation
+// ---------------------------------------------------------------------------
+test('per-algoId lock prevents double close/double margin-add on concurrent sync + fastCheck, queues manual stop safely, and recreates trailingFastTimer on interval change', async () => {
+  const dir = makeTempDir();
+  let monitorRef: BtcXPerpSignalMonitor | null = null;
+  try {
+    const algoId = '8800112233445566006';
+    let botState: 'running' | 'stopped' = 'running';
+    let totalPnlUSD = 5.5;
+    let liqPx = '745'; // < 12% dist -> triggers Liq Guard add_margin ONCE
+    let investment = '20';
+    let stopCalls = 0;
+    let marginCalls = 0;
+    let detailsDelayMs = 0;
+
+    const makeRaw = () => ({
+      algoId,
+      instId: 'ZEC-USD_UM_XPERP-310530',
+      direction: 'long',
+      state: botState,
+      last: '800',
+      minPx: '760',
+      maxPx: '840',
+      gridNum: '20',
+      lever: '10',
+      actualLever: '4.8',
+      investment,
+      investmentCcy: 'USDC',
+      liqPx,
+      tpRatio: '0.25',
+      slRatio: '0.05',
+      totalPnl: String(totalPnlUSD),
+      gridProfit: String(totalPnlUSD),
+      floatProfit: '0',
+      fee: '0',
+      fundingFee: '0',
+      arbitrageNum: '5',
+      cTime: String(Date.now() - 3600_000),
+      uTime: String(Date.now()),
+    });
+
+    const monitor = new BtcXPerpSignalMonitor(
+      {
+        hasCredentials: () => true,
+        isCredentialsPermanentlyFailed: () => false,
+        resolveLiveInstrumentId: async () => 'ZEC-USD_UM_XPERP-310530',
+        getKlines: async () => [],
+        getTickerPrice: async () => 800,
+        fetchMarketIntelligenceExtras: async () => ({
+          openInterestUSD: 15_000_000,
+          fundingRatePct: 0.01,
+          nextFundingRatePct: 0.01,
+          orderBookImbalance: 0,
+          orderBookDepthUSD: 300_000,
+          spreadBps: 2,
+        }),
+        getNativeContractGridBots: async (mode) =>
+          mode === 'pending' && botState === 'running' ? [makeRaw()] : [],
+        getNativeContractGridDetails: async () => {
+          if (detailsDelayMs > 0) await new Promise((r) => setTimeout(r, detailsDelayMs));
+          return makeRaw();
+        },
+        getNativeContractGridPositions: async () =>
+          botState === 'stopped' ? [] : [{ pos: '0.5', avgPx: '800', notionalUsd: '96', mgnRatio: '12', imr: '8', mmr: '0.8' }],
+        getNativeContractGridSubOrders: async () => [{ ordId: '1' }],
+        getOrderBook: async () => ({ bids: [[799.9, 100]], asks: [[800.1, 100]], ts: Date.now() }),
+      },
+      {
+        asset: 'ZEC',
+        dataDir: dir,
+        postCloseVerifyDelayMs: 0,
+        trailingControlPort: {
+          amendNativeContractGrid: async () => true,
+          stopNativeContractGrid: async () => {
+            stopCalls++;
+            await new Promise((r) => setTimeout(r, 35));
+            botState = 'stopped';
+            return true;
+          },
+          closeNativeContractGridPosition: async () => true,
+          computeNativeContractGridMarginBalance: async () => ({ ok: true, maxAmt: 50 }),
+          adjustNativeContractGridMarginBalance: async (p) => {
+            marginCalls++;
+            await new Promise((r) => setTimeout(r, 35));
+            investment = String(Number(investment) + p.amt);
+            return { ok: true, code: '0' };
+          },
+          getTakerFeeRate: () => 0.0005,
+        },
+      }
+    );
+    monitorRef = monitor;
+
+    monitor.updateConfig({
+      autoManagement: {
+        ...DEFAULT_AUTO_MANAGEMENT_CONFIG,
+        autoAttachTrailingTp: false,
+        autoBreakEvenLock: false,
+        enableProgressiveProfitLock: false,
+        breakEvenActivatePct: 3.0,
+        breakEvenFloorPct: 1.0,
+        profitLockConfirmations: 1,
+        autoTightenSlOnRisk: false,
+        autoExitOnCriticalIpi: false,
+        autoAddMarginOnLiqRisk: true,
+        liqGuardMinDistPct: 12,
+        autoMarginAddStepUSD: 10,
+        maxAutoMarginAddTotalUSD: 25,
+      },
+    });
+
+    // 1. Timer interval recreation: 6s (WAITING near TP) <-> 3s (ARMED)
+    (monitor as any).isStarted = true;
+    liqPx = '435.3';
+    totalPnlUSD = 1.8; // 9.0% gross (~8.5% net >= 75% of 10% initialTp) -> WAITING -> 6s fast timer
+    await monitor.syncMonitoredBots();
+    await monitor.configureBotTrailingTp({ algoId, enabled: true, initialTpPct: 10, pullbackPp: 1, reserveTpPct: 25 });
+    const timer6s = (monitor as any).trailingFastTimer;
+    ok(Boolean(timer6s), 'creates trailingFastTimer while WAITING >= 75%');
+    eq((monitor as any).trailingFastTimerIntervalMs, 6_000, 'uses 6000ms timer interval when WAITING');
+
+    totalPnlUSD = 2.4; // +12% -> ARMED -> MUST recreate timer at 3000ms!
+    await monitor.syncMonitoredBots();
+    const timer3s = (monitor as any).trailingFastTimer;
+    eq((monitor as any).trailingFastTimerIntervalMs, 3_000, 'switches desiredMs to 3000ms when ARMED');
+    ok(timer3s && timer3s !== timer6s, 'clears & recreates trailingFastTimer handle when interval changes 6s -> 3s');
+
+    // Switch back to WAITING -> recreates at 6000ms
+    await monitor.configureBotTrailingTp({ algoId, enabled: false });
+    totalPnlUSD = 1.8;
+    await monitor.syncMonitoredBots();
+    await monitor.configureBotTrailingTp({ algoId, enabled: true, initialTpPct: 10, pullbackPp: 1, reserveTpPct: 25 });
+    const timerBack6s = (monitor as any).trailingFastTimer;
+    eq((monitor as any).trailingFastTimerIntervalMs, 6_000, 'switches desiredMs back to 6000ms');
+    ok(timerBack6s && timerBack6s !== timer3s, 'recreates trailingFastTimer handle when interval changes 3s -> 6s');
+
+    // 2A. Concurrent syncMonitoredBots + runTrailingFastCheck with low liq distance -> EXACTLY 1 margin-add (never 2)
+    monitor.updateConfig({
+      autoManagement: {
+        ...monitor.getFullStatus().config.autoManagement!,
+        autoBreakEvenLock: true,
+      },
+    });
+    await monitor.configureBotTrailingTp({ algoId, enabled: false });
+    (monitor as any).state.botAutoProtectStates[algoId] = {
+      algoId,
+      breakEvenArmed: true,
+      breakEvenPeakPct: 5.0,
+      breakEvenFloorPct: 1.0,
+      adaptiveSlTightened: false,
+      criticalIpiConfirmations: 0,
+      totalAddedMarginUSD: 0,
+    };
+    totalPnlUSD = 1.0; // +5.0% above 1.0% floor -> reaches Section 4 margin-add concurrently
+    liqPx = '745';
+    detailsDelayMs = 20;
+    await Promise.all([
+      monitor.syncMonitoredBots(),
+      (monitor as any).runTrailingFastCheck(),
+    ]);
+    eq(marginCalls, 1, 'concurrent syncMonitoredBots + runTrailingFastCheck adds margin ONLY ONCE');
+    eq(stopCalls, 0, 'no close yet while above BE floor');
+
+    // 2B. Concurrent syncMonitoredBots + runTrailingFastCheck when below BE floor -> EXACTLY 1 close!
+    totalPnlUSD = 0.1; // +0.33% <= +1.0% floor -> BOTH sync and fastCheck try to close!
+    await Promise.all([
+      monitor.syncMonitoredBots(),
+      (monitor as any).runTrailingFastCheck(),
+    ]);
+    eq(stopCalls, 1, 'concurrent syncMonitoredBots + runTrailingFastCheck executes ONLY 1 close');
+    eq(marginCalls, 1, 'still only 1 total margin add');
+
+    // 3. Manual stop awaits in-flight fastCheck lock instead of being dropped/ignored
+    botState = 'running';
+    totalPnlUSD = 1.0; // +5% above 1% floor so fastCheck only inspects & yields lock without closing
+    liqPx = '435.3'; // safe liq distance -> no margin add
+    detailsDelayMs = 40;
+    await monitor.syncMonitoredBots();
+    const fastCheckInFlight = (monitor as any).runTrailingFastCheck();
+    await new Promise((r) => setTimeout(r, 5)); // let fastCheck acquire lock first
+    const manualStopRes = await monitor.controlActiveBot({ algoId, action: 'stop', stopType: '1' });
+    await fastCheckInFlight;
+    eq(manualStopRes.success, true, 'manual controlActiveBot stop waits for bot lock and succeeds (never ignored)');
+    eq(stopCalls, 2, 'manual stop executes cleanly after waiting for lock');
+  } finally {
+    monitorRef?.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 61. isPosZero: missing getNativeContractGridPositions -> unknown (false) for stopType='1', allowed for stopType='2'
+// ---------------------------------------------------------------------------
+test('isPosZero treats missing getNativeContractGridPositions as unknown (false) for stopType=1 while allowing stopType=2', async () => {
+  const dir1 = makeTempDir();
+  const dir2 = makeTempDir();
+  try {
+    // Case A: stopType='1' WITHOUT getNativeContractGridPositions on okxPort -> unconfirmed even if OKX state is stopped
+    {
+      const algoId = '9900112233445566001';
+      let botState: 'running' | 'stopped' = 'running';
+      const messages: string[] = [];
+
+      const makeRaw = () => ({
+        algoId,
+        instId: 'ETH-USD_UM_XPERP-310530',
+        direction: 'long',
+        state: botState,
+        last: '3000',
+        minPx: '2800',
+        maxPx: '3200',
+        gridNum: '20',
+        lever: '10',
+        actualLever: '3',
+        investment: '50',
+        investmentCcy: 'USDC',
+        tpRatio: '0.20',
+        slRatio: '0.05',
+        totalPnl: '2.5',
+        gridProfit: '2.5',
+        floatProfit: '0',
+        fee: '0',
+        fundingFee: '0',
+        arbitrageNum: '3',
+        cTime: String(Date.now() - 3600_000),
+        uTime: String(Date.now()),
+      });
+
+      const monitor = new BtcXPerpSignalMonitor(
+        {
+          hasCredentials: () => true,
+          isCredentialsPermanentlyFailed: () => false,
+          resolveLiveInstrumentId: async () => 'ETH-USD_UM_XPERP-310530',
+          getKlines: async () => [],
+          getTickerPrice: async () => 3000,
+          fetchMarketIntelligenceExtras: async () => ({
+            openInterestUSD: 50_000_000,
+            fundingRatePct: 0.01,
+            nextFundingRatePct: 0.01,
+            orderBookImbalance: 0,
+            orderBookDepthUSD: 500_000,
+            spreadBps: 1,
+          }),
+          getNativeContractGridBots: async (mode) =>
+            mode === 'pending' && botState === 'running' ? [makeRaw()] : [],
+          getNativeContractGridDetails: async () => makeRaw(),
+          // Explicitly omit getNativeContractGridPositions
+          getOrderBook: async () => ({ bids: [[2999.9, 100]], asks: [[3000.1, 100]], ts: Date.now() }),
+        },
+        {
+          asset: 'ETH',
+          dataDir: dir1,
+          postCloseVerifyDelayMs: 0,
+          telegramPort: {
+            isConfigured: () => true,
+            isNotificationsEnabled: () => true,
+            sendMessage: async (m) => {
+              messages.push(m);
+              return true;
+            },
+          },
+          trailingControlPort: {
+            amendNativeContractGrid: async () => true,
+            stopNativeContractGrid: async () => {
+              botState = 'stopped';
+              return true;
+            },
+            closeNativeContractGridPosition: async () => true,
+            getTakerFeeRate: () => 0.0005,
+          },
+        }
+      );
+
+      await monitor.syncMonitoredBots();
+      await monitor.configureBotTrailingTp({ algoId, enabled: true, initialTpPct: 10, pullbackPp: 1, reserveTpPct: 25 });
+      const stopRes = await monitor.controlActiveBot({
+        algoId,
+        action: 'stop',
+        stopType: '1',
+        forceStop: true,
+      });
+      eq(stopRes.success, true, 'manual stopType=1 request accepted');
+      ok(
+        Boolean((monitor as any).state.unconfirmedStopStates?.[algoId]),
+        'stopType=1 without getNativeContractGridPositions remains unconfirmed even when details.state=stopped'
+      );
+      eq(
+        (monitor as any).state.botTrailingTpStates?.[algoId]?.status,
+        'CLOSING',
+        'Trailing TP remains CLOSING when positions port is missing for stopType=1'
+      );
+      ok(
+        messages.some((m) => m.includes('închide manual din OKX') && m.includes('NECUNOSCUTĂ')),
+        'stopType=1 alert includes manual close hint and unknown position'
+      );
+
+      // Subsequent sync (bot disappeared from pending, details.state='stopped', positions port still missing) MUST keep it stopping
+      await monitor.syncMonitoredBots();
+      ok(
+        Boolean((monitor as any).state.unconfirmedStopStates?.[algoId]),
+        'syncMonitoredBots keeps stopType=1 unconfirmed when positions port is missing'
+      );
+      eq(monitor.getFullStatus().activeBots[0]?.state, 'stopping', 'bot retained in stopping state');
+    }
+
+    // Case B: stopType='2' WITHOUT getNativeContractGridPositions -> confirms cleanly when details.state='stopped'
+    {
+      const algoId = '9900112233445566002';
+      let botState: 'running' | 'stopped' = 'running';
+      const messages: string[] = [];
+
+      const makeRaw = () => ({
+        algoId,
+        instId: 'ETH-USD_UM_XPERP-310530',
+        direction: 'long',
+        state: botState,
+        last: '3000',
+        minPx: '2800',
+        maxPx: '3200',
+        gridNum: '20',
+        lever: '10',
+        actualLever: '3',
+        investment: '50',
+        investmentCcy: 'USDC',
+        tpRatio: '0.20',
+        slRatio: '0.05',
+        totalPnl: '2.5',
+        gridProfit: '2.5',
+        floatProfit: '0',
+        fee: '0',
+        fundingFee: '0',
+        arbitrageNum: '3',
+        cTime: String(Date.now() - 3600_000),
+        uTime: String(Date.now()),
+      });
+
+      const monitor = new BtcXPerpSignalMonitor(
+        {
+          hasCredentials: () => true,
+          isCredentialsPermanentlyFailed: () => false,
+          resolveLiveInstrumentId: async () => 'ETH-USD_UM_XPERP-310530',
+          getKlines: async () => [],
+          getTickerPrice: async () => 3000,
+          fetchMarketIntelligenceExtras: async () => ({
+            openInterestUSD: 50_000_000,
+            fundingRatePct: 0.01,
+            nextFundingRatePct: 0.01,
+            orderBookImbalance: 0,
+            orderBookDepthUSD: 500_000,
+            spreadBps: 1,
+          }),
+          getNativeContractGridBots: async (mode) =>
+            mode === 'pending' && botState === 'running' ? [makeRaw()] : [],
+          getNativeContractGridDetails: async () => makeRaw(),
+          getOrderBook: async () => ({ bids: [[2999.9, 100]], asks: [[3000.1, 100]], ts: Date.now() }),
+        },
+        {
+          asset: 'ETH',
+          dataDir: dir2,
+          postCloseVerifyDelayMs: 0,
+          telegramPort: {
+            isConfigured: () => true,
+            isNotificationsEnabled: () => true,
+            sendMessage: async (m) => {
+              messages.push(m);
+              return true;
+            },
+          },
+          trailingControlPort: {
+            amendNativeContractGrid: async () => true,
+            stopNativeContractGrid: async () => {
+              botState = 'stopped';
+              return true;
+            },
+            closeNativeContractGridPosition: async () => true,
+            getTakerFeeRate: () => 0.0005,
+          },
+        }
+      );
+
+      await monitor.syncMonitoredBots();
+      await monitor.configureBotTrailingTp({ algoId, enabled: true, initialTpPct: 10, pullbackPp: 1, reserveTpPct: 25 });
+      const stopRes = await monitor.controlActiveBot({
+        algoId,
+        action: 'stop',
+        stopType: '2',
+        forceStop: true,
+      });
+      eq(stopRes.success, true, 'manual stopType=2 request accepted');
+      ok(
+        !(monitor as any).state.unconfirmedStopStates?.[algoId],
+        'stopType=2 without getNativeContractGridPositions confirms cleanly when details.state=stopped'
+      );
+      ok(
+        Number((monitor as any).state.botCloseTelemetryByAlgoId?.[algoId]?.okxTerminalConfirmedAt) > 0,
+        'stopType=2 records okxTerminalConfirmedAt cleanly'
+      );
+      eq(monitor.getFullStatus().activeBots.length, 0, 'confirmed stopType=2 removes bot from activeBots');
+      ok(
+        monitor.getFullStatus().recentClosedBots.some((b) => b.algoId === algoId),
+        'confirmed stopType=2 archives bot into recentClosedBots'
+      );
+      ok(
+        !messages.some((m) => m.includes('închide manual din OKX')),
+        'stopType=2 never emits manual close hint'
+      );
+    }
+  } finally {
+    fs.rmSync(dir1, { recursive: true, force: true });
+    fs.rmSync(dir2, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 62. manualCloseHint across all 3 alerts regardless of OKX state
+// ---------------------------------------------------------------------------
+test('manualCloseHint appears across immediate close, >60s pending sync, and >60s candidateClosedIds alerts whenever stopType=1 and pos>0 or unknown regardless of OKX state', async () => {
+  const dir = makeTempDir();
+  try {
+    const algoId = '9900112233445566003';
+    let botState: 'running' | 'stopping' | 'stopped' = 'running';
+    let inPending = true;
+    let mockPosRows: any[] | 'ERROR' = [{ pos: '0.25', posSide: 'long' }];
+    const messages: string[] = [];
+
+    const makeRaw = () => ({
+      algoId,
+      instId: 'ETH-USD_UM_XPERP-310530',
+      direction: 'long',
+      state: botState,
+      last: '3000',
+      minPx: '2800',
+      maxPx: '3200',
+      gridNum: '20',
+      lever: '10',
+      actualLever: '3',
+      investment: '50',
+      investmentCcy: 'USDC',
+      tpRatio: '0.20',
+      slRatio: '0.05',
+      totalPnl: '2.5',
+      gridProfit: '2.5',
+      floatProfit: '0',
+      fee: '0',
+      fundingFee: '0',
+      arbitrageNum: '3',
+      cTime: String(Date.now() - 3600_000),
+      uTime: String(Date.now()),
+    });
+
+    const monitor = new BtcXPerpSignalMonitor(
+      {
+        hasCredentials: () => true,
+        isCredentialsPermanentlyFailed: () => false,
+        resolveLiveInstrumentId: async () => 'ETH-USD_UM_XPERP-310530',
+        getKlines: async () => [],
+        getTickerPrice: async () => 3000,
+        fetchMarketIntelligenceExtras: async () => ({
+          openInterestUSD: 50_000_000,
+          fundingRatePct: 0.01,
+          nextFundingRatePct: 0.01,
+          orderBookImbalance: 0,
+          orderBookDepthUSD: 500_000,
+          spreadBps: 1,
+        }),
+        getNativeContractGridBots: async (mode) =>
+          mode === 'pending' && inPending ? [makeRaw()] : [],
+        getNativeContractGridDetails: async () => makeRaw(),
+        getNativeContractGridPositions: async () => {
+          if (mockPosRows === 'ERROR') throw new Error('OKX pos error');
+          return mockPosRows;
+        },
+        getOrderBook: async () => ({ bids: [[2999.9, 100]], asks: [[3000.1, 100]], ts: Date.now() }),
+      },
+      {
+        asset: 'ETH',
+        dataDir: dir,
+        postCloseVerifyDelayMs: 0,
+        telegramPort: {
+          isConfigured: () => true,
+          isNotificationsEnabled: () => true,
+          sendMessage: async (m) => {
+            messages.push(m);
+            return true;
+          },
+        },
+        trailingControlPort: {
+          amendNativeContractGrid: async () => true,
+          stopNativeContractGrid: async () => {
+            botState = 'stopped';
+            return true;
+          },
+          closeNativeContractGridPosition: async () => true,
+          getTakerFeeRate: () => 0.0005,
+        },
+      }
+    );
+
+    await monitor.syncMonitoredBots();
+
+    // Alert #1: executeProtectedNativeClose immediate alert when state='stopped' (not no_close_position) and pos > 0
+    await monitor.controlActiveBot({
+      algoId,
+      action: 'stop',
+      stopType: '1',
+      forceStop: true,
+    });
+    ok(
+      messages.some((m) => m.includes('OPRIRE NECONFIRMATĂ PE OKX') && m.includes('închide manual din OKX')),
+      'Alert #1 emits manualCloseHint when state=stopped and pos > 0'
+    );
+
+    // Alert #2: >60s pending-list sync alert when state='stopping' and pos='ERROR' (null/unknown)
+    messages.length = 0;
+    botState = 'stopping';
+    inPending = true;
+    mockPosRows = 'ERROR';
+    (monitor as any).state.unconfirmedStopStates[algoId].startedAt = Date.now() - 65_000;
+    (monitor as any).state.unconfirmedStopStates[algoId].lastCriticalAlertAt = undefined;
+    await monitor.syncMonitoredBots();
+    ok(
+      messages.some((m) => m.includes('ALERTĂ CRITICĂ OPRIRE NECONFIRMATĂ') && m.includes('Stare OKX: stopping') && m.includes('închide manual din OKX')),
+      'Alert #2 (pending loop) emits manualCloseHint when state=stopping and pos=unknown'
+    );
+
+    // Alert #2 negative check: if state='stopping' and pos=0, still unconfirmed (not terminal) but NO manualCloseHint
+    messages.length = 0;
+    mockPosRows = [];
+    (monitor as any).state.unconfirmedStopStates[algoId].lastCriticalAlertAt = Date.now() - 65_000;
+    await monitor.syncMonitoredBots();
+    const zeroPosStoppingAlert = messages.find((m) => m.includes('ALERTĂ CRITICĂ OPRIRE NECONFIRMATĂ'));
+    ok(Boolean(zeroPosStoppingAlert), 'sends critical alert when stopping persists >60s with pos=0');
+    ok(
+      !zeroPosStoppingAlert!.includes('închide manual din OKX'),
+      'omits manualCloseHint when pos=0 cleanly'
+    );
+
+    // Alert #3: >60s candidateClosedIds (retainStoppingUnconfirmed) when state='stopped' and pos > 0
+    messages.length = 0;
+    botState = 'stopped';
+    inPending = false;
+    mockPosRows = [{ pos: '0.25', posSide: 'long' }];
+    (monitor as any).state.unconfirmedStopStates[algoId].lastCriticalAlertAt = Date.now() - 65_000;
+    await monitor.syncMonitoredBots();
+    ok(
+      messages.some((m) => m.includes('ALERTĂ CRITICĂ OPRIRE NECONFIRMATĂ') && m.includes('Stare OKX: stopped') && m.includes('închide manual din OKX')),
+      'Alert #3 (candidateClosedIds loop) emits manualCloseHint when state=stopped and pos > 0'
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 63. Stuck 'stopping' manual recovery ("Am verificat în OKX, poziția e 0") + NO timeout auto-confirm
+// ---------------------------------------------------------------------------
+test('confirm_position_zero requires explicit confirmation, never auto-confirms on timeout, closes audit trail & persists across restart and stale OKX cache', async () => {
+  const dir = makeTempDir();
+  try {
+    const algoId = '9900112233445566004';
+    let botState: 'running' | 'stopping' | 'stopped' = 'running';
+    let posMode: 'throw' | 'open' | 'empty' = 'throw';
+    const messages: string[] = [];
+    const auditEvents: Array<{ type: string; msg: string; payload: any }> = [];
+
+    const makeRaw = () => ({
+      algoId,
+      instId: 'ZEC-USD_UM_XPERP-310530',
+      direction: 'neutral',
+      state: botState,
+      last: '800',
+      minPx: '760',
+      maxPx: '840',
+      gridNum: '20',
+      lever: '10',
+      actualLever: '3',
+      investment: '40',
+      investmentCcy: 'USDC',
+      tpRatio: '0.20',
+      slRatio: '0.05',
+      totalPnl: '1.2',
+      gridProfit: '1.2',
+      floatProfit: '0',
+      fee: '-0.02',
+      fundingFee: '0.01',
+      arbitrageNum: '4',
+      cTime: String(Date.now() - 3600_000),
+      uTime: String(Date.now()),
+    });
+
+    const createMonitor = () =>
+      new BtcXPerpSignalMonitor(
+        {
+          hasCredentials: () => true,
+          isCredentialsPermanentlyFailed: () => false,
+          resolveLiveInstrumentId: async () => 'ZEC-USD_UM_XPERP-310530',
+          getKlines: async () => [],
+          getTickerPrice: async () => 800,
+          fetchMarketIntelligenceExtras: async () => ({
+            openInterestUSD: 15_000_000,
+            fundingRatePct: 0.01,
+            nextFundingRatePct: 0.01,
+            orderBookImbalance: 0,
+            orderBookDepthUSD: 300_000,
+            spreadBps: 2,
+          }),
+          getNativeContractGridBots: async (mode) =>
+            mode === 'pending' && botState !== 'stopped' ? [makeRaw()] : [],
+          getNativeContractGridDetails: async () => makeRaw(),
+          getNativeContractGridPositions: async () => {
+            if (posMode === 'throw') throw new Error('OKX 50011 API timeout');
+            if (posMode === 'open') return [{ pos: '0.5', posSide: 'long' }];
+            return [];
+          },
+          getOrderBook: async () => ({ bids: [[799.9, 100]], asks: [[800.1, 100]], ts: Date.now() }),
+        },
+        {
+          asset: 'ZEC',
+          dataDir: dir,
+          postCloseVerifyDelayMs: 0,
+          telegramPort: {
+            isConfigured: () => true,
+            isNotificationsEnabled: () => true,
+            sendMessage: async (m) => {
+              messages.push(m);
+              return true;
+            },
+          },
+          trailingControlPort: {
+            amendNativeContractGrid: async () => true,
+            stopNativeContractGrid: async () => {
+              botState = 'stopping';
+              return true;
+            },
+            closeNativeContractGridPosition: async () => true,
+            getTakerFeeRate: () => 0.0005,
+          },
+          onAuditEvent: (type, msg, payload) => {
+            auditEvents.push({ type, msg, payload });
+          },
+        }
+      );
+
+    const monitor = createMonitor();
+    await monitor.syncMonitoredBots();
+    await monitor.configureBotTrailingTp({ algoId, enabled: true, initialTpPct: 10, pullbackPp: 1, reserveTpPct: 25 });
+
+    // Trigger stop -> OKX stays 'stopping' + positions keeps throwing -> unconfirmed
+    const stopRes = await monitor.controlActiveBot({
+      algoId,
+      action: 'stop',
+      stopType: '1',
+      forceStop: true,
+    });
+    eq(stopRes.success, true, 'stop request enters unconfirmed stopping state');
+
+    // Simulate 3 hours stuck in 'stopping' with repeated sync errors -> MUST NEVER auto-confirm!
+    (monitor as any).state.unconfirmedStopStates[algoId].startedAt = Date.now() - 3 * 3600_000;
+    await monitor.syncMonitoredBots();
+    ok(
+      Boolean((monitor as any).state.unconfirmedStopStates?.[algoId]),
+      'NEVER auto-confirms after 3h timeout while OKX positions still fail'
+    );
+    eq(monitor.getFullStatus().activeBots[0]?.state, 'stopping', 'bot remains stopping after long timeout');
+    eq((monitor as any).state.botTrailingTpStates?.[algoId]?.status, 'CLOSING', 'Trailing TP remains CLOSING');
+
+    // Calling confirm_position_zero WITHOUT confirmOperatorCheckedZero=true MUST reject
+    const unconfirmedReject = await monitor.controlActiveBot({
+      algoId,
+      action: 'confirm_position_zero',
+    });
+    eq(unconfirmedReject.success, false, 'confirm_position_zero rejected without explicit operator checkbox confirmation');
+    ok(
+      Boolean((monitor as any).state.unconfirmedStopStates?.[algoId]),
+      'unconfirmedStopStates unchanged after rejected confirmation'
+    );
+
+    // If OKX still reports bot as RUNNING, confirm_position_zero MUST REFUSE even with checkbox=true
+    botState = 'running';
+    const runningReject = await monitor.controlActiveBot({
+      algoId,
+      action: 'confirm_position_zero',
+      confirmOperatorCheckedZero: true,
+    });
+    eq(runningReject.success, false, 'confirm_position_zero refuses when OKX reports bot RUNNING');
+    ok(
+      String(runningReject.error || '').includes('RUNNING'),
+      'refusal message explains OKX still reports RUNNING'
+    );
+    eq(monitor.getFullStatus().activeBots.length, 1, 'running bot remains supervised');
+
+    // If OKX reports bot stopping/stopped BUT residual position > 0, confirm_position_zero MUST REFUSE
+    botState = 'stopping';
+    posMode = 'open';
+    const openPosReject = await monitor.controlActiveBot({
+      algoId,
+      action: 'confirm_position_zero',
+      confirmOperatorCheckedZero: true,
+    });
+    eq(openPosReject.success, false, 'confirm_position_zero refuses when OKX reports position > 0');
+    ok(
+      String(openPosReject.error || '').includes('poziție deschisă'),
+      'refusal message explains OKX still reports open position'
+    );
+    eq(
+      (monitor as any).state.unconfirmedStopStates?.[algoId]?.lastPositionContracts,
+      0.5,
+      'updates lastPositionContracts from live OKX reading on refusal'
+    );
+    eq(monitor.getFullStatus().activeBots.length, 1, 'bot with open position remains supervised');
+
+    // Restore OKX 'stopping' + positions API error -> operator confirm_position_zero WITH checkbox=true succeeds & writes full audit
+    posMode = 'throw';
+    const confirmRes = await monitor.controlActiveBot({
+      algoId,
+      action: 'confirm_position_zero',
+      confirmOperatorCheckedZero: true,
+    });
+    eq(confirmRes.success, true, 'confirm_position_zero succeeds with explicit operator confirmation');
+    ok(!(monitor as any).state.unconfirmedStopStates?.[algoId], 'clears unconfirmedStopStates');
+    eq((monitor as any).state.botTrailingTpStates?.[algoId]?.status, 'CLOSED', 'promotes Trailing TP CLOSING -> CLOSED');
+    eq(monitor.getFullStatus().activeBots.length, 0, 'removes bot from activeBots');
+    ok(
+      monitor.getFullStatus().recentClosedBots.some((b) => b.algoId === algoId),
+      'archives closed bot in recentClosedBots'
+    );
+    const savedAudit = (monitor as any).state.botCloseTelemetryByAlgoId?.[algoId];
+    eq(savedAudit?.manualPositionZeroConfirmed, true, 'records manualPositionZeroConfirmed in audit telemetry');
+    ok(Number(savedAudit?.manualPositionZeroConfirmedAt) > 0, 'records manualPositionZeroConfirmedAt timestamp');
+    eq(savedAudit?.okxTerminalPositionContracts, 0, 'sets okxTerminalPositionContracts=0');
+    ok(Number(savedAudit?.okxTerminalConfirmedAt) > 0, 'sets okxTerminalConfirmedAt');
+    ok(
+      auditEvents.some((e) => e.type === 'GRID_RISK_TRIGGERED' && e.payload?.manualPositionZeroConfirmed === true),
+      'emits GRID_RISK_TRIGGERED audit event'
+    );
+    ok(
+      messages.some((m) => m.includes('CONFIRMARE MANUALĂ POZIȚIE 0') && m.includes(algoId)),
+      'sends Telegram audit notification for manual confirmation'
+    );
+
+    // Restart persistence + stale OKX 'stopping' lag MUST NOT resurrect the manually released bot
+    const reloaded = createMonitor();
+    eq(reloaded.getFullStatus().activeBots.length, 0, 'persisted activeBots empty after restart');
+    eq(
+      (reloaded as any).state.botCloseTelemetryByAlgoId?.[algoId]?.manualPositionZeroConfirmed,
+      true,
+      'manualPositionZeroConfirmed survives restart'
+    );
+    await reloaded.syncMonitoredBots(); // OKX pending/details still lagging as 'stopping', positions still throwing
+    eq(reloaded.getFullStatus().activeBots.length, 0, 'stale OKX stopping lag never resurrects manually confirmed bot');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

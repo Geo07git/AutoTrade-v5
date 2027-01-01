@@ -2548,10 +2548,15 @@ async function startServer() {
         });
       }
       const action = String(body.action || '').trim();
-      if (action !== 'amend_tp_sl' && action !== 'add_margin' && action !== 'stop') {
+      if (
+        action !== 'amend_tp_sl' &&
+        action !== 'add_margin' &&
+        action !== 'stop' &&
+        action !== 'confirm_position_zero'
+      ) {
         return res.status(400).json({
           success: false,
-          error: 'Acțiune invalidă (permis: amend_tp_sl, add_margin, stop).',
+          error: 'Acțiune invalidă (permis: amend_tp_sl, add_margin, stop, confirm_position_zero).',
         });
       }
       const slFromRisk =
@@ -2570,6 +2575,7 @@ async function startServer() {
         addMarginUSD: body.addMarginUSD !== undefined ? Number(body.addMarginUSD) : undefined,
         stopType: body.stopType === '2' ? '2' : '1',
         forceStop: body.forceStop === true,
+        confirmOperatorCheckedZero: body.confirmOperatorCheckedZero === true,
       });
       const appStatus = tradeBot.getStatus();
       const payload = {

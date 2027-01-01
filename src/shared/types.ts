@@ -2425,9 +2425,23 @@ export interface BtcMonitoredBot {
   monitoringTelemetry?: XPerpBotMonitoringTelemetry;
   closeTelemetry?: XPerpCloseAuditRecord;
   executionToleranceWait?: XPerpPendingExecutionExitState;
+  unconfirmedStop?: XPerpUnconfirmedStopState;
   cTime: number;
   uTime: number;
   confirmedClosedAt?: number;
+}
+
+export interface XPerpUnconfirmedStopState {
+  algoId: string;
+  instId: string;
+  stopType: '1' | '2';
+  closeSource: XPerpCloseSource;
+  sourceLabel: string;
+  startedAt: number;
+  lastCheckedAt: number;
+  lastCriticalAlertAt?: number;
+  lastTerminalState?: string | null;
+  lastPositionContracts?: number | null;
 }
 
 export interface XPerpBotAutoProtectionState {
@@ -2447,6 +2461,9 @@ export interface XPerpBotAutoProtectionState {
   lastAutoAction?: string;
   lastAutoActionAt?: number;
   lastError?: string;
+  consecutiveCloseErrors?: number;
+  lastCloseAttemptAt?: number;
+  lastCriticalCloseAlertAt?: number;
 }
 
 export interface XPerpAutoManagementConfig {
@@ -2598,6 +2615,8 @@ export interface XPerpCloseAuditRecord {
   okxTerminalState?: string | null;
   okxTerminalPositionContracts?: number | null;
   okxTerminalConfirmedAt?: number | null;
+  manualPositionZeroConfirmed?: boolean;
+  manualPositionZeroConfirmedAt?: number | null;
 }
 
 export type XPerpExecutionToleranceOutcome =
@@ -2626,6 +2645,11 @@ export interface XPerpPendingExecutionExitState {
   lastReevaluatedPnlUSD: number | null;
   reevaluationsCount: number;
   status: 'WAITING';
+  consecutiveCloseErrors?: number;
+  lastCloseAttemptAt?: number;
+  lastCloseError?: string;
+  nextRetryAt?: number;
+  criticalAlertSentAt?: number;
 }
 
 export type XPerpInventoryAction =

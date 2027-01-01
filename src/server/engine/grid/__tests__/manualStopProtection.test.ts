@@ -465,9 +465,10 @@ test('BtcXPerpSignalMonitor: blocks unsafe STOP with 0 OKX mutations, supports F
       getNativeContractGridBots: async (mode) =>
         mode === 'pending' ? (botState === 'running' ? [makeRaw('4159407545976899100')] : []) : [],
       getNativeContractGridDetails: async (id) => makeRaw(id),
-      getNativeContractGridPositions: async () => [
-        { pos: '2', avgPx: '100', notionalUsd: '200', mgnRatio: '15', imr: '10', mmr: '1' },
-      ],
+      getNativeContractGridPositions: async () =>
+        botState === 'stopped'
+          ? []
+          : [{ pos: '2', avgPx: '100', notionalUsd: '200', mgnRatio: '15', imr: '10', mmr: '1' }],
       getNativeContractGridSubOrders: async () => [],
       getOrderBook: async () => ({
         bids: [
@@ -733,9 +734,10 @@ test('Break-Even evaluates real Bid/Ask + close fee cost before display trigger 
       getNativeContractGridBots: async (mode) =>
         mode === 'pending' && botState === 'running' ? [makeRaw()] : [],
       getNativeContractGridDetails: async () => makeRaw(),
-      getNativeContractGridPositions: async () => [
-        { pos: '1', avgPx: '99.282', notionalUsd: '100', posSide: 'long' },
-      ],
+      getNativeContractGridPositions: async () =>
+        botState === 'stopped'
+          ? []
+          : [{ pos: '1', avgPx: '99.282', notionalUsd: '100', posSide: 'long' }],
       getOrderBook: async () => ({
         bids: [[bidPx, bidQty]],
         asks: [[100.05, 50]],
@@ -877,9 +879,10 @@ test('Trailing TP blocks unsafe thin-book close (stays ARMED) and reconciles saf
             ? [makeRaw()]
             : [],
         getNativeContractGridDetails: async () => makeRaw(),
-        getNativeContractGridPositions: async () => [
-          { pos: '1', avgPx: '98.222', notionalUsd: '100', posSide: 'long' },
-        ],
+        getNativeContractGridPositions: async () =>
+          botState === 'stopped'
+            ? []
+            : [{ pos: '1', avgPx: '98.222', notionalUsd: '100', posSide: 'long' }],
         getOrderBook: async () => ({
           bids: [[bidPx, bidQty]],
           asks: [[100.05, 50]],
@@ -1360,9 +1363,10 @@ test('Trailing TP & Close Guard succeed when OKX grid details omit last/markPx (
         getNativeContractGridBots: async (mode) =>
           mode === 'pending' ? (botState === 'running' ? [makeRawWithoutLast()] : []) : [],
         getNativeContractGridDetails: async () => makeRawWithoutLast(),
-        getNativeContractGridPositions: async () => [
-          { pos: '0.2', avgPx: '100', notionalUsd: '20', posSide: 'long' },
-        ],
+        getNativeContractGridPositions: async () =>
+          botState === 'stopped'
+            ? []
+            : [{ pos: '0.2', avgPx: '100', notionalUsd: '20', posSide: 'long' }],
         getOrderBook: async () => ({
           bids: [[99.95, 50]],
           asks: [[100.05, 50]],
@@ -1538,10 +1542,13 @@ test('OKX totalPnl fee-dedup, EXTREME+RPI slippage cushion, multi-row hedge pos,
         getNativeContractGridBots: async (mode) =>
           mode === 'pending' ? (botState === 'running' ? [makeNeutralRaw()] : []) : [],
         getNativeContractGridDetails: async () => makeNeutralRaw(),
-        getNativeContractGridPositions: async () => [
-          { pos: '0', avgPx: '0', notionalUsd: '0', posSide: 'long' },
-          { pos: '39', avgPx: '0.93', notionalUsd: '37.13', posSide: 'short' },
-        ],
+        getNativeContractGridPositions: async () =>
+          botState === 'stopped'
+            ? []
+            : [
+                { pos: '0', avgPx: '0', notionalUsd: '0', posSide: 'long' },
+                { pos: '39', avgPx: '0.93', notionalUsd: '37.13', posSide: 'short' },
+              ],
         getOrderBook: async () => ({
           bids: [[0.9519, 50]],
           asks: [[askPx, 50]],
@@ -1730,10 +1737,13 @@ test('Bot #4214539138495918080: Break-Even closes at +0.80% (<= +1.00%), actualE
               ? [makeRaw()]
               : [],
           getNativeContractGridDetails: async () => makeRaw(),
-          getNativeContractGridPositions: async () => [
-            { pos: '0', avgPx: '0', notionalUsd: '0', posSide: 'long' },
-            { pos: '23.9', avgPx: '0.941', notionalUsd: '22.80', posSide: 'short' },
-          ],
+          getNativeContractGridPositions: async () =>
+            botState === 'stopped'
+              ? []
+              : [
+                  { pos: '0', avgPx: '0', notionalUsd: '0', posSide: 'long' },
+                  { pos: '23.9', avgPx: '0.941', notionalUsd: '22.80', posSide: 'short' },
+                ],
           getOrderBook: async () => ({
             bids: [[0.953, 100]],
             asks: [[0.9536, 100]],

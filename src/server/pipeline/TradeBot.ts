@@ -466,11 +466,15 @@ export class TradeBot {
         }
         return this.okxAdapter.getNativeContractGridDetails(algoId, isDemo);
       },
-      getNativeContractGridPositions: async (algoId: string, isDemo?: boolean) => {
+      getNativeContractGridPositions: async (
+        algoId: string,
+        isDemo?: boolean,
+        options?: { throwOnError?: boolean; forceRefresh?: boolean }
+      ) => {
         if (String(algoId || '').toLowerCase().startsWith('grid')) {
           return [];
         }
-        return this.okxAdapter.getNativeContractGridPositions(algoId, isDemo);
+        return this.okxAdapter.getNativeContractGridPositions(algoId, isDemo, options);
       },
       getNativeContractGridSubOrders: async (
         algoId: string,
@@ -3765,13 +3769,14 @@ export class TradeBot {
   public async controlXPerpBot(params: {
     asset: XPerpAssetKey;
     algoId: string;
-    action: 'amend_tp_sl' | 'add_margin' | 'stop';
+    action: 'amend_tp_sl' | 'add_margin' | 'stop' | 'confirm_position_zero';
     tpMarginPct?: number;
     slMarginPct?: number;
     slFromRisk?: { maxLossMarginPct: number };
     addMarginUSD?: number;
     stopType?: '1' | '2';
     forceStop?: boolean;
+    confirmOperatorCheckedZero?: boolean;
   }): Promise<{
     success: boolean;
     message?: string;
@@ -3790,6 +3795,7 @@ export class TradeBot {
       addMarginUSD: params.addMarginUSD,
       stopType: params.stopType,
       forceStop: params.forceStop,
+      confirmOperatorCheckedZero: params.confirmOperatorCheckedZero,
     });
     return {
       ...res,
