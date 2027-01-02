@@ -3463,6 +3463,73 @@ export class BtcXPerpSignalMonitor {
     return Boolean(auto.autoBreakEvenLock);
   }
 
+  private isProgressiveProfitLockEnabledForBot(
+    protect: Pick<XPerpBotAutoProtectionState, 'progressiveProfitLockOverride'> | undefined,
+    auto: Pick<XPerpAutoManagementConfig, 'enableProgressiveProfitLock'>
+  ): boolean {
+    if (protect?.progressiveProfitLockOverride === 'ENABLED') return true;
+    if (protect?.progressiveProfitLockOverride === 'DISABLED') return false;
+    return auto.enableProgressiveProfitLock !== false;
+  }
+
+  private resolveEffectiveBeAndPlParams(
+    protect:
+      | Pick<
+          XPerpBotAutoProtectionState,
+          | 'breakEvenActivatePctOverride'
+          | 'breakEvenFloorPctOverride'
+          | 'profitLockMinPullbackPpOverride'
+          | 'profitLockConfirmationsOverride'
+        >
+      | undefined,
+    auto: Pick<
+      XPerpAutoManagementConfig,
+      | 'breakEvenActivatePct'
+      | 'breakEvenFloorPct'
+      | 'profitLockMinPullbackPp'
+      | 'profitLockConfirmations'
+    >
+  ): {
+    botBeActivatePct: number;
+    botBeFloorPct: number;
+    botMinPullbackPp: number;
+    botConfirmations: number;
+  } {
+    const botBeActivatePct =
+      protect?.breakEvenActivatePctOverride !== undefined &&
+      protect?.breakEvenActivatePctOverride !== null &&
+      Number.isFinite(protect.breakEvenActivatePctOverride)
+        ? Number(Math.max(0.5, Math.min(50, Number(protect.breakEvenActivatePctOverride))).toFixed(2))
+        : auto.breakEvenActivatePct;
+    const rawBotBeFloor =
+      protect?.breakEvenFloorPctOverride !== undefined &&
+      protect?.breakEvenFloorPctOverride !== null &&
+      Number.isFinite(protect.breakEvenFloorPctOverride)
+        ? Number(protect.breakEvenFloorPctOverride)
+        : auto.breakEvenFloorPct;
+    const botBeFloorPct = Number(
+      Math.max(0.1, Math.min(botBeActivatePct - 0.1, rawBotBeFloor)).toFixed(2)
+    );
+    const botMinPullbackPp =
+      protect?.profitLockMinPullbackPpOverride !== undefined &&
+      protect?.profitLockMinPullbackPpOverride !== null &&
+      Number.isFinite(protect.profitLockMinPullbackPpOverride)
+        ? Number(Math.max(0, Math.min(10, Number(protect.profitLockMinPullbackPpOverride))).toFixed(2))
+        : auto.profitLockMinPullbackPp ?? 1.5;
+    const botConfirmations =
+      protect?.profitLockConfirmationsOverride !== undefined &&
+      protect?.profitLockConfirmationsOverride !== null &&
+      Number.isFinite(protect.profitLockConfirmationsOverride)
+        ? Math.max(1, Math.min(5, Math.round(Number(protect.profitLockConfirmationsOverride))))
+        : Math.max(1, auto.profitLockConfirmations ?? 2);
+    return {
+      botBeActivatePct,
+      botBeFloorPct,
+      botMinPullbackPp,
+      botConfirmations,
+    };
+  }
+
   private hasActiveTrailingTpWatch(): boolean {
     const map = this.state.botTrailingTpStates;
     const waitMap = this.state.botExecutionWaitStates;
@@ -8817,6 +8884,12 @@ export class BtcXPerpSignalMonitor {
 
     // 1. Break-Even & Progressive Profit-Lock Ratchet (before Trailing TP arms/errors)
     const profitLockActive = this.isProfitLockEnabledForBot(protect, auto);
+    const {
+      botBeActivatePct,
+      botBeFloorPct,
+      botMinPullbackPp,
+      botConfirmations,
+    } = this.resolveEffectiveBeAndPlParams(protect, auto);
     if (!profitLockActive) {
       if (protect.breakEvenArmed || (protect.profitLockFloorConfirmations ?? 0) > 0) {
         protect.breakEvenArmed = false;
@@ -8827,17 +8900,17 @@ export class BtcXPerpSignalMonitor {
       }
     } else {
       let justArmedBe = false;
-      if (!protect.breakEvenArmed && netPct >= auto.breakEvenActivatePct) {
+      if (!protect.breakEvenArmed && netPct >= botBeActivatePct) {
         protect.breakEvenArmed = true;
         protect.breakEvenPeakPct = Number(netPct.toFixed(2));
-        protect.breakEvenFloorPct = auto.breakEvenFloorPct;
+        protect.breakEvenFloorPct = botBeFloorPct;
         protect.profitLockFloorConfirmations = 0;
         justArmedBe = true;
-        protect.lastAutoAction = `Break-Even armat la +${netPct.toFixed(2)}% (prag +${auto.breakEvenFloorPct.toFixed(2)}%)`;
+        protect.lastAutoAction = `Break-Even armat la +${netPct.toFixed(2)}% (prag +${botBeFloorPct.toFixed(2)}%)`;
         protect.lastAutoActionAt = now;
         this.onAuditEvent?.(
           'CONFIG_UPDATED',
-          `[Auto-Mgmt ${shortAsset}] Break-Even armat pe #${bot.algoId}: net +${netPct.toFixed(2)}% >= +${auto.breakEvenActivatePct}% (prag +${auto.breakEvenFloorPct}%).`,
+          `[Auto-Mgmt ${shortAsset}] Break-Even armat pe #${bot.algoId}: net +${netPct.toFixed(2)}% >= +${botBeActivatePct}% (prag +${botBeFloorPct}%).`,
           { algoId: bot.algoId, netPct }
         );
       }
@@ -8855,33 +8928,33 @@ export class BtcXPerpSignalMonitor {
             : 0;
         const isAcceleratedNow = adverseOut && curIpi >= 55;
         const trailingEnabled = Boolean(bot.trailingTp?.enabled);
-        const progressiveEnabled = auto.enableProgressiveProfitLock !== false;
+        const progressiveEnabled = this.isProgressiveProfitLockEnabledForBot(protect, auto);
 
-        const prevFloor = protect.breakEvenFloorPct ?? auto.breakEvenFloorPct;
-        let nextFloor = auto.breakEvenFloorPct;
+        const prevFloor = protect.breakEvenFloorPct ?? botBeFloorPct;
+        let nextFloor = botBeFloorPct;
         let usedAcceleratedRaise = false;
         if (progressiveEnabled) {
           const normalFloor = computeProgressiveBreakEvenFloorPct({
             peakNetPct: nextPeak,
-            activatePct: auto.breakEvenActivatePct,
-            baseFloorPct: auto.breakEvenFloorPct,
+            activatePct: botBeActivatePct,
+            baseFloorPct: botBeFloorPct,
             trailingEnabled,
             trailingInitialTpPct: bot.trailingTp?.initialTpPct,
             trailingPullbackPp: bot.trailingTp?.pullbackPp,
             acceleratedMode: false,
-            minPullbackPp: auto.profitLockMinPullbackPp,
+            minPullbackPp: botMinPullbackPp,
           });
           const computedFloor = computeProgressiveBreakEvenFloorPct({
             peakNetPct: nextPeak,
-            activatePct: auto.breakEvenActivatePct,
-            baseFloorPct: auto.breakEvenFloorPct,
+            activatePct: botBeActivatePct,
+            baseFloorPct: botBeFloorPct,
             trailingEnabled,
             trailingInitialTpPct: bot.trailingTp?.initialTpPct,
             trailingPullbackPp: bot.trailingTp?.pullbackPp,
             acceleratedMode: isAcceleratedNow,
-            minPullbackPp: auto.profitLockMinPullbackPp,
+            minPullbackPp: botMinPullbackPp,
           });
-          nextFloor = Number(Math.max(prevFloor, auto.breakEvenFloorPct, computedFloor).toFixed(2));
+          nextFloor = Number(Math.max(prevFloor, botBeFloorPct, computedFloor).toFixed(2));
           usedAcceleratedRaise = isAcceleratedNow && computedFloor > normalFloor;
           if (usedAcceleratedRaise) {
             protect.acceleratedLockActive = true;
@@ -8895,7 +8968,11 @@ export class BtcXPerpSignalMonitor {
           }
         } else {
           protect.acceleratedLockActive = false;
-          protect.breakEvenFloorPct = auto.breakEvenFloorPct;
+          protect.breakEvenFloorPct = botBeFloorPct;
+          if (Math.abs(prevFloor - botBeFloorPct) > 0.005) {
+            protect.lastAutoAction = `Break-Even (BE fix) prag actualizat: Peak +${nextPeak.toFixed(2)}% → prag +${botBeFloorPct.toFixed(2)}%`;
+            protect.lastAutoActionAt = now;
+          }
         }
 
         // Real-cost Break-Even & Profit-Lock evaluation: include close fee, accumulated fee/funding, and Bid/Ask spread + depth slippage
@@ -8925,19 +9002,19 @@ export class BtcXPerpSignalMonitor {
         } else {
           const reqConfs = protect.acceleratedLockActive
             ? 1
-            : Math.max(1, auto.profitLockConfirmations ?? 2);
+            : Math.max(1, botConfirmations);
           const nextConfs = (protect.profitLockFloorConfirmations || 0) + 1;
           protect.profitLockFloorConfirmations = nextConfs;
           if (!hasBePlWait && nextConfs < reqConfs) {
-            protect.lastAutoAction = `Profit-Lock prag +${nextFloor.toFixed(2)}% atins (${nextConfs}/${reqConfs} confirmări · realizabil ${effectiveNetPct >= 0 ? '+' : ''}${effectiveNetPct.toFixed(2)}%)`;
+            protect.lastAutoAction = `${nextFloor > botBeFloorPct ? 'Profit-Lock' : 'Break-Even'} prag +${nextFloor.toFixed(2)}% atins (${nextConfs}/${reqConfs} confirmări · realizabil ${effectiveNetPct >= 0 ? '+' : ''}${effectiveNetPct.toFixed(2)}%)`;
             protect.lastAutoActionAt = now;
           } else {
             const closeSource: 'BREAK_EVEN' | 'PROFIT_LOCK' =
-              nextFloor > auto.breakEvenFloorPct ? 'PROFIT_LOCK' : 'BREAK_EVEN';
+              nextFloor > botBeFloorPct ? 'PROFIT_LOCK' : 'BREAK_EVEN';
             const triggerLabel =
-              protect.acceleratedLockActive && nextFloor > auto.breakEvenFloorPct
+              protect.acceleratedLockActive && nextFloor > botBeFloorPct
                 ? `Profit-Lock ACCELERAT declanșat (Peak +${nextPeak.toFixed(2)}%)`
-                : nextFloor > auto.breakEvenFloorPct
+                : nextFloor > botBeFloorPct
                 ? `Profit-Lock declanșat (Peak +${nextPeak.toFixed(2)}%)`
                 : 'Break-Even declanșat';
             const exitRes = await this.executeNativeProfitExitWithToleranceLocked({
@@ -8980,7 +9057,7 @@ export class BtcXPerpSignalMonitor {
               );
               const msgHeader = protect.acceleratedLockActive
                 ? '⚡ PROFIT-LOCK ACCELERAT DECLANȘAT'
-                : nextFloor > auto.breakEvenFloorPct
+                : nextFloor > botBeFloorPct
                 ? '🛡️ PROFIT-LOCK DECLANȘAT'
                 : '🛡️ BREAK-EVEN LOCK DECLANȘAT';
               const msg =
@@ -10710,6 +10787,8 @@ export class BtcXPerpSignalMonitor {
   public configureBotProfitLock(params: {
     algoId: string;
     enabled: boolean;
+    breakEvenActivatePct?: number;
+    breakEvenFloorPct?: number;
   }): { success: boolean; autoProtection?: XPerpBotAutoProtectionState; error?: string } {
     const algoId = String(params.algoId || '').trim();
     if (!algoId) {
@@ -10719,39 +10798,240 @@ export class BtcXPerpSignalMonitor {
       (b) => b.algoId === algoId && (b.state === 'running' || b.state === 'stopping')
     );
     const protect = this.getOrInitAutoProtectState(algoId);
+    const auto = sanitizeAutoManagementConfig(this.state.config.autoManagement);
     const now = Date.now();
     protect.profitLockOverride = params.enabled ? 'ENABLED' : 'DISABLED';
     protect.lastError = undefined;
     protect.lastAutoActionAt = now;
+
+    if (
+      params.breakEvenActivatePct !== undefined &&
+      Number.isFinite(Number(params.breakEvenActivatePct))
+    ) {
+      protect.breakEvenActivatePctOverride = Number(
+        Math.max(0.5, Math.min(50, Number(params.breakEvenActivatePct))).toFixed(2)
+      );
+    }
+    const effActivate =
+      protect.breakEvenActivatePctOverride !== undefined &&
+      protect.breakEvenActivatePctOverride !== null &&
+      Number.isFinite(protect.breakEvenActivatePctOverride)
+        ? protect.breakEvenActivatePctOverride
+        : auto.breakEvenActivatePct;
+
+    if (
+      params.breakEvenFloorPct !== undefined &&
+      Number.isFinite(Number(params.breakEvenFloorPct))
+    ) {
+      protect.breakEvenFloorPctOverride = Number(
+        Math.max(0.1, Math.min(effActivate - 0.1, Number(params.breakEvenFloorPct))).toFixed(2)
+      );
+    }
+    const effFloor = Number(
+      Math.max(
+        0.1,
+        Math.min(
+          effActivate - 0.1,
+          protect.breakEvenFloorPctOverride !== undefined &&
+            protect.breakEvenFloorPctOverride !== null &&
+            Number.isFinite(protect.breakEvenFloorPctOverride)
+            ? protect.breakEvenFloorPctOverride
+            : auto.breakEvenFloorPct
+        )
+      ).toFixed(2)
+    );
+    if (protect.breakEvenFloorPctOverride !== undefined && protect.breakEvenFloorPctOverride !== null) {
+      protect.breakEvenFloorPctOverride = effFloor;
+    }
+
+    const hasCustomBeParams =
+      params.breakEvenActivatePct !== undefined || params.breakEvenFloorPct !== undefined;
+    const progressiveEnabled = this.isProgressiveProfitLockEnabledForBot(protect, auto);
+
     if (params.enabled) {
       protect.profitLockFloorConfirmations = 0;
-      protect.lastAutoAction = 'Profit-Lock activat manual pe acest bot';
+      if (protect.breakEvenArmed) {
+        if (!progressiveEnabled) {
+          protect.breakEvenFloorPct = effFloor;
+          protect.lastAutoAction = `Break-Even (BE fix) prag actualizat: Peak +${(protect.breakEvenPeakPct ?? effActivate).toFixed(2)}% → prag +${effFloor.toFixed(2)}%`;
+        } else {
+          const nextFloor = Number(Math.max(protect.breakEvenFloorPct ?? effFloor, effFloor).toFixed(2));
+          protect.breakEvenFloorPct = nextFloor;
+          if (hasCustomBeParams) {
+            protect.lastAutoAction = `BE actualizat manual: activare ≥ +${effActivate.toFixed(2)}%, prag +${nextFloor.toFixed(2)}%`;
+          }
+        }
+      } else {
+        protect.lastAutoAction = hasCustomBeParams
+          ? `BE configurat manual: activare ≥ +${effActivate.toFixed(2)}%, prag +${effFloor.toFixed(2)}%`
+          : 'Break-Even activat manual pe acest bot';
+      }
     } else {
       protect.breakEvenArmed = false;
       protect.breakEvenPeakPct = null;
       protect.breakEvenFloorPct = null;
       protect.acceleratedLockActive = false;
       protect.profitLockFloorConfirmations = 0;
-      protect.lastAutoAction = 'Profit-Lock dezactivat manual pe acest bot';
+      protect.lastAutoAction = 'Break-Even dezactivat manual pe acest bot';
     }
 
     if (activeBot) {
       activeBot.autoProtection = { ...protect };
-      const auto = sanitizeAutoManagementConfig(this.state.config.autoManagement);
       if (params.enabled && activeBot.state === 'running') {
         const netPct = activeBot.netRealizablePnlPct ?? activeBot.totalPnlPct;
-        if (netPct >= auto.breakEvenActivatePct) {
+        if (!protect.breakEvenArmed && netPct >= effActivate) {
           protect.breakEvenArmed = true;
           protect.breakEvenPeakPct = Number(netPct.toFixed(2));
-          protect.breakEvenFloorPct = auto.breakEvenFloorPct;
-          protect.lastAutoAction = `Profit-Lock activat & Break-Even armat la +${netPct.toFixed(2)}% (prag +${auto.breakEvenFloorPct.toFixed(2)}%)`;
+          const { botMinPullbackPp } = this.resolveEffectiveBeAndPlParams(protect, auto);
+          const initFloor = progressiveEnabled
+            ? computeProgressiveBreakEvenFloorPct({
+                peakNetPct: protect.breakEvenPeakPct,
+                activatePct: effActivate,
+                baseFloorPct: effFloor,
+                trailingEnabled: Boolean(activeBot.trailingTp?.enabled),
+                trailingInitialTpPct: activeBot.trailingTp?.initialTpPct,
+                trailingPullbackPp: activeBot.trailingTp?.pullbackPp,
+                acceleratedMode: Boolean(protect.acceleratedLockActive),
+                minPullbackPp: botMinPullbackPp,
+              })
+            : effFloor;
+          protect.breakEvenFloorPct = Number(Math.max(effFloor, initFloor).toFixed(2));
+          protect.lastAutoAction =
+            progressiveEnabled && protect.breakEvenFloorPct > effFloor
+              ? `Profit-Lock progresiv: Peak +${protect.breakEvenPeakPct.toFixed(2)}% → prag +${protect.breakEvenFloorPct.toFixed(2)}%`
+              : `Break-Even armat la +${netPct.toFixed(2)}% (prag +${protect.breakEvenFloorPct.toFixed(2)}%)`;
           activeBot.autoProtection = { ...protect };
         }
       }
       this.onAuditEvent?.(
         'CONFIG_UPDATED',
-        `[Auto-Mgmt ${this.getShortAssetLabel(activeBot.instId)}] Profit-Lock ${params.enabled ? 'ACTIVAT' : 'DEZACTIVAT'} manual pe bot #${algoId}.`,
-        { algoId, enabled: params.enabled }
+        `[Auto-Mgmt ${this.getShortAssetLabel(activeBot.instId)}] BE ${params.enabled ? 'ACTIVAT' : 'DEZACTIVAT'} manual pe bot #${algoId} (activare +${effActivate.toFixed(2)}%, prag +${effFloor.toFixed(2)}%).`,
+        {
+          algoId,
+          enabled: params.enabled,
+          breakEvenActivatePct: effActivate,
+          breakEvenFloorPct: effFloor,
+        }
+      );
+    }
+
+    this.saveState();
+    this.syncTrailingFastTimer();
+
+    return {
+      success: true,
+      autoProtection: { ...protect },
+    };
+  }
+
+  public configureBotProgressiveProfitLock(params: {
+    algoId: string;
+    enabled: boolean;
+    minPullbackPp?: number;
+    confirmations?: number;
+  }): { success: boolean; autoProtection?: XPerpBotAutoProtectionState; error?: string } {
+    const algoId = String(params.algoId || '').trim();
+    if (!algoId) {
+      return { success: false, error: 'Bot ID invalid pentru configurarea Profit-Lock.' };
+    }
+    const activeBot = this.state.activeBots.find(
+      (b) => b.algoId === algoId && (b.state === 'running' || b.state === 'stopping')
+    );
+    const protect = this.getOrInitAutoProtectState(algoId);
+    const auto = sanitizeAutoManagementConfig(this.state.config.autoManagement);
+    const now = Date.now();
+
+    protect.progressiveProfitLockOverride = params.enabled ? 'ENABLED' : 'DISABLED';
+    protect.lastError = undefined;
+    protect.lastAutoActionAt = now;
+
+    if (
+      params.minPullbackPp !== undefined &&
+      Number.isFinite(Number(params.minPullbackPp))
+    ) {
+      protect.profitLockMinPullbackPpOverride = Number(
+        Math.max(0, Math.min(10, Number(params.minPullbackPp))).toFixed(2)
+      );
+    }
+    if (
+      params.confirmations !== undefined &&
+      Number.isFinite(Number(params.confirmations))
+    ) {
+      protect.profitLockConfirmationsOverride = Math.max(
+        1,
+        Math.min(5, Math.round(Number(params.confirmations)))
+      );
+    }
+
+    if (params.enabled && !this.isProfitLockEnabledForBot(protect, auto)) {
+      protect.profitLockOverride = 'ENABLED';
+    }
+
+    const {
+      botBeActivatePct,
+      botBeFloorPct,
+      botMinPullbackPp,
+      botConfirmations,
+    } = this.resolveEffectiveBeAndPlParams(protect, auto);
+
+    const hasCustomPlParams =
+      params.minPullbackPp !== undefined || params.confirmations !== undefined;
+
+    if (params.enabled) {
+      protect.profitLockFloorConfirmations = 0;
+      if (activeBot && activeBot.state === 'running' && !protect.breakEvenArmed) {
+        const netPct = activeBot.netRealizablePnlPct ?? activeBot.totalPnlPct;
+        if (netPct >= botBeActivatePct) {
+          protect.breakEvenArmed = true;
+          protect.breakEvenPeakPct = Number(netPct.toFixed(2));
+        }
+      }
+      if (protect.breakEvenArmed) {
+        const peakVal = protect.breakEvenPeakPct ?? botBeActivatePct;
+        const computedFloor = computeProgressiveBreakEvenFloorPct({
+          peakNetPct: peakVal,
+          activatePct: botBeActivatePct,
+          baseFloorPct: botBeFloorPct,
+          trailingEnabled: Boolean(activeBot?.trailingTp?.enabled),
+          trailingInitialTpPct: activeBot?.trailingTp?.initialTpPct,
+          trailingPullbackPp: activeBot?.trailingTp?.pullbackPp,
+          acceleratedMode: Boolean(protect.acceleratedLockActive),
+          minPullbackPp: botMinPullbackPp,
+        });
+        const nextFloor = Number(Math.max(botBeFloorPct, computedFloor).toFixed(2));
+        protect.breakEvenFloorPct = nextFloor;
+        protect.lastAutoAction =
+          nextFloor > botBeFloorPct
+            ? `Profit-Lock progresiv: Peak +${peakVal.toFixed(2)}% → prag +${nextFloor.toFixed(2)}% (retr. ${botMinPullbackPp}pp, ${botConfirmations} conf.)`
+            : `Profit-Lock armat la Peak +${peakVal.toFixed(2)}% (prag +${nextFloor.toFixed(2)}%, retr. ${botMinPullbackPp}pp, ${botConfirmations} conf.)`;
+      } else {
+        protect.lastAutoAction = hasCustomPlParams
+          ? `Profit-Lock configurat: retr. min ${botMinPullbackPp} pp, ${botConfirmations} conf.`
+          : 'Profit-Lock progresiv activat manual pe acest bot';
+      }
+    } else {
+      protect.acceleratedLockActive = false;
+      protect.profitLockFloorConfirmations = 0;
+      if (protect.breakEvenArmed) {
+        protect.breakEvenFloorPct = botBeFloorPct;
+        const peakVal = protect.breakEvenPeakPct ?? botBeActivatePct;
+        protect.lastAutoAction = `Profit-Lock dezactivat — BE fix activ: Peak +${peakVal.toFixed(2)}% → prag +${botBeFloorPct.toFixed(2)}%`;
+      } else {
+        protect.lastAutoAction = 'Profit-Lock progresiv dezactivat manual pe acest bot (rămâne BE fix)';
+      }
+    }
+
+    if (activeBot) {
+      activeBot.autoProtection = { ...protect };
+      this.onAuditEvent?.(
+        'CONFIG_UPDATED',
+        `[Auto-Mgmt ${this.getShortAssetLabel(activeBot.instId)}] Profit-Lock Progresiv ${params.enabled ? 'ACTIVAT' : 'DEZACTIVAT'} manual pe bot #${algoId} (retr. min ${botMinPullbackPp}pp, ${botConfirmations} conf.).`,
+        {
+          algoId,
+          enabled: params.enabled,
+          minPullbackPp: botMinPullbackPp,
+          confirmations: botConfirmations,
+        }
       );
     }
 

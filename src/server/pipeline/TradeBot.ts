@@ -3834,6 +3834,8 @@ export class TradeBot {
     asset: XPerpAssetKey;
     algoId: string;
     enabled: boolean;
+    breakEvenActivatePct?: number;
+    breakEvenFloorPct?: number;
   }): {
     success: boolean;
     autoProtection?: XPerpBotAutoProtectionState;
@@ -3844,6 +3846,33 @@ export class TradeBot {
     const res = monitor.configureBotProfitLock({
       algoId: params.algoId,
       enabled: params.enabled,
+      breakEvenActivatePct: params.breakEvenActivatePct,
+      breakEvenFloorPct: params.breakEvenFloorPct,
+    });
+    return {
+      ...res,
+      status: monitor.getFullStatus(),
+    };
+  }
+
+  public configureXPerpProgressiveProfitLock(params: {
+    asset: XPerpAssetKey;
+    algoId: string;
+    enabled: boolean;
+    minPullbackPp?: number;
+    confirmations?: number;
+  }): {
+    success: boolean;
+    autoProtection?: XPerpBotAutoProtectionState;
+    status: BtcSignalsFullStatus;
+    error?: string;
+  } {
+    const monitor = this.getSignalMonitor(params.asset);
+    const res = monitor.configureBotProgressiveProfitLock({
+      algoId: params.algoId,
+      enabled: params.enabled,
+      minPullbackPp: params.minPullbackPp,
+      confirmations: params.confirmations,
     });
     return {
       ...res,

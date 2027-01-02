@@ -9422,6 +9422,298 @@ test('confirm_position_zero requires explicit confirmation, never auto-confirms 
 });
 
 // ---------------------------------------------------------------------------
+// 64. Per-bot BE thresholds & synchronized lastAutoAction when floor updates while armed
+// ---------------------------------------------------------------------------
+test('per-bot BE configureBotProfitLock overrides work and lastAutoAction stays synchronized when BE fix floor updates while armed', async () => {
+  const dir = makeTempDir();
+  try {
+    const algoId = '9900112233445566005';
+    let botState: 'running' | 'stopped' = 'running';
+    let totalPnlUSD = 2.8; // +2.8% gross - 0.15 close fee = +2.65% net -> arms BE at 2.5%
+
+    const makeRaw = () => ({
+      algoId,
+      instId: 'ETH-USD_UM_XPERP-310530',
+      direction: 'long',
+      state: botState,
+      last: '3000',
+      minPx: '2800',
+      maxPx: '3200',
+      gridNum: '20',
+      lever: '10',
+      actualLever: '3',
+      investment: '100',
+      investmentCcy: 'USDC',
+      tpRatio: '0.20',
+      slRatio: '0.05',
+      totalPnl: String(totalPnlUSD),
+      gridProfit: String(totalPnlUSD),
+      floatProfit: '0',
+      fee: '0',
+      fundingFee: '0',
+      arbitrageNum: '4',
+      cTime: String(Date.now() - 3600_000),
+      uTime: String(Date.now()),
+    });
+
+    const monitor = new BtcXPerpSignalMonitor(
+      {
+        hasCredentials: () => true,
+        isCredentialsPermanentlyFailed: () => false,
+        resolveLiveInstrumentId: async () => 'ETH-USD_UM_XPERP-310530',
+        getKlines: async () => [],
+        getTickerPrice: async () => 3000,
+        fetchMarketIntelligenceExtras: async () => ({
+          openInterestUSD: 50_000_000,
+          fundingRatePct: 0.01,
+          nextFundingRatePct: 0.01,
+          orderBookImbalance: 0,
+          orderBookDepthUSD: 500_000,
+          spreadBps: 1,
+        }),
+        getNativeContractGridBots: async (mode) =>
+          mode === 'pending' && botState === 'running' ? [makeRaw()] : [],
+        getNativeContractGridDetails: async () => makeRaw(),
+        getNativeContractGridPositions: async () =>
+          botState === 'stopped' ? [] : [{ pos: '0.1', avgPx: '3000', notionalUsd: '300', posSide: 'long' }],
+        getOrderBook: async () => ({ bids: [[2999.9, 100]], asks: [[3000.1, 100]], ts: Date.now() }),
+      },
+      {
+        asset: 'ETH',
+        dataDir: dir,
+        postCloseVerifyDelayMs: 0,
+        trailingControlPort: {
+          amendNativeContractGrid: async () => true,
+          stopNativeContractGrid: async () => {
+            botState = 'stopped';
+            return true;
+          },
+          closeNativeContractGridPosition: async () => true,
+          getTakerFeeRate: () => 0.0005,
+        },
+      }
+    );
+
+    monitor.updateConfig({
+      autoManagement: {
+        ...DEFAULT_AUTO_MANAGEMENT_CONFIG,
+        autoAttachTrailingTp: false,
+        autoBreakEvenLock: true,
+        enableProgressiveProfitLock: false,
+        breakEvenActivatePct: 2.5,
+        breakEvenFloorPct: 1.5,
+        profitLockConfirmations: 1,
+        executionToleranceMaxWaitMs: 0,
+      },
+    });
+
+    await monitor.syncMonitoredBots();
+    const armedProt = (monitor as any).state.botAutoProtectStates?.[algoId];
+    eq(armedProt?.breakEvenArmed, true, 'BE arms above 2.5%');
+    eq(armedProt?.breakEvenFloorPct, 1.5, 'initial BE floor is 1.50%');
+    ok(
+      String(armedProt?.lastAutoAction || '').includes('prag +1.50%'),
+      'initial lastAutoAction reflects +1.50%'
+    );
+
+    // Update global BE fix floor from 1.50% -> 2.00% while already armed -> sync updates floor & lastAutoAction
+    monitor.updateConfig({
+      autoManagement: {
+        ...monitor.getFullStatus().config.autoManagement!,
+        breakEvenFloorPct: 2.0,
+      },
+    });
+    await monitor.syncMonitoredBots();
+    const syncedProt = (monitor as any).state.botAutoProtectStates?.[algoId];
+    eq(syncedProt?.breakEvenFloorPct, 2.0, 'BE fix floor updates to 2.00%');
+    ok(
+      String(syncedProt?.lastAutoAction || '').includes('prag +2.00%') &&
+        !String(syncedProt?.lastAutoAction || '').includes('prag +1.50%'),
+      'lastAutoAction updates to +2.00% and never leaves stale +1.50%'
+    );
+
+    // Per-bot override via configureBotProfitLock: raise floor to 2.20% & activate 3.5%
+    const cfgRes = monitor.configureBotProfitLock({
+      algoId,
+      enabled: true,
+      breakEvenActivatePct: 3.5,
+      breakEvenFloorPct: 2.2,
+    });
+    eq(cfgRes.success, true, 'configureBotProfitLock saves custom per-bot BE thresholds');
+    eq(cfgRes.autoProtection?.breakEvenActivatePctOverride, 3.5, 'persists breakEvenActivatePctOverride=3.5');
+    eq(cfgRes.autoProtection?.breakEvenFloorPctOverride, 2.2, 'persists breakEvenFloorPctOverride=2.2');
+    eq(cfgRes.autoProtection?.breakEvenFloorPct, 2.2, 'immediately applies per-bot floor 2.20%');
+    ok(
+      String(cfgRes.autoProtection?.lastAutoAction || '').includes('prag +2.20%'),
+      'configureBotProfitLock synchronizes lastAutoAction to +2.20%'
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 65. Per-bot Profit-Lock Progresiv configureBotProgressiveProfitLock overrides
+// ---------------------------------------------------------------------------
+test('per-bot configureBotProgressiveProfitLock overrides work independently (enabled, -pp, Conf) and sync floor & lastAutoAction cleanly', async () => {
+  const dir = makeTempDir();
+  try {
+    const algoId = '9900112233445566006';
+    let botState: 'running' | 'stopped' = 'running';
+    let totalPnlUSD = 5.2; // 5.20 - 0.20 exitCostBufferPct = +5.00% net (Trailing TP is +8.0%, BE is +3.0% / +1.0%)
+    const stopLog: string[] = [];
+
+    const makeRaw = () => ({
+      algoId,
+      instId: 'ETH-USD_UM_XPERP-310530',
+      direction: 'long',
+      state: botState,
+      last: '3000',
+      minPx: '2800',
+      maxPx: '3200',
+      gridNum: '20',
+      lever: '10',
+      actualLever: '3',
+      investment: '100',
+      investmentCcy: 'USDC',
+      tpRatio: '0.20',
+      slRatio: '0.05',
+      totalPnl: String(totalPnlUSD),
+      gridProfit: String(totalPnlUSD),
+      floatProfit: '0',
+      fee: '0',
+      fundingFee: '0',
+      arbitrageNum: '6',
+      cTime: String(Date.now() - 3600_000),
+      uTime: String(Date.now()),
+    });
+
+    const monitor = new BtcXPerpSignalMonitor(
+      {
+        hasCredentials: () => true,
+        isCredentialsPermanentlyFailed: () => false,
+        resolveLiveInstrumentId: async () => 'ETH-USD_UM_XPERP-310530',
+        getKlines: async () => [],
+        getTickerPrice: async () => 3000,
+        fetchMarketIntelligenceExtras: async () => ({
+          openInterestUSD: 50_000_000,
+          fundingRatePct: 0.01,
+          nextFundingRatePct: 0.01,
+          orderBookImbalance: 0,
+          orderBookDepthUSD: 500_000,
+          spreadBps: 1,
+        }),
+        getNativeContractGridBots: async (mode) =>
+          mode === 'pending' && botState === 'running' ? [makeRaw()] : [],
+        getNativeContractGridDetails: async () => makeRaw(),
+        getNativeContractGridPositions: async () =>
+          botState === 'stopped' ? [] : [{ pos: '0.1', avgPx: '3000', notionalUsd: '300', posSide: 'long' }],
+        getOrderBook: async () => ({ bids: [[3000, 100]], asks: [[3000, 100]], ts: Date.now() }),
+      },
+      {
+        asset: 'ETH',
+        dataDir: dir,
+        postCloseVerifyDelayMs: 0,
+        trailingControlPort: {
+          amendNativeContractGrid: async () => true,
+          stopNativeContractGrid: async (p) => {
+            stopLog.push(p.algoId);
+            botState = 'stopped';
+            return true;
+          },
+          closeNativeContractGridPosition: async () => true,
+          getTakerFeeRate: () => 0.0005,
+        },
+      }
+    );
+
+    monitor.updateConfig({
+      autoManagement: {
+        ...DEFAULT_AUTO_MANAGEMENT_CONFIG,
+        autoAttachTrailingTp: false,
+        autoBreakEvenLock: true,
+        enableProgressiveProfitLock: true,
+        breakEvenActivatePct: 3.0,
+        breakEvenFloorPct: 1.0,
+        profitLockMinPullbackPp: 1.5,
+        profitLockConfirmations: 2,
+        executionToleranceMaxWaitMs: 0,
+      },
+    });
+
+    await monitor.syncMonitoredBots();
+    await monitor.configureBotTrailingTp({
+      algoId,
+      enabled: true,
+      initialTpPct: 8.0,
+      pullbackPp: 1.0,
+    });
+    await monitor.syncMonitoredBots();
+
+    const progProt = (monitor as any).state.botAutoProtectStates?.[algoId];
+    eq(progProt?.breakEvenArmed, true, 'BE/Profit-Lock arms at +5.0%');
+    // Linear ratchet from (3,1) to (8,7) at Peak=5: 1 + (2/5)*6 = +3.40%; Peak - 1.5 = +3.50% -> +3.40%
+    eq(progProt?.breakEvenFloorPct, 3.4, 'progressive Profit-Lock raises floor to +3.40%');
+
+    // Disable Profit-Lock on this bot while BE remains enabled -> drops cleanly to BE fix +1.00%
+    const disPl = monitor.configureBotProgressiveProfitLock({ algoId, enabled: false });
+    eq(disPl.success, true, 'per-bot Profit-Lock disable succeeds');
+    eq(disPl.autoProtection?.progressiveProfitLockOverride, 'DISABLED', 'stores progressive DISABLED override');
+    eq(disPl.autoProtection?.breakEvenFloorPct, 1.0, 'resets armed floor to BE fix +1.00%');
+    ok(
+      String(disPl.autoProtection?.lastAutoAction || '').includes('prag +1.00%'),
+      'updates lastAutoAction cleanly to BE fix +1.00%'
+    );
+
+    // Next sync honors per-bot DISABLED override (stays flat at +1.00% even at Peak +5.00%)
+    await monitor.syncMonitoredBots();
+    eq((monitor as any).state.botAutoProtectStates?.[algoId]?.breakEvenFloorPct, 1.0, 'sync respects per-bot progressive DISABLED');
+
+    // Turn OFF global BE & global Profit-Lock, then enable Profit-Lock via configureBotProgressiveProfitLock with 3 confirmations & 0.8pp
+    monitor.updateConfig({
+      autoManagement: {
+        ...monitor.getFullStatus().config.autoManagement!,
+        autoBreakEvenLock: false,
+        enableProgressiveProfitLock: false,
+      },
+    });
+    await monitor.syncMonitoredBots();
+    eq((monitor as any).state.botAutoProtectStates?.[algoId]?.breakEvenArmed, false, 'disarms when BE turns OFF');
+
+    // Enable per-bot Profit-Lock while BE was disabled -> auto-enables BE override & sets custom -pp=0.8, Conf=3
+    const enPl = monitor.configureBotProgressiveProfitLock({
+      algoId,
+      enabled: true,
+      minPullbackPp: 0.8,
+      confirmations: 3,
+    });
+    eq(enPl.success, true, 'per-bot Profit-Lock enable succeeds');
+    eq(enPl.autoProtection?.profitLockOverride, 'ENABLED', 'auto-enables BE override when turning Profit-Lock ON');
+    eq(enPl.autoProtection?.progressiveProfitLockOverride, 'ENABLED', 'persists progressive ENABLED override');
+    eq(enPl.autoProtection?.profitLockMinPullbackPpOverride, 0.8, 'persists profitLockMinPullbackPpOverride=0.8');
+    eq(enPl.autoProtection?.profitLockConfirmationsOverride, 3, 'persists profitLockConfirmationsOverride=3');
+    eq(enPl.autoProtection?.breakEvenArmed, true, 'immediately re-arms eligible bot');
+    eq(enPl.autoProtection?.breakEvenFloorPct, 3.4, 'immediately recomputes progressive floor (+3.40%)');
+
+    // Raise Peak to +6.00% -> linear floor 1 + (3/5)*6 = 4.60%, capped by per-bot minPullbackPp=0.8 -> 6.0 - 0.8 = +5.20% (not 6.0 - 1.5 = +4.50%)
+    totalPnlUSD = 6.2; // 6.20 - 0.20 = +6.00% net
+    await monitor.syncMonitoredBots();
+    eq((monitor as any).state.botAutoProtectStates?.[algoId]?.breakEvenFloorPct, 4.6, 'linear floor +4.60% stays below Peak - 0.8pp (+5.20%)');
+
+    // Test per-bot confirmations=3 (vs global 2): drop below +4.60% (+4.10% net) -> waits 3 confirmations before stop
+    totalPnlUSD = 4.25; // +4.10% net
+    await monitor.syncMonitoredBots();
+    eq(stopLog.length, 0, 'does not close on 1st dip (1/3 conf)');
+    await monitor.syncMonitoredBots();
+    eq(stopLog.length, 0, 'does not close on 2nd dip because per-bot Conf=3 (2/3 conf)');
+    await monitor.syncMonitoredBots();
+    eq(stopLog.length, 1, 'closes on 3rd confirmation matching per-bot Conf=3');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
 const run = async (): Promise<void> => {

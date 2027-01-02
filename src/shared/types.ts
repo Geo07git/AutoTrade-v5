@@ -2447,6 +2447,11 @@ export interface XPerpUnconfirmedStopState {
 export interface XPerpBotAutoProtectionState {
   algoId: string;
   profitLockOverride?: 'ENABLED' | 'DISABLED' | null;
+  breakEvenActivatePctOverride?: number | null;
+  breakEvenFloorPctOverride?: number | null;
+  progressiveProfitLockOverride?: 'ENABLED' | 'DISABLED' | null;
+  profitLockMinPullbackPpOverride?: number | null;
+  profitLockConfirmationsOverride?: number | null;
   breakEvenArmed: boolean;
   breakEvenPeakPct?: number | null;
   breakEvenFloorPct: number | null;
